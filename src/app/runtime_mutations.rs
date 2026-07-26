@@ -89,6 +89,10 @@ impl App {
         self.dispatch_runtime_mutation(id, Method::TabClose(TabTarget { tab_id }))
     }
 
+    pub(crate) fn runtime_server_stop(&mut self, id: &'static str) -> String {
+        self.dispatch_runtime_mutation(id, Method::ServerStop(EmptyParams::default()))
+    }
+
     pub(crate) fn runtime_server_reload_config(&mut self, id: &'static str) -> String {
         self.dispatch_runtime_mutation(id, Method::ServerReloadConfig(EmptyParams::default()))
     }

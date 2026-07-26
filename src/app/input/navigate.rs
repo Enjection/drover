@@ -423,6 +423,45 @@ impl App {
         self.runtime_workspace_close("tui.workspace.close", workspace_id);
     }
 
+    /// Name of a command running in the foreground of any pane in the tab.
+    ///
+    /// A shell waiting at its prompt is the foreground process group of its own
+    /// terminal, so a foreground group that is not the shell means a command is
+    /// running. This catches plain programs — `watch`, a build, a test run —
+    /// that agent detection reports as `Unknown` because they are not agents.
+    pub(crate) fn tab_foreground_command(&self, ws_idx: usize, tab_idx: usize) -> Option<String> {
+        self.state
+            .pane_ids_for_tab(ws_idx, tab_idx)
+            .into_iter()
+            .find_map(|pane_id| {
+                let (runtime, _) = self.lookup_runtime(ws_idx, pane_id)?;
+                let shell_pid = runtime.child_pid()?;
+                let foreground_pgid = crate::detect::foreground_process_group_id(shell_pid)?;
+                if foreground_pgid == shell_pid {
+                    return None;
+                }
+                let job = crate::detect::foreground_group_leader_job(foreground_pgid)?;
+                job.processes.first().map(|process| {
+                    process
+                        .argv0
+                        .clone()
+                        .unwrap_or_else(|| process.name.clone())
+                })
+            })
+    }
+
+    /// Closes one tab by index, addressing it through the runtime API rather
+    /// than mutating workspace state directly.
+    pub(crate) fn close_tab_idx_via_api(&mut self, ws_idx: usize, tab_idx: usize) {
+        let Some(tab_id) = self.state.workspaces.get(ws_idx).and_then(|ws| {
+            ws.public_tab_number(tab_idx)
+                .map(|number| crate::workspace::public_tab_id_for_number(&ws.id, number))
+        }) else {
+            return;
+        };
+        self.runtime_tab_close("tui.tab.close", tab_id);
+    }
+
     pub(crate) fn move_workspace_via_api(&mut self, source_ws_idx: usize, insert_idx: usize) {
         let workspace_id = self.public_workspace_id(source_ws_idx);
         self.runtime_workspace_move(

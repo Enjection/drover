@@ -1535,6 +1535,29 @@ impl AppState {
             .collect()
     }
 
+    /// Whether any pane in the tab holds a live agent session.
+    ///
+    /// An idle agent counts. `AgentState::Idle` means the agent is running with
+    /// its prompt visible, so closing the tab still discards a session; only
+    /// `Unknown`, which is a plain shell or unrecognised program, does not.
+    /// `Working`/`Blocked` are checked separately so a state reported by a hook
+    /// counts even when screen detection has not identified the agent.
+    pub(crate) fn tab_has_live_agent(&self, ws_idx: usize, tab_idx: usize) -> bool {
+        self.pane_ids_for_tab(ws_idx, tab_idx)
+            .into_iter()
+            .any(|pane_id| {
+                self.workspaces
+                    .get(ws_idx)
+                    .and_then(|ws| ws.tabs.get(tab_idx))
+                    .and_then(|tab| tab.terminal_id(pane_id))
+                    .and_then(|terminal_id| self.terminals.get(terminal_id))
+                    .is_some_and(|terminal| {
+                        terminal.detected_agent.is_some()
+                            || matches!(terminal.state, AgentState::Working | AgentState::Blocked)
+                    })
+            })
+    }
+
     pub(crate) fn pane_ids_for_tab(&self, ws_idx: usize, tab_idx: usize) -> Vec<PaneId> {
         self.workspaces
             .get(ws_idx)

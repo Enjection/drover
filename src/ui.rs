@@ -22,8 +22,11 @@ mod tabs;
 mod text;
 mod widgets;
 
+pub(crate) use self::dialogs::{
+    color_picker_button_rects, color_picker_inner_rect, color_picker_swatch_rect,
+};
 use self::dialogs::{
-    render_confirm_close_overlay, render_new_linked_worktree_overlay,
+    render_color_picker_overlay, render_confirm_close_overlay, render_new_linked_worktree_overlay,
     render_open_existing_worktree_overlay, render_remove_worktree_overlay, render_rename_overlay,
 };
 use self::keybind_help::render_keybind_help_overlay;
@@ -309,6 +312,7 @@ fn compute_view_internal(
         tab_scroll_left_hit_area: tab_bar_view.scroll_left_hit_area,
         tab_scroll_right_hit_area: tab_bar_view.scroll_right_hit_area,
         new_tab_hit_area: tab_bar_view.new_tab_hit_area,
+        session_close_hit_area: tab_bar_view.session_close_hit_area,
         terminal_area,
         mobile_header_rect: Rect::default(),
         mobile_menu_hit_area: Rect::default(),
@@ -372,6 +376,7 @@ fn compute_mobile_view(
         tab_scroll_left_hit_area: Rect::default(),
         tab_scroll_right_hit_area: Rect::default(),
         new_tab_hit_area: Rect::default(),
+        session_close_hit_area: Rect::default(),
         terminal_area,
         mobile_header_rect: header_rect,
         mobile_menu_hit_area: header_hits.menu,
@@ -441,6 +446,7 @@ pub fn render_with_runtime_registry(
         Mode::ContextMenu => {
             render_context_menu(app, frame);
         }
+        Mode::ColorPicker => render_color_picker_overlay(app, frame, terminal_area),
         Mode::Settings => render_settings_overlay(app, frame, frame.area()),
         Mode::RenameWorkspace | Mode::RenameTab | Mode::RenamePane => {
             render_rename_overlay(app, frame, frame.area())
@@ -644,6 +650,195 @@ mod tests {
 
         assert!(screen.contains("new workspace"), "{screen}");
         assert!(screen.contains("project"), "{screen}");
+    }
+
+    #[tokio::test]
+    async fn inactive_tab_colour_renders_as_a_ribbon_not_tinted_text() {
+        let mut app = crate::app::state::AppState::test_new();
+        let mut ws = Workspace::test_new("space");
+        ws.test_add_tab(Some("second"));
+        ws.switch_tab(0);
+        ws.tabs[1].color = Some(crate::app::state::AccentColor::Red);
+        app.workspaces = vec![ws];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = crate::app::state::Mode::Terminal;
+
+        let area = Rect::new(0, 0, 106, 20);
+        compute_view(&mut app, area);
+        let inactive = app.view.tab_hit_areas[1];
+        assert!(inactive.width > 0, "second tab should be visible");
+
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| render(&app, frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+
+        let red = app.palette.red;
+        let ribbon = &buffer[(inactive.x, inactive.y)];
+        assert_eq!(ribbon.symbol(), "▎", "leading cell should carry the ribbon");
+        assert_eq!(ribbon.fg, red, "ribbon should use the tab colour");
+
+        // The label itself keeps the normal inactive styling.
+        let label_cell = &buffer[(inactive.x + 1, inactive.y)];
+        assert_ne!(
+            label_cell.fg, red,
+            "tab text must not be tinted once a ribbon carries the colour"
+        );
+    }
+
+    #[tokio::test]
+    async fn space_colour_renders_a_stripe_in_the_sidebar() {
+        let mut app = crate::app::state::AppState::test_new();
+        let mut ws = Workspace::test_new("space");
+        ws.color = Some(crate::app::state::AccentColor::Green);
+        app.workspaces = vec![ws];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = crate::app::state::Mode::Terminal;
+
+        let area = Rect::new(0, 0, 106, 20);
+        compute_view(&mut app, area);
+        let card = app
+            .view
+            .workspace_card_areas
+            .first()
+            .copied()
+            .expect("one space card");
+
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| render(&app, frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+
+        let cell = &buffer[(card.rect.x, card.rect.y)];
+        assert_eq!(cell.symbol(), "▎", "space card should lead with a stripe");
+        assert_eq!(
+            cell.fg, app.palette.green,
+            "stripe should use the space colour"
+        );
+    }
+
+    #[tokio::test]
+    async fn space_colour_stripe_spans_every_row_of_the_card() {
+        // A space renders its name on one row and its branch on the next. The
+        // stripe has to cover both, or a coloured space reads as a tint on its
+        // first line instead of one block.
+        let mut app = crate::app::state::AppState::test_new();
+        let mut ws = Workspace::test_new("space");
+        let repo = temp_git_repo("main");
+        ws.identity_cwd = repo.clone();
+        ws.color = Some(crate::app::state::AccentColor::Green);
+        let root_pane = ws.tabs[0].root_pane;
+        ws.refresh_git_ahead_behind();
+
+        app.workspaces = vec![ws];
+        app.ensure_test_terminals();
+        let root_terminal_id = app.workspaces[0].tabs[0].panes[&root_pane]
+            .attached_terminal_id
+            .clone();
+        app.terminals.get_mut(&root_terminal_id).unwrap().cwd = repo;
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = crate::app::state::Mode::Terminal;
+
+        let area = Rect::new(0, 0, 106, 20);
+        compute_view(&mut app, area);
+        let card = app
+            .view
+            .workspace_card_areas
+            .first()
+            .copied()
+            .expect("one space card");
+
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| render(&app, frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+
+        // The branch row has to actually be on screen, else this proves nothing.
+        let branch_row = buffer_row_text(buffer, card.rect, card.rect.y + 1);
+        assert!(
+            branch_row.contains("main"),
+            "expected a second row with the branch, got {branch_row:?}"
+        );
+
+        for offset in 0..2 {
+            let cell = &buffer[(card.rect.x, card.rect.y + offset)];
+            assert_eq!(
+                cell.symbol(),
+                "▎",
+                "row {offset} of a coloured space should carry the stripe"
+            );
+            assert_eq!(
+                cell.fg, app.palette.green,
+                "row {offset} stripe should use the space colour"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uncoloured_space_rows_stay_blank() {
+        let mut app = crate::app::state::AppState::test_new();
+        let mut ws = Workspace::test_new("space");
+        let repo = temp_git_repo("main");
+        ws.identity_cwd = repo.clone();
+        let root_pane = ws.tabs[0].root_pane;
+        ws.refresh_git_ahead_behind();
+
+        app.workspaces = vec![ws];
+        app.ensure_test_terminals();
+        let root_terminal_id = app.workspaces[0].tabs[0].panes[&root_pane]
+            .attached_terminal_id
+            .clone();
+        app.terminals.get_mut(&root_terminal_id).unwrap().cwd = repo;
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = crate::app::state::Mode::Terminal;
+
+        let area = Rect::new(0, 0, 106, 20);
+        compute_view(&mut app, area);
+        let card = app
+            .view
+            .workspace_card_areas
+            .first()
+            .copied()
+            .expect("one space card");
+
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| render(&app, frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+
+        for offset in 0..2 {
+            assert_ne!(
+                buffer[(card.rect.x, card.rect.y + offset)].symbol(),
+                "▎",
+                "a space without a colour should not draw a stripe on row {offset}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uncoloured_inactive_tab_has_no_ribbon() {
+        let mut app = crate::app::state::AppState::test_new();
+        let mut ws = Workspace::test_new("space");
+        ws.test_add_tab(Some("second"));
+        ws.switch_tab(0);
+        app.workspaces = vec![ws];
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = crate::app::state::Mode::Terminal;
+
+        let area = Rect::new(0, 0, 106, 20);
+        compute_view(&mut app, area);
+        let inactive = app.view.tab_hit_areas[1];
+
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| render(&app, frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+
+        assert_ne!(
+            buffer[(inactive.x, inactive.y)].symbol(),
+            "▎",
+            "a tab without a colour should not draw a ribbon"
+        );
     }
 
     #[tokio::test]

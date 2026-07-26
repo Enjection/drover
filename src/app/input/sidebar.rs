@@ -251,6 +251,47 @@ impl AppState {
             && row < sidebar.y + sidebar.height
     }
 
+    /// Blank area of the spaces list: inside the list but not on a space, the
+    /// footer, the scrollbar, or either divider.
+    ///
+    /// Double-clicking here creates a space, matching the footer's new button.
+    pub(super) fn on_sidebar_empty_space(&self, col: u16, row: u16) -> bool {
+        if self.sidebar_collapsed {
+            return false;
+        }
+
+        let area = self.workspace_list_rect();
+        let inside = area.width > 0
+            && area.height > 0
+            && col >= area.x
+            && col < area.x + area.width
+            && row >= area.y
+            && row < area.y + area.height;
+        if !inside {
+            return false;
+        }
+
+        // The footer row already carries the new button and the global menu
+        // launcher, so it is never blank.
+        let footer = self.sidebar_footer_rect();
+        if footer.height > 0 && row >= footer.y && row < footer.y + footer.height {
+            return false;
+        }
+
+        if self.on_sidebar_divider(col, row)
+            || self.on_sidebar_section_divider(col, row)
+            || self.on_sidebar_toggle(col, row)
+        {
+            return false;
+        }
+
+        if self.workspace_list_scrollbar_target_at(col, row).is_some() {
+            return false;
+        }
+
+        self.workspace_at_row(row).is_none()
+    }
+
     pub(super) fn on_sidebar_toggle(&self, col: u16, row: u16) -> bool {
         let rect = if self.sidebar_collapsed {
             crate::ui::collapsed_sidebar_toggle_rect(self.view.sidebar_rect)
@@ -1713,5 +1754,99 @@ mod tests {
         assert!(app.state.drag.is_none());
         let snapshot = capture_snapshot(&app.state);
         assert_eq!(snapshot.sidebar_width, Some(26));
+    }
+
+    /// Returns a column/row inside the blank part of the spaces list.
+    fn blank_spaces_point(app: &crate::app::App) -> (u16, u16) {
+        let area = app.state.workspace_list_rect();
+        let col = area.x + 1;
+        let row = (area.y..area.y + area.height)
+            .find(|&row| app.state.on_sidebar_empty_space(col, row))
+            .expect("spaces list should have blank rows below the last space");
+        (col, row)
+    }
+
+    #[test]
+    fn double_clicking_blank_spaces_area_creates_workspace() {
+        let mut app = app_for_mouse_test();
+        app.state.prompt_new_workspace_name = true;
+        let (col, row) = blank_spaces_point(&app);
+
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), col, row));
+        assert_ne!(
+            app.state.mode,
+            Mode::RenameWorkspace,
+            "a single click on blank space must not create a workspace"
+        );
+
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        assert_eq!(
+            app.state.mode,
+            Mode::RenameWorkspace,
+            "double click should open the same dialog as the new button"
+        );
+        assert!(app.state.pending_workspace_create_cwd.is_some());
+    }
+
+    #[test]
+    fn third_click_on_blank_spaces_area_does_not_create_again() {
+        let mut app = app_for_mouse_test();
+        app.state.prompt_new_workspace_name = true;
+        let (col, row) = blank_spaces_point(&app);
+
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        assert_eq!(app.state.mode, Mode::RenameWorkspace);
+
+        app.state.mode = Mode::Terminal;
+        app.state.pending_workspace_create_cwd = None;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        assert_ne!(
+            app.state.mode,
+            Mode::RenameWorkspace,
+            "the click that completed a pair must not also start the next one"
+        );
+    }
+
+    #[test]
+    fn occupied_and_chrome_rows_are_not_blank_spaces() {
+        let app = app_for_mouse_test();
+        let area = app.state.workspace_list_rect();
+        let col = area.x + 1;
+
+        for row in area.y..area.y + area.height {
+            if app.state.workspace_at_row(row).is_some() {
+                assert!(
+                    !app.state.on_sidebar_empty_space(col, row),
+                    "row {row} holds a space and must not count as blank"
+                );
+            }
+        }
+
+        let footer = app.state.sidebar_footer_rect();
+        let new_button = app.state.sidebar_new_button_rect();
+        assert!(
+            !app.state.on_sidebar_empty_space(new_button.x, new_button.y),
+            "the new button itself must not count as blank space"
+        );
+        assert!(
+            !app.state.on_sidebar_empty_space(footer.x + 1, footer.y),
+            "the footer row must not count as blank space"
+        );
+    }
+
+    #[test]
+    fn collapsed_sidebar_has_no_blank_spaces_area() {
+        let mut app = app_for_mouse_test();
+        let area = app.state.workspace_list_rect();
+        app.state.sidebar_collapsed = true;
+
+        for row in area.y..area.y + area.height {
+            assert!(
+                !app.state.on_sidebar_empty_space(area.x + 1, row),
+                "collapsed sidebar should expose no blank spaces target"
+            );
+        }
     }
 }

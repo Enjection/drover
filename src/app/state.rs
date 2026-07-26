@@ -781,6 +781,7 @@ pub struct ViewState {
     pub tab_scroll_left_hit_area: Rect,
     pub tab_scroll_right_hit_area: Rect,
     pub new_tab_hit_area: Rect,
+    pub session_close_hit_area: Rect,
     pub terminal_area: Rect,
     pub mobile_header_rect: Rect,
     pub mobile_menu_hit_area: Rect,
@@ -789,9 +790,142 @@ pub struct ViewState {
     pub split_borders: Vec<SplitBorder>,
 }
 
+/// A user-chosen accent for one space.
+///
+/// Stored as a palette slot rather than a literal colour so a space keeps a
+/// sensible, readable accent when the theme changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccentColor {
+    Accent,
+    Mauve,
+    Blue,
+    Teal,
+    Green,
+    Yellow,
+    Peach,
+    Red,
+}
+
+impl AccentColor {
+    pub const ALL: [AccentColor; 8] = [
+        AccentColor::Accent,
+        AccentColor::Mauve,
+        AccentColor::Blue,
+        AccentColor::Teal,
+        AccentColor::Green,
+        AccentColor::Yellow,
+        AccentColor::Peach,
+        AccentColor::Red,
+    ];
+
+    pub fn resolve(self, palette: &Palette) -> Color {
+        match self {
+            AccentColor::Accent => palette.accent,
+            AccentColor::Mauve => palette.mauve,
+            AccentColor::Blue => palette.blue,
+            AccentColor::Teal => palette.teal,
+            AccentColor::Green => palette.green,
+            AccentColor::Yellow => palette.yellow,
+            AccentColor::Peach => palette.peach,
+            AccentColor::Red => palette.red,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccentColor::Accent => "accent",
+            AccentColor::Mauve => "mauve",
+            AccentColor::Blue => "blue",
+            AccentColor::Teal => "teal",
+            AccentColor::Green => "green",
+            AccentColor::Yellow => "yellow",
+            AccentColor::Peach => "peach",
+            AccentColor::Red => "red",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|color| color.as_str() == value.to_ascii_lowercase())
+    }
+}
+
+/// What the colour picker is recolouring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorTarget {
+    Space { ws_idx: usize },
+    Tab { ws_idx: usize, tab_idx: usize },
+}
+
+/// Open state of the colour picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorPickerState {
+    pub target: ColorTarget,
+    /// Index into `AccentColor::ALL`, or `AccentColor::ALL.len()` for "none".
+    pub selected: usize,
+}
+
+impl ColorPickerState {
+    pub const NONE_INDEX: usize = AccentColor::ALL.len();
+    /// Swatches per row in the picker grid.
+    pub const ROW: usize = 4;
+
+    pub fn choice(&self) -> Option<AccentColor> {
+        AccentColor::ALL.get(self.selected).copied()
+    }
+}
+
+#[cfg(test)]
+mod accent_color_tests {
+    use super::AccentColor;
+
+    #[test]
+    fn space_colour_names_round_trip() {
+        for color in AccentColor::ALL {
+            assert_eq!(
+                AccentColor::parse(color.as_str()),
+                Some(color),
+                "{} should survive a save/restore round trip",
+                color.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_space_colour_names_are_ignored() {
+        assert_eq!(AccentColor::parse("chartreuse"), None);
+        assert_eq!(AccentColor::parse(""), None);
+    }
+
+    #[test]
+    fn space_colour_names_are_case_insensitive() {
+        assert_eq!(AccentColor::parse("TEAL"), Some(AccentColor::Teal));
+    }
+}
+
+/// What a `Mode::ConfirmClose` prompt is asking about.
+///
+/// Closing a workspace is the original case and stays keyed off `selected`.
+/// Closing a single tab names its own coordinates, because the tab under a
+/// middle click is not necessarily the active one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfirmCloseTarget {
+    #[default]
+    Workspace,
+    Tab {
+        ws_idx: usize,
+        tab_idx: usize,
+    },
+    /// Quitting the whole session: every space, tab, and pane goes away.
+    Session,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Onboarding,
+    /// Accent colour picker.
+    ColorPicker,
     ReleaseNotes,
     ProductAnnouncement,
     Navigate,
@@ -1229,16 +1363,27 @@ pub struct ContextMenuState {
 impl ContextMenuState {
     pub fn items(&self) -> &'static [&'static str] {
         match self.kind {
-            ContextMenuKind::Workspace { .. } => &["Rename", "Close"],
+            ContextMenuKind::Workspace { .. } => &["Rename", "Colour...", "Close"],
             ContextMenuKind::GitWorkspace {
                 is_linked_worktree: false,
                 has_worktree_children: false,
                 ..
-            } => &["Rename", "Close", "New worktree", "Open worktree..."],
+            } => &[
+                "Rename",
+                "Colour...",
+                "Close",
+                "New worktree",
+                "Open worktree...",
+            ],
             ContextMenuKind::GitWorkspace {
                 is_linked_worktree: true,
                 ..
-            } => &["Rename", "Close", "Delete worktree checkout..."],
+            } => &[
+                "Rename",
+                "Colour...",
+                "Close",
+                "Delete worktree checkout...",
+            ],
             ContextMenuKind::GitWorkspace {
                 is_linked_worktree: false,
                 has_worktree_children: true,
@@ -1246,6 +1391,7 @@ impl ContextMenuState {
                 ..
             } => &[
                 "Rename",
+                "Colour...",
                 "Close group",
                 "New worktree",
                 "Open worktree...",
@@ -1258,12 +1404,13 @@ impl ContextMenuState {
                 ..
             } => &[
                 "Rename",
+                "Colour...",
                 "Close group",
                 "New worktree",
                 "Open worktree...",
                 "Collapse",
             ],
-            ContextMenuKind::Tab { .. } => &["New tab", "Rename", "Close"],
+            ContextMenuKind::Tab { .. } => &["New tab", "Rename", "Colour...", "Close"],
             ContextMenuKind::Pane {
                 has_manual_label: true,
                 source_pane_id: Some(_),
@@ -1509,6 +1656,13 @@ pub struct AppState {
     pub redraw_on_focus_gained: bool,
     pub mouse_scroll_lines: usize,
     pub confirm_close: bool,
+    pub confirm_close_target: ConfirmCloseTarget,
+    /// Command found running in the tab when a close prompt was raised.
+    ///
+    /// Captured once at prompt time rather than polled: resolving it costs a
+    /// syscall per pane, and the overlay redraws every frame.
+    pub confirm_close_note: Option<String>,
+    pub color_picker: Option<ColorPickerState>,
     pub prompt_new_tab_name: bool,
     pub prompt_new_workspace_name: bool,
     pub pane_borders: bool,
@@ -1839,6 +1993,7 @@ impl AppState {
                 tab_scroll_left_hit_area: Rect::default(),
                 tab_scroll_right_hit_area: Rect::default(),
                 new_tab_hit_area: Rect::default(),
+                session_close_hit_area: Rect::default(),
                 terminal_area: Rect::default(),
                 mobile_header_rect: Rect::default(),
                 mobile_menu_hit_area: Rect::default(),
@@ -1885,6 +2040,9 @@ impl AppState {
             redraw_on_focus_gained: true,
             mouse_scroll_lines: crate::config::DEFAULT_MOUSE_SCROLL_LINES,
             confirm_close: true,
+            confirm_close_target: ConfirmCloseTarget::default(),
+            confirm_close_note: None,
+            color_picker: None,
             prompt_new_tab_name: true,
             prompt_new_workspace_name: false,
             pane_borders: true,
@@ -2476,7 +2634,12 @@ mod tests {
 
         assert_eq!(
             menu.items(),
-            &["Rename", "Close", "Delete worktree checkout..."]
+            &[
+                "Rename",
+                "Colour...",
+                "Close",
+                "Delete worktree checkout..."
+            ]
         );
     }
 
@@ -2496,7 +2659,13 @@ mod tests {
 
         assert_eq!(
             menu.items(),
-            &["Rename", "Close", "New worktree", "Open worktree..."]
+            &[
+                "Rename",
+                "Colour...",
+                "Close",
+                "New worktree",
+                "Open worktree..."
+            ]
         );
     }
 
@@ -2518,6 +2687,7 @@ mod tests {
             menu.items(),
             &[
                 "Rename",
+                "Colour...",
                 "Close group",
                 "New worktree",
                 "Open worktree...",

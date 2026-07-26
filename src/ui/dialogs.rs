@@ -597,10 +597,273 @@ fn render_open_worktree_search(
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
+pub(crate) fn color_picker_popup_rect(area: Rect) -> Option<Rect> {
+    centered_popup_rect(area, 44, 9)
+}
+
+/// Content rect of the colour picker, inside its border.
+///
+/// Rendering and hit testing both go through this so the two cannot drift; a
+/// click landing somewhere other than what was drawn is otherwise invisible in
+/// tests that only check one side.
+pub(crate) fn color_picker_inner_rect(area: Rect) -> Option<Rect> {
+    let popup = color_picker_popup_rect(area)?;
+    if popup.width < 2 || popup.height < 2 {
+        return None;
+    }
+    Some(Rect::new(
+        popup.x + 1,
+        popup.y + 1,
+        popup.width - 2,
+        popup.height - 2,
+    ))
+}
+
+/// Cell occupied by one swatch in the picker grid, including the "none" entry
+/// at `ColorPickerState::NONE_INDEX`.
+pub(crate) fn color_picker_swatch_rect(inner: Rect, index: usize) -> Rect {
+    let row_width = crate::app::state::ColorPickerState::ROW;
+    if index >= crate::app::state::ColorPickerState::NONE_INDEX {
+        // "none" sits on its own row under the grid.
+        return Rect::new(inner.x + 2, inner.y + 4, 6, 1);
+    }
+    let col = index % row_width;
+    let row = index / row_width;
+    Rect::new(
+        inner.x + 2 + (col as u16) * 5,
+        inner.y + 1 + (row as u16),
+        3,
+        1,
+    )
+}
+
+pub(super) fn render_color_picker_overlay(app: &AppState, frame: &mut Frame, area: Rect) {
+    let Some(picker) = app.color_picker else {
+        return;
+    };
+
+    super::dim_background(frame, area);
+    let Some(popup) = color_picker_popup_rect(area) else {
+        return;
+    };
+    let Some(shell_inner) =
+        render_panel_shell(frame, popup, app.palette.accent, app.palette.panel_bg)
+    else {
+        return;
+    };
+    // Draw against the same rect the hit testing uses.
+    let inner = color_picker_inner_rect(area).unwrap_or(shell_inner);
+    debug_assert_eq!(
+        inner, shell_inner,
+        "picker geometry drifted from its border"
+    );
+    if inner.height < 6 {
+        return;
+    }
+
+    let name = match picker.target {
+        crate::app::state::ColorTarget::Space { ws_idx } => app
+            .workspaces
+            .get(ws_idx)
+            .map(|ws| ws.display_name_from_terminals(&app.terminals))
+            .unwrap_or_else(|| "space".to_string()),
+        crate::app::state::ColorTarget::Tab { ws_idx, tab_idx } => app
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.tab_display_name(tab_idx))
+            .unwrap_or_else(|| format!("tab {}", tab_idx + 1)),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(
+            format!(" colour · {name}"),
+            Style::default()
+                .fg(app.palette.text)
+                .add_modifier(Modifier::BOLD),
+        )])),
+        Rect::new(inner.x, inner.y, inner.width, 1),
+    );
+
+    for (index, color) in crate::app::state::AccentColor::ALL.iter().enumerate() {
+        let rect = color_picker_swatch_rect(inner, index);
+        let selected = index == picker.selected;
+        let symbol = if selected { "[●]" } else { " ● " };
+        frame.render_widget(
+            Paragraph::new(symbol).style(Style::default().fg(color.resolve(&app.palette))),
+            rect,
+        );
+    }
+
+    let none_rect =
+        color_picker_swatch_rect(inner, crate::app::state::ColorPickerState::NONE_INDEX);
+    let none_selected = picker.selected >= crate::app::state::ColorPickerState::NONE_INDEX;
+    frame.render_widget(
+        Paragraph::new(if none_selected { "[none]" } else { " none " }).style(Style::default().fg(
+            if none_selected {
+                app.palette.text
+            } else {
+                app.palette.overlay0
+            },
+        )),
+        none_rect,
+    );
+
+    let (apply_rect, cancel_rect) = color_picker_button_rects(inner);
+    render_action_button(
+        frame,
+        apply_rect,
+        Some("↵"),
+        "apply",
+        Style::default()
+            .fg(panel_contrast_fg(&app.palette))
+            .bg(app.palette.accent)
+            .add_modifier(Modifier::BOLD),
+    );
+    render_action_button(
+        frame,
+        cancel_rect,
+        Some("esc"),
+        "cancel",
+        Style::default()
+            .fg(app.palette.text)
+            .bg(app.palette.surface0)
+            .add_modifier(Modifier::BOLD),
+    );
+}
+
+pub(crate) fn color_picker_button_rects(inner: Rect) -> (Rect, Rect) {
+    let rects = action_button_row_rects(
+        inner,
+        &[
+            ActionButtonSpec {
+                hint: Some("↵"),
+                label: "apply",
+            },
+            ActionButtonSpec {
+                hint: Some("esc"),
+                label: "cancel",
+            },
+        ],
+        2,
+        inner.height.saturating_sub(1),
+    );
+    (rects[0], rects[1])
+}
+
+/// Prompt shown when quitting the whole session from the tab bar.
+///
+/// Counts what is about to be destroyed rather than naming one thing, because
+/// this discards every space at once.
+fn confirm_close_session_text(app: &AppState) -> (String, String) {
+    let spaces = app.workspaces.len();
+    let panes: usize = app.workspaces.iter().map(|ws| ws.layout.pane_count()).sum();
+    let agents = app
+        .workspaces
+        .iter()
+        .enumerate()
+        .flat_map(|(ws_idx, ws)| (0..ws.tabs.len()).map(move |tab_idx| (ws_idx, tab_idx)))
+        .filter(|(ws_idx, tab_idx)| app.tab_has_live_agent(*ws_idx, *tab_idx))
+        .count();
+
+    let plural = |count: usize, word: &str| {
+        if count == 1 {
+            format!("1 {word}")
+        } else {
+            format!("{count} {word}s")
+        }
+    };
+
+    let mut parts = vec![plural(spaces, "space"), plural(panes, "pane")];
+    if agents > 0 {
+        parts.push(format!("{agents} with agents"));
+    }
+
+    (
+        "Quit session?".to_string(),
+        format!("all windows close — {}", parts.join(", ")),
+    )
+}
+
+/// Prompt shown when closing a single tab that still has an agent mid-task or
+/// waiting on an answer.
+fn confirm_close_tab_text(app: &AppState, ws_idx: usize, tab_idx: usize) -> (String, String) {
+    let Some(ws) = app.workspaces.get(ws_idx) else {
+        return ("Close tab?".to_string(), String::new());
+    };
+
+    let name = ws
+        .tab_display_name(tab_idx)
+        .unwrap_or_else(|| (tab_idx + 1).to_string());
+
+    let mut working = 0usize;
+    let mut blocked = 0usize;
+    let mut idle = 0usize;
+    let mut agents: Vec<String> = Vec::new();
+    for pane_id in app.pane_ids_for_tab(ws_idx, tab_idx) {
+        let Some(terminal) = ws
+            .tabs
+            .get(tab_idx)
+            .and_then(|tab| tab.terminal_id(pane_id))
+            .and_then(|terminal_id| app.terminals.get(terminal_id))
+        else {
+            continue;
+        };
+        let has_agent = terminal.detected_agent.is_some();
+        match terminal.state {
+            crate::detect::AgentState::Working => working += 1,
+            crate::detect::AgentState::Blocked => blocked += 1,
+            // An idle agent is still a live session; a plain shell is not.
+            _ if has_agent => idle += 1,
+            _ => continue,
+        }
+        if let Some(agent) = terminal.detected_agent {
+            let label = crate::detect::agent_label(agent).to_string();
+            if !agents.contains(&label) {
+                agents.push(label);
+            }
+        }
+    }
+
+    let mut parts = Vec::new();
+    if working > 0 {
+        parts.push(format!("{working} working"));
+    }
+    if blocked > 0 {
+        parts.push(format!("{blocked} blocked"));
+    }
+    if idle > 0 {
+        parts.push(format!("{idle} idle"));
+    }
+    // A running command is the reason for the prompt when no agent is present.
+    if let Some(command) = app.confirm_close_note.as_deref() {
+        parts.push(format!("running {command}"));
+    }
+
+    let subject = if agents.is_empty() {
+        name
+    } else {
+        format!("{name} · {}", agents.join(", "))
+    };
+    let detail = if parts.is_empty() {
+        subject
+    } else {
+        format!("{subject} — {}", parts.join(", "))
+    };
+
+    ("Close tab?".to_string(), detail)
+}
+
 fn confirm_close_overlay_text(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
 ) -> (String, String) {
+    match app.confirm_close_target {
+        crate::app::state::ConfirmCloseTarget::Tab { ws_idx, tab_idx } => {
+            return confirm_close_tab_text(app, ws_idx, tab_idx);
+        }
+        crate::app::state::ConfirmCloseTarget::Session => return confirm_close_session_text(app),
+        crate::app::state::ConfirmCloseTarget::Workspace => {}
+    }
+
     let ws_name = app
         .workspaces
         .get(app.selected)
@@ -864,6 +1127,43 @@ mod tests {
         let (_, detail) = confirm_close_overlay_text(&app, &terminal_runtimes);
 
         assert_eq!(detail, "selected — 1 pane");
+    }
+
+    #[test]
+    fn confirm_close_text_names_the_running_command_for_a_shell_tab() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![Workspace::test_new("main")];
+        app.confirm_close_target = crate::app::state::ConfirmCloseTarget::Tab {
+            ws_idx: 0,
+            tab_idx: 0,
+        };
+        app.confirm_close_note = Some("watch".to_string());
+
+        let (title, detail) = super::confirm_close_tab_text(&app, 0, 0);
+
+        assert_eq!(title, "Close tab?");
+        assert!(
+            detail.contains("running watch"),
+            "detail should name the running command, got {detail:?}"
+        );
+    }
+
+    #[test]
+    fn confirm_close_text_for_tab_without_note_omits_running_clause() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![Workspace::test_new("main")];
+        app.confirm_close_target = crate::app::state::ConfirmCloseTarget::Tab {
+            ws_idx: 0,
+            tab_idx: 0,
+        };
+        app.confirm_close_note = None;
+
+        let (_, detail) = super::confirm_close_tab_text(&app, 0, 0);
+
+        assert!(
+            !detail.contains("running"),
+            "no command should be claimed when none was captured, got {detail:?}"
+        );
     }
 
     #[test]

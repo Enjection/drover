@@ -746,8 +746,102 @@ pub(super) fn confirm_close_accept(state: &mut AppState) {
     }
 }
 
+/// Current colour of whatever the picker is aimed at.
+fn color_of_target(
+    state: &AppState,
+    target: crate::app::state::ColorTarget,
+) -> Option<crate::app::state::AccentColor> {
+    use crate::app::state::ColorTarget;
+    match target {
+        ColorTarget::Space { ws_idx } => state.workspaces.get(ws_idx).and_then(|ws| ws.color),
+        ColorTarget::Tab { ws_idx, tab_idx } => state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.tabs.get(tab_idx))
+            .and_then(|tab| tab.color),
+    }
+}
+
+/// Opens the colour picker, starting on the target's current choice.
+pub(super) fn open_color_picker(state: &mut AppState, target: crate::app::state::ColorTarget) {
+    let selected = color_of_target(state, target)
+        .and_then(|color| {
+            crate::app::state::AccentColor::ALL
+                .iter()
+                .position(|candidate| *candidate == color)
+        })
+        .unwrap_or(crate::app::state::ColorPickerState::NONE_INDEX);
+    state.context_menu = None;
+    state.color_picker = Some(crate::app::state::ColorPickerState { target, selected });
+    state.mode = Mode::ColorPicker;
+}
+
+pub(super) fn color_picker_apply(state: &mut AppState) {
+    use crate::app::state::ColorTarget;
+    if let Some(picker) = state.color_picker.take() {
+        let choice = picker.choice();
+        let applied = match picker.target {
+            ColorTarget::Space { ws_idx } => state
+                .workspaces
+                .get_mut(ws_idx)
+                .map(|ws| ws.color = choice)
+                .is_some(),
+            ColorTarget::Tab { ws_idx, tab_idx } => state
+                .workspaces
+                .get_mut(ws_idx)
+                .and_then(|ws| ws.tabs.get_mut(tab_idx))
+                .map(|tab| tab.color = choice)
+                .is_some(),
+        };
+        if applied {
+            state.mark_session_dirty();
+        }
+    }
+    leave_modal(state);
+}
+
+pub(super) fn color_picker_cancel(state: &mut AppState) {
+    state.color_picker = None;
+    leave_modal(state);
+}
+
+/// Moves the selection within the swatch grid. "none" sits after the swatches
+/// and is reachable by continuing past the last one.
+pub(super) fn color_picker_move(state: &mut AppState, delta: isize) {
+    let Some(picker) = state.color_picker.as_mut() else {
+        return;
+    };
+    let last = crate::app::state::ColorPickerState::NONE_INDEX as isize;
+    picker.selected = (picker.selected as isize + delta).clamp(0, last) as usize;
+}
+
+pub(crate) fn handle_color_picker_key(state: &mut AppState, key: KeyEvent) {
+    let row = crate::app::state::ColorPickerState::ROW as isize;
+    match key.code {
+        KeyCode::Esc => color_picker_cancel(state),
+        KeyCode::Enter => color_picker_apply(state),
+        KeyCode::Left | KeyCode::Char('h') => color_picker_move(state, -1),
+        KeyCode::Right | KeyCode::Char('l') => color_picker_move(state, 1),
+        KeyCode::Up | KeyCode::Char('k') => color_picker_move(state, -row),
+        KeyCode::Down | KeyCode::Char('j') => color_picker_move(state, row),
+        _ => {}
+    }
+}
+
 pub(super) fn confirm_close_cancel(state: &mut AppState) {
-    state.mode = Mode::Navigate;
+    // Cancelling a tab prompt must not leave the target armed for the next
+    // workspace-close confirmation.
+    let was_tab = matches!(
+        state.confirm_close_target,
+        crate::app::state::ConfirmCloseTarget::Tab { .. }
+    );
+    state.confirm_close_target = crate::app::state::ConfirmCloseTarget::default();
+    state.confirm_close_note = None;
+    state.mode = if was_tab && state.active.is_some() {
+        Mode::Terminal
+    } else {
+        Mode::Navigate
+    };
 }
 
 #[cfg(test)]
@@ -809,6 +903,12 @@ pub(super) fn apply_context_menu_action(
         }
         (
             ContextMenuKind::Workspace { ws_idx } | ContextMenuKind::GitWorkspace { ws_idx, .. },
+            Some("Colour..."),
+        ) => {
+            open_color_picker(state, crate::app::state::ColorTarget::Space { ws_idx });
+        }
+        (
+            ContextMenuKind::Workspace { ws_idx } | ContextMenuKind::GitWorkspace { ws_idx, .. },
             Some("Close" | "Close group"),
         ) => {
             state.selected = ws_idx;
@@ -830,6 +930,12 @@ pub(super) fn apply_context_menu_action(
             state.active = Some(ws_idx);
             state.switch_tab(tab_idx);
             open_rename_active_tab(state, false);
+        }
+        (ContextMenuKind::Tab { ws_idx, tab_idx }, Some("Colour...")) => {
+            open_color_picker(
+                state,
+                crate::app::state::ColorTarget::Tab { ws_idx, tab_idx },
+            );
         }
         (ContextMenuKind::Tab { ws_idx, tab_idx }, Some("Close")) => {
             state.selected = ws_idx;
@@ -1113,9 +1219,21 @@ impl App {
     }
 
     pub(super) fn confirm_close_accept_via_api(&mut self) {
-        let ws_idx = self.state.selected;
-        if ws_idx < self.state.workspaces.len() {
-            self.close_workspace_idx_via_api(ws_idx);
+        self.state.confirm_close_note = None;
+        match std::mem::take(&mut self.state.confirm_close_target) {
+            crate::app::state::ConfirmCloseTarget::Workspace => {
+                let ws_idx = self.state.selected;
+                if ws_idx < self.state.workspaces.len() {
+                    self.close_workspace_idx_via_api(ws_idx);
+                }
+            }
+            crate::app::state::ConfirmCloseTarget::Tab { ws_idx, tab_idx } => {
+                self.close_tab_idx_via_api(ws_idx, tab_idx);
+            }
+            crate::app::state::ConfirmCloseTarget::Session => {
+                self.runtime_server_stop("tui.session.close");
+                return;
+            }
         }
         self.state.mode = if self.state.active.is_some() {
             Mode::Terminal
@@ -1239,6 +1357,14 @@ impl App {
             (
                 ContextMenuKind::Workspace { ws_idx }
                 | ContextMenuKind::GitWorkspace { ws_idx, .. },
+                Some("Colour..."),
+            ) => open_color_picker(
+                &mut self.state,
+                crate::app::state::ColorTarget::Space { ws_idx },
+            ),
+            (
+                ContextMenuKind::Workspace { ws_idx }
+                | ContextMenuKind::GitWorkspace { ws_idx, .. },
                 Some("Close" | "Close group"),
             ) => {
                 self.state.selected = ws_idx;
@@ -1259,6 +1385,10 @@ impl App {
                 self.focus_tab_idx_via_api(tab_idx);
                 open_rename_active_tab(&mut self.state, false);
             }
+            (ContextMenuKind::Tab { ws_idx, tab_idx }, Some("Colour...")) => open_color_picker(
+                &mut self.state,
+                crate::app::state::ColorTarget::Tab { ws_idx, tab_idx },
+            ),
             (ContextMenuKind::Tab { ws_idx, tab_idx }, Some("Close")) => {
                 self.focus_workspace_idx_via_api(ws_idx);
                 self.focus_tab_idx_via_api(tab_idx);
@@ -2167,8 +2297,13 @@ mod tests {
             list: MenuListState::new(0),
         };
         let mut terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
+        let close_idx = menu
+            .items()
+            .iter()
+            .position(|item| *item == "Close group")
+            .expect("group menu should offer a close entry");
 
-        apply_context_menu_action(&mut state, &mut terminal_runtimes, menu, 1);
+        apply_context_menu_action(&mut state, &mut terminal_runtimes, menu, close_idx);
 
         assert_eq!(state.selected, 0);
         assert_eq!(state.mode, Mode::ConfirmClose);

@@ -500,12 +500,7 @@ impl AppState {
                     return None;
                 }
                 if self.on_new_tab_button(mouse.column, mouse.row) {
-                    if self.prompt_new_tab_name {
-                        open_new_tab_dialog(self);
-                    } else {
-                        self.request_new_tab = true;
-                        self.mode = Mode::Terminal;
-                    }
+                    self.begin_new_tab();
                     return None;
                 }
 
@@ -1143,12 +1138,7 @@ impl AppState {
                 return MobileMouseResult::Action(MouseAction::FocusWorkspace { ws_idx });
             }
             Some(crate::ui::MobileSwitcherTarget::NewTab) => {
-                if self.prompt_new_tab_name {
-                    open_new_tab_dialog(self);
-                } else {
-                    self.request_new_tab = true;
-                    self.mode = Mode::Terminal;
-                }
+                self.begin_new_tab();
             }
             Some(crate::ui::MobileSwitcherTarget::Tab(tab_idx)) => {
                 self.mode = Mode::Terminal;
@@ -1252,6 +1242,44 @@ impl AppState {
 
     pub(super) fn on_tab_bar(&self, col: u16, row: u16) -> bool {
         let area = self.view.tab_bar_rect;
+        area.width > 0
+            && row >= area.y
+            && row < area.y + area.height
+            && col >= area.x
+            && col < area.x + area.width
+    }
+
+    /// Blank area of the tab bar: on the bar but not on a tab, the new button,
+    /// or either scroll arrow.
+    ///
+    /// Double-clicking here creates a tab, matching the new button.
+    pub(super) fn on_tab_bar_empty_space(&self, col: u16, row: u16) -> bool {
+        self.on_tab_bar(col, row)
+            && self.tab_at(col, row).is_none()
+            && !self.on_new_tab_button(col, row)
+            && !self.on_tab_scroll_left_button(col, row)
+            && !self.on_tab_scroll_right_button(col, row)
+    }
+
+    /// Creates a tab straight away with its default name, skipping the rename
+    /// prompt even when `prompt_new_tab_name` is set.
+    pub(super) fn create_new_tab_with_default_name(&mut self) {
+        self.request_new_tab = true;
+        self.mode = Mode::Terminal;
+    }
+
+    /// Starts a new tab the way the tab bar's new button does: prompt for a
+    /// name when configured, otherwise create it straight away.
+    pub(super) fn begin_new_tab(&mut self) {
+        if self.prompt_new_tab_name {
+            open_new_tab_dialog(self);
+        } else {
+            self.create_new_tab_with_default_name();
+        }
+    }
+
+    pub(super) fn on_session_close_button(&self, col: u16, row: u16) -> bool {
+        let area = self.view.session_close_hit_area;
         area.width > 0
             && row >= area.y
             && row < area.y + area.height
@@ -2837,7 +2865,10 @@ mod tests {
             kind: ContextMenuKind::Workspace { ws_idx: 1 },
             x: 2,
             y: 2,
-            list: MenuListState::new(1),
+            list: MenuListState::new(menu_item_index(
+                ContextMenuKind::Workspace { ws_idx: 1 },
+                "Close",
+            )),
         });
         app.state.mode = Mode::ContextMenu;
         handle_context_menu_key(
@@ -2882,10 +2913,12 @@ mod tests {
         app.state.mode = Mode::ContextMenu;
 
         let menu = app.state.context_menu_rect().unwrap();
+        let close_row =
+            menu.y + 1 + menu_item_index(ContextMenuKind::Workspace { ws_idx: 1 }, "Close") as u16;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             menu.x + 2,
-            menu.y + 2,
+            close_row,
         ));
 
         assert_eq!(app.state.workspaces.len(), 1);
@@ -3339,6 +3372,712 @@ mod tests {
         assert_eq!(wheel_routing(input_state), WheelRouting::MouseReport);
     }
 
+    /// App with a few tabs laid out, so the tab bar has both occupied and
+    /// blank cells.
+    fn app_with_tab_bar() -> crate::app::App {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("one");
+        ws.test_add_tab(Some("two"));
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        app
+    }
+
+    fn blank_tab_bar_point(app: &crate::app::App) -> (u16, u16) {
+        let bar = app.state.view.tab_bar_rect;
+        let col = (bar.x..bar.x + bar.width)
+            .find(|&col| app.state.on_tab_bar_empty_space(col, bar.y))
+            .expect("tab bar should have blank cells beyond the last tab");
+        (col, bar.y)
+    }
+
+    #[test]
+    fn double_clicking_blank_tab_bar_creates_tab() {
+        let mut app = app_with_tab_bar();
+        // Even with the prompt enabled, a double click creates outright.
+        app.state.prompt_new_tab_name = true;
+        let (col, row) = blank_tab_bar_point(&app);
+
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), col, row));
+        assert!(
+            !app.state.request_new_tab,
+            "a single click on blank tab bar must not create a tab"
+        );
+
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        assert!(
+            app.state.request_new_tab,
+            "double click should create a tab with its default name"
+        );
+        assert_eq!(
+            app.state.mode,
+            Mode::Terminal,
+            "double click must not open the rename dialog"
+        );
+        assert!(
+            !app.state.creating_new_tab,
+            "double click must not enter the new tab naming flow"
+        );
+    }
+
+    #[test]
+    fn middle_click_on_shell_tab_closes_immediately() {
+        let mut app = app_with_tab_bar();
+        app.state.workspaces[0].test_add_tab(Some("three"));
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let before = app.state.workspaces[0].tabs.len();
+        assert!(before >= 3, "need several tabs to close one safely");
+        assert!(
+            !app.state.tab_has_live_agent(0, 1),
+            "this tab should be a plain shell"
+        );
+
+        let target = app.state.view.tab_hit_areas[1];
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Middle),
+            target.x,
+            target.y,
+        ));
+
+        assert_eq!(
+            app.state.workspaces[0].tabs.len(),
+            before - 1,
+            "middle click should close the tab under the cursor"
+        );
+    }
+
+    /// Puts every pane in a tab into the given agent state.
+    fn mark_tab_agent(
+        app: &mut crate::app::App,
+        ws_idx: usize,
+        tab_idx: usize,
+        state: crate::detect::AgentState,
+    ) {
+        app.state.ensure_test_terminals();
+        for pane_id in app.state.pane_ids_for_tab(ws_idx, tab_idx) {
+            let terminal_id = app.state.workspaces[ws_idx].tabs[tab_idx]
+                .terminal_id(pane_id)
+                .cloned();
+            if let Some(terminal_id) = terminal_id {
+                if let Some(terminal) = app.state.terminals.get_mut(&terminal_id) {
+                    terminal.set_detected_state(Some(crate::detect::Agent::Pi), state);
+                }
+            }
+        }
+    }
+
+    fn mark_tab_working(app: &mut crate::app::App, ws_idx: usize, tab_idx: usize) {
+        mark_tab_agent(app, ws_idx, tab_idx, crate::detect::AgentState::Working);
+    }
+
+    /// An agent sitting at its prompt is still a live session, so closing the
+    /// tab must ask even though nothing is actively running.
+    /// Index of a context menu entry, so tests are not pinned to a position
+    /// that shifts whenever the menu gains an item.
+    fn menu_item_index(kind: ContextMenuKind, label: &str) -> usize {
+        let menu = ContextMenuState {
+            kind,
+            x: 0,
+            y: 0,
+            list: MenuListState::new(0),
+        };
+        menu.items()
+            .iter()
+            .position(|item| *item == label)
+            .unwrap_or_else(|| panic!("menu should offer {label}"))
+    }
+
+    fn open_colour_picker(app: &mut crate::app::App, ws_idx: usize) {
+        let menu = ContextMenuState {
+            kind: ContextMenuKind::Workspace { ws_idx },
+            x: 0,
+            y: 0,
+            list: MenuListState::new(0),
+        };
+        let idx = menu
+            .items()
+            .iter()
+            .position(|item| *item == "Colour...")
+            .expect("workspace menu should offer a colour entry");
+        app.apply_context_menu_action_via_api(menu, idx);
+    }
+
+    #[test]
+    fn colour_menu_entry_opens_the_picker_on_the_current_choice() {
+        let mut app = app_with_tab_bar();
+        app.state.workspaces[0].color = Some(crate::app::state::AccentColor::Teal);
+
+        open_colour_picker(&mut app, 0);
+
+        assert_eq!(app.state.mode, Mode::ColorPicker);
+        let picker = app.state.color_picker.expect("picker should be open");
+        assert_eq!(
+            picker.target,
+            crate::app::state::ColorTarget::Space { ws_idx: 0 }
+        );
+        assert_eq!(picker.choice(), Some(crate::app::state::AccentColor::Teal));
+    }
+
+    #[test]
+    fn picker_starts_on_none_when_the_space_has_no_colour() {
+        let mut app = app_with_tab_bar();
+        app.state.workspaces[0].color = None;
+
+        open_colour_picker(&mut app, 0);
+
+        let picker = app.state.color_picker.expect("picker should be open");
+        assert_eq!(
+            picker.selected,
+            crate::app::state::ColorPickerState::NONE_INDEX
+        );
+        assert_eq!(picker.choice(), None);
+    }
+
+    #[test]
+    fn applying_a_swatch_sets_the_space_colour() {
+        let mut app = app_with_tab_bar();
+        open_colour_picker(&mut app, 0);
+        app.state.color_picker.as_mut().unwrap().selected = 2;
+
+        crate::app::input::handle_color_picker_key(&mut app.state, KeyEvent::from(KeyCode::Enter));
+
+        assert_eq!(
+            app.state.workspaces[0].color,
+            Some(crate::app::state::AccentColor::ALL[2])
+        );
+        assert!(app.state.color_picker.is_none());
+        assert_ne!(app.state.mode, Mode::ColorPicker);
+    }
+
+    #[test]
+    fn applying_none_clears_the_space_colour() {
+        let mut app = app_with_tab_bar();
+        app.state.workspaces[0].color = Some(crate::app::state::AccentColor::Red);
+        open_colour_picker(&mut app, 0);
+        app.state.color_picker.as_mut().unwrap().selected =
+            crate::app::state::ColorPickerState::NONE_INDEX;
+
+        crate::app::input::handle_color_picker_key(&mut app.state, KeyEvent::from(KeyCode::Enter));
+
+        assert_eq!(app.state.workspaces[0].color, None);
+    }
+
+    #[test]
+    fn cancelling_the_picker_leaves_the_colour_alone() {
+        let mut app = app_with_tab_bar();
+        app.state.workspaces[0].color = Some(crate::app::state::AccentColor::Blue);
+        open_colour_picker(&mut app, 0);
+        app.state.color_picker.as_mut().unwrap().selected = 0;
+
+        crate::app::input::handle_color_picker_key(&mut app.state, KeyEvent::from(KeyCode::Esc));
+
+        assert_eq!(
+            app.state.workspaces[0].color,
+            Some(crate::app::state::AccentColor::Blue),
+            "cancel must not commit the highlighted swatch"
+        );
+        assert!(app.state.color_picker.is_none());
+    }
+
+    #[test]
+    fn picker_selection_stays_inside_the_grid() {
+        let mut app = app_with_tab_bar();
+        open_colour_picker(&mut app, 0);
+        app.state.color_picker.as_mut().unwrap().selected = 0;
+
+        for _ in 0..10 {
+            crate::app::input::handle_color_picker_key(
+                &mut app.state,
+                KeyEvent::from(KeyCode::Left),
+            );
+        }
+        assert_eq!(
+            app.state.color_picker.unwrap().selected,
+            0,
+            "clamped at start"
+        );
+
+        for _ in 0..30 {
+            crate::app::input::handle_color_picker_key(
+                &mut app.state,
+                KeyEvent::from(KeyCode::Right),
+            );
+        }
+        assert_eq!(
+            app.state.color_picker.unwrap().selected,
+            crate::app::state::ColorPickerState::NONE_INDEX,
+            "clamped at none"
+        );
+    }
+
+    /// Clicks land where the overlay is drawn. This failed in review because
+    /// the hit test centred the popup on the whole screen while the renderer
+    /// centred it in the terminal area.
+    fn open_tab_colour_picker(app: &mut crate::app::App, ws_idx: usize, tab_idx: usize) {
+        let menu = ContextMenuState {
+            kind: ContextMenuKind::Tab { ws_idx, tab_idx },
+            x: 0,
+            y: 0,
+            list: MenuListState::new(0),
+        };
+        let idx = menu_item_index(ContextMenuKind::Tab { ws_idx, tab_idx }, "Colour...");
+        app.apply_context_menu_action_via_api(menu, idx);
+    }
+
+    #[test]
+    fn tab_menu_offers_a_colour_entry() {
+        let app = app_with_tab_bar();
+        let _ = app;
+        let idx = menu_item_index(
+            ContextMenuKind::Tab {
+                ws_idx: 0,
+                tab_idx: 0,
+            },
+            "Colour...",
+        );
+        assert!(idx > 0, "colour should sit after the create/rename entries");
+    }
+
+    #[test]
+    fn colouring_a_tab_targets_that_tab_not_the_space() {
+        let mut app = app_with_tab_bar();
+        open_tab_colour_picker(&mut app, 0, 1);
+
+        assert_eq!(app.state.mode, Mode::ColorPicker);
+        assert_eq!(
+            app.state.color_picker.unwrap().target,
+            crate::app::state::ColorTarget::Tab {
+                ws_idx: 0,
+                tab_idx: 1
+            }
+        );
+    }
+
+    #[test]
+    fn applying_a_tab_colour_leaves_the_space_alone() {
+        let mut app = app_with_tab_bar();
+        open_tab_colour_picker(&mut app, 0, 1);
+        app.state.color_picker.as_mut().unwrap().selected = 2;
+
+        crate::app::input::handle_color_picker_key(&mut app.state, KeyEvent::from(KeyCode::Enter));
+
+        assert_eq!(
+            app.state.workspaces[0].tabs[1].color,
+            Some(crate::app::state::AccentColor::ALL[2])
+        );
+        assert_eq!(
+            app.state.workspaces[0].color, None,
+            "colouring a tab must not recolour its space"
+        );
+        assert_eq!(
+            app.state.workspaces[0].tabs[0].color, None,
+            "only the targeted tab should change"
+        );
+    }
+
+    #[test]
+    fn tab_colour_picker_starts_on_the_tabs_current_colour() {
+        let mut app = app_with_tab_bar();
+        app.state.workspaces[0].tabs[1].color = Some(crate::app::state::AccentColor::Peach);
+
+        open_tab_colour_picker(&mut app, 0, 1);
+
+        assert_eq!(
+            app.state.color_picker.unwrap().choice(),
+            Some(crate::app::state::AccentColor::Peach)
+        );
+    }
+
+    #[test]
+    fn clicking_a_swatch_for_a_tab_applies_to_the_tab() {
+        let mut app = app_with_tab_bar();
+        open_tab_colour_picker(&mut app, 0, 1);
+
+        let inner = crate::ui::color_picker_inner_rect(app.state.view.terminal_area).unwrap();
+        let swatch = crate::ui::color_picker_swatch_rect(inner, 4);
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            swatch.x,
+            swatch.y,
+        ));
+        let (apply, _) = crate::ui::color_picker_button_rects(inner);
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            apply.x,
+            apply.y,
+        ));
+
+        assert_eq!(
+            app.state.workspaces[0].tabs[1].color,
+            Some(crate::app::state::AccentColor::ALL[4])
+        );
+    }
+
+    #[test]
+    fn clicking_a_swatch_selects_it() {
+        let mut app = app_with_tab_bar();
+        open_colour_picker(&mut app, 0);
+
+        let inner = crate::ui::color_picker_inner_rect(app.state.view.terminal_area)
+            .expect("picker should fit the terminal area");
+        let target = 3usize;
+        let rect = crate::ui::color_picker_swatch_rect(inner, target);
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            rect.x,
+            rect.y,
+        ));
+
+        assert_eq!(
+            app.state.color_picker.expect("picker still open").selected,
+            target,
+            "clicking a swatch should select it"
+        );
+    }
+
+    #[test]
+    fn clicking_apply_commits_the_clicked_swatch() {
+        let mut app = app_with_tab_bar();
+        open_colour_picker(&mut app, 0);
+
+        let inner = crate::ui::color_picker_inner_rect(app.state.view.terminal_area).unwrap();
+        let swatch = crate::ui::color_picker_swatch_rect(inner, 1);
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            swatch.x,
+            swatch.y,
+        ));
+
+        let (apply, _) = crate::ui::color_picker_button_rects(inner);
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            apply.x,
+            apply.y,
+        ));
+
+        assert_eq!(
+            app.state.workspaces[0].color,
+            Some(crate::app::state::AccentColor::ALL[1])
+        );
+        assert!(app.state.color_picker.is_none());
+    }
+
+    #[test]
+    fn clicking_cancel_discards_the_selection() {
+        let mut app = app_with_tab_bar();
+        app.state.workspaces[0].color = None;
+        open_colour_picker(&mut app, 0);
+
+        let inner = crate::ui::color_picker_inner_rect(app.state.view.terminal_area).unwrap();
+        let swatch = crate::ui::color_picker_swatch_rect(inner, 0);
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            swatch.x,
+            swatch.y,
+        ));
+
+        let (_, cancel) = crate::ui::color_picker_button_rects(inner);
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            cancel.x,
+            cancel.y,
+        ));
+
+        assert_eq!(app.state.workspaces[0].color, None);
+        assert!(app.state.color_picker.is_none());
+    }
+
+    #[test]
+    fn clicking_none_clears_the_colour() {
+        let mut app = app_with_tab_bar();
+        app.state.workspaces[0].color = Some(crate::app::state::AccentColor::Red);
+        open_colour_picker(&mut app, 0);
+
+        let inner = crate::ui::color_picker_inner_rect(app.state.view.terminal_area).unwrap();
+        let none = crate::ui::color_picker_swatch_rect(
+            inner,
+            crate::app::state::ColorPickerState::NONE_INDEX,
+        );
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            none.x,
+            none.y,
+        ));
+        let (apply, _) = crate::ui::color_picker_button_rects(inner);
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            apply.x,
+            apply.y,
+        ));
+
+        assert_eq!(app.state.workspaces[0].color, None);
+    }
+
+    #[test]
+    fn session_close_button_sits_at_the_far_right_of_the_tab_bar() {
+        let app = app_with_tab_bar();
+        let bar = app.state.view.tab_bar_rect;
+        let close = app.state.view.session_close_hit_area;
+
+        assert!(close.width > 0, "close button should be laid out");
+        assert_eq!(
+            close.x + close.width,
+            bar.x + bar.width,
+            "close button should be flush with the right edge"
+        );
+        for area in app
+            .state
+            .view
+            .tab_hit_areas
+            .iter()
+            .filter(|area| area.width > 0)
+        {
+            assert!(
+                area.x + area.width <= close.x,
+                "tabs must not overlap the close button"
+            );
+        }
+        let new_tab = app.state.view.new_tab_hit_area;
+        if new_tab.width > 0 {
+            assert!(
+                new_tab.x + new_tab.width <= close.x,
+                "new tab button must not overlap the close button"
+            );
+        }
+    }
+
+    #[test]
+    fn clicking_session_close_button_asks_before_quitting() {
+        let mut app = app_with_tab_bar();
+        let close = app.state.view.session_close_hit_area;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            close.x,
+            close.y,
+        ));
+
+        assert_eq!(app.state.mode, Mode::ConfirmClose);
+        assert_eq!(
+            app.state.confirm_close_target,
+            crate::app::state::ConfirmCloseTarget::Session
+        );
+        assert!(
+            !app.state.should_quit,
+            "nothing should quit until the prompt is answered"
+        );
+    }
+
+    #[test]
+    fn confirming_session_close_quits() {
+        let mut app = app_with_tab_bar();
+        let close = app.state.view.session_close_hit_area;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            close.x,
+            close.y,
+        ));
+        app.handle_confirm_close_key_via_api(KeyEvent::from(KeyCode::Enter));
+
+        assert!(app.state.should_quit, "confirming should stop the session");
+    }
+
+    #[test]
+    fn cancelling_session_close_keeps_running() {
+        let mut app = app_with_tab_bar();
+        let close = app.state.view.session_close_hit_area;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            close.x,
+            close.y,
+        ));
+        app.handle_confirm_close_key_via_api(KeyEvent::from(KeyCode::Esc));
+
+        assert!(!app.state.should_quit, "cancelling must not quit");
+        assert_eq!(
+            app.state.confirm_close_target,
+            crate::app::state::ConfirmCloseTarget::Workspace,
+            "target must reset after cancelling"
+        );
+    }
+
+    #[test]
+    fn middle_click_on_idle_agent_tab_asks_first() {
+        let mut app = app_with_tab_bar();
+        app.state.workspaces[0].test_add_tab(Some("three"));
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        mark_tab_agent(&mut app, 0, 1, crate::detect::AgentState::Idle);
+        let before = app.state.workspaces[0].tabs.len();
+
+        let target = app.state.view.tab_hit_areas[1];
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Middle),
+            target.x,
+            target.y,
+        ));
+
+        assert_eq!(
+            app.state.mode,
+            Mode::ConfirmClose,
+            "an idle but running agent should still prompt"
+        );
+        assert_eq!(app.state.workspaces[0].tabs.len(), before);
+    }
+
+    #[test]
+    fn middle_click_on_busy_tab_asks_first() {
+        let mut app = app_with_tab_bar();
+        app.state.workspaces[0].test_add_tab(Some("three"));
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        mark_tab_working(&mut app, 0, 1);
+        let before = app.state.workspaces[0].tabs.len();
+
+        let target = app.state.view.tab_hit_areas[1];
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Middle),
+            target.x,
+            target.y,
+        ));
+
+        assert_eq!(
+            app.state.mode,
+            Mode::ConfirmClose,
+            "a tab with running work should prompt before closing"
+        );
+        assert_eq!(
+            app.state.confirm_close_target,
+            crate::app::state::ConfirmCloseTarget::Tab {
+                ws_idx: 0,
+                tab_idx: 1,
+            }
+        );
+        assert_eq!(
+            app.state.workspaces[0].tabs.len(),
+            before,
+            "nothing should close until the prompt is answered"
+        );
+    }
+
+    #[test]
+    fn confirming_busy_tab_prompt_closes_that_tab() {
+        let mut app = app_with_tab_bar();
+        app.state.workspaces[0].test_add_tab(Some("three"));
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        mark_tab_working(&mut app, 0, 1);
+        let before = app.state.workspaces[0].tabs.len();
+
+        let target = app.state.view.tab_hit_areas[1];
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Middle),
+            target.x,
+            target.y,
+        ));
+        app.handle_confirm_close_key_via_api(KeyEvent::from(KeyCode::Enter));
+
+        assert_eq!(app.state.workspaces[0].tabs.len(), before - 1);
+        assert_eq!(
+            app.state.confirm_close_target,
+            crate::app::state::ConfirmCloseTarget::Workspace,
+            "the target must reset so a later workspace prompt is unaffected"
+        );
+    }
+
+    #[test]
+    fn cancelling_busy_tab_prompt_keeps_the_tab() {
+        let mut app = app_with_tab_bar();
+        app.state.workspaces[0].test_add_tab(Some("three"));
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        mark_tab_working(&mut app, 0, 1);
+        let before = app.state.workspaces[0].tabs.len();
+
+        let target = app.state.view.tab_hit_areas[1];
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Middle),
+            target.x,
+            target.y,
+        ));
+        app.handle_confirm_close_key_via_api(KeyEvent::from(KeyCode::Esc));
+
+        assert_eq!(app.state.workspaces[0].tabs.len(), before);
+        assert_eq!(
+            app.state.confirm_close_target,
+            crate::app::state::ConfirmCloseTarget::Workspace
+        );
+    }
+
+    #[test]
+    fn middle_click_off_the_tabs_closes_nothing() {
+        let mut app = app_with_tab_bar();
+        let before = app.state.workspaces[0].tabs.len();
+        let (col, row) = blank_tab_bar_point(&app);
+
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Middle), col, row));
+
+        assert_eq!(
+            app.state.workspaces[0].tabs.len(),
+            before,
+            "middle click on blank tab bar must not close anything"
+        );
+    }
+
+    #[test]
+    fn third_click_on_blank_tab_bar_does_not_create_again() {
+        let mut app = app_with_tab_bar();
+        app.state.prompt_new_tab_name = false;
+        let (col, row) = blank_tab_bar_point(&app);
+
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        assert!(app.state.request_new_tab);
+
+        app.state.request_new_tab = false;
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row));
+        assert!(
+            !app.state.request_new_tab,
+            "the click that completed a pair must not also start the next one"
+        );
+    }
+
+    #[test]
+    fn tabs_and_tab_bar_buttons_are_not_blank_space() {
+        let app = app_with_tab_bar();
+        let bar = app.state.view.tab_bar_rect;
+
+        for area in app
+            .state
+            .view
+            .tab_hit_areas
+            .iter()
+            .filter(|area| area.width > 0)
+        {
+            assert!(
+                !app.state.on_tab_bar_empty_space(area.x, area.y),
+                "a tab cell must not count as blank tab bar"
+            );
+        }
+
+        let new_tab = app.state.view.new_tab_hit_area;
+        if new_tab.width > 0 {
+            assert!(
+                !app.state.on_tab_bar_empty_space(new_tab.x, new_tab.y),
+                "the new tab button must not count as blank tab bar"
+            );
+        }
+
+        assert!(
+            !app.state
+                .on_tab_bar_empty_space(bar.x.saturating_sub(1), bar.y.saturating_add(5)),
+            "points outside the tab bar must not count as blank tab bar"
+        );
+    }
+
     #[test]
     fn wheel_over_tab_bar_switches_tabs() {
         let mut app = app_for_mouse_test();
@@ -3424,10 +4163,19 @@ mod tests {
             .state
             .context_menu_rect()
             .expect("tab context menu rect");
+        let close_row = menu.y
+            + 1
+            + menu_item_index(
+                ContextMenuKind::Tab {
+                    ws_idx: 0,
+                    tab_idx: 1,
+                },
+                "Close",
+            ) as u16;
         app.handle_mouse(mouse(
             MouseEventKind::Down(MouseButton::Left),
             menu.x + 2,
-            menu.y + 3,
+            close_row,
         ));
 
         assert_eq!(app.state.workspaces[0].tabs.len(), 1);

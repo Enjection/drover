@@ -49,9 +49,9 @@ mod terminal;
 
 pub(crate) use self::{
     modal::{
-        handle_global_menu_key, handle_keybind_help_key, handle_navigator_key,
-        insert_keybind_help_query_text, insert_navigator_search_text, insert_rename_input_text,
-        open_new_workspace_dialog,
+        handle_color_picker_key, handle_global_menu_key, handle_keybind_help_key,
+        handle_navigator_key, insert_keybind_help_query_text, insert_navigator_search_text,
+        insert_rename_input_text, open_new_workspace_dialog,
     },
     navigate::{
         terminal_direct_indexed_navigation_action, terminal_direct_non_indexed_navigation_action,
@@ -109,6 +109,7 @@ impl App {
                 Mode::ContextMenu => {
                     self.handle_context_menu_key_via_api(key_event);
                 }
+                Mode::ColorPicker => modal::handle_color_picker_key(&mut self.state, key_event),
                 Mode::Settings => self.handle_settings_key(key_event),
                 Mode::GlobalMenu => handle_global_menu_key(&mut self.state, key_event),
                 Mode::KeybindHelp => handle_keybind_help_key(&mut self.state, key),
@@ -314,6 +315,117 @@ impl App {
                 self.state.sidebar_width_auto = false;
                 self.state.mark_session_dirty();
                 self.state.drag = None;
+                return;
+            }
+        }
+
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && self.state.on_sidebar_empty_space(mouse.column, mouse.row)
+        {
+            let now = std::time::Instant::now();
+            let is_double_click = self
+                .last_sidebar_empty_click
+                .is_some_and(|last| now.duration_since(last) <= super::SIDEBAR_DOUBLE_CLICK_WINDOW);
+            self.last_sidebar_empty_click = Some(now);
+
+            if is_double_click {
+                // Cleared so a third click starts a fresh pair rather than
+                // creating a second space.
+                self.last_sidebar_empty_click = None;
+                self.begin_tui_workspace_create("tui.mouse.workspace.create");
+                return;
+            }
+        }
+
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && self.state.on_tab_bar_empty_space(mouse.column, mouse.row)
+        {
+            let now = std::time::Instant::now();
+            let is_double_click = self
+                .last_tab_bar_empty_click
+                .is_some_and(|last| now.duration_since(last) <= super::SIDEBAR_DOUBLE_CLICK_WINDOW);
+            self.last_tab_bar_empty_click = Some(now);
+
+            if is_double_click {
+                // Cleared so a third click starts a fresh pair rather than
+                // creating a second tab.
+                self.last_tab_bar_empty_click = None;
+                // Deliberately not begin_new_tab: a double click is already a
+                // deliberate gesture, so it creates the tab outright rather
+                // than interrupting with the rename prompt.
+                self.state.create_new_tab_with_default_name();
+                return;
+            }
+        }
+
+        // Colour picker: click a swatch to select it, the buttons to commit.
+        if self.state.mode == Mode::ColorPicker
+            && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+        {
+            // Same rect the overlay is rendered into (ui.rs draws it in the
+            // terminal area, not the whole screen).
+            if let Some(inner) = crate::ui::color_picker_inner_rect(self.state.view.terminal_area) {
+                let (apply, cancel) = crate::ui::color_picker_button_rects(inner);
+                let hits = |rect: ratatui::layout::Rect| {
+                    rect.width > 0
+                        && mouse.column >= rect.x
+                        && mouse.column < rect.x + rect.width
+                        && mouse.row >= rect.y
+                        && mouse.row < rect.y + rect.height
+                };
+
+                if hits(apply) {
+                    modal::color_picker_apply(&mut self.state);
+                    return;
+                }
+                if hits(cancel) {
+                    modal::color_picker_cancel(&mut self.state);
+                    return;
+                }
+                for index in 0..=crate::app::state::ColorPickerState::NONE_INDEX {
+                    if hits(crate::ui::color_picker_swatch_rect(inner, index)) {
+                        if let Some(picker) = self.state.color_picker.as_mut() {
+                            picker.selected = index;
+                        }
+                        return;
+                    }
+                }
+            }
+            return;
+        }
+
+        // The tab bar's rightmost button quits the session. Always confirmed:
+        // it discards every space, tab, and pane at once.
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && self.state.on_session_close_button(mouse.column, mouse.row)
+        {
+            self.state.confirm_close_note = None;
+            self.state.confirm_close_target = crate::app::state::ConfirmCloseTarget::Session;
+            self.state.mode = Mode::ConfirmClose;
+            return;
+        }
+
+        // Middle click closes the tab under the cursor, the way it does in a
+        // browser. Restricted to tab hit areas so middle-click paste inside
+        // panes is untouched.
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Middle)) {
+            if let Some(tab_idx) = self.state.tab_at(mouse.column, mouse.row) {
+                if let Some(ws_idx) = self.state.active {
+                    // Interrupt when something would be lost: a live agent
+                    // session, or any command running in the foreground. A tab
+                    // idling at a shell prompt closes straight away.
+                    let foreground = self.tab_foreground_command(ws_idx, tab_idx);
+                    let occupied =
+                        self.state.tab_has_live_agent(ws_idx, tab_idx) || foreground.is_some();
+                    if self.state.confirm_close && occupied {
+                        self.state.confirm_close_note = foreground;
+                        self.state.confirm_close_target =
+                            crate::app::state::ConfirmCloseTarget::Tab { ws_idx, tab_idx };
+                        self.state.mode = Mode::ConfirmClose;
+                    } else {
+                        self.close_tab_idx_via_api(ws_idx, tab_idx);
+                    }
+                }
                 return;
             }
         }

@@ -12,6 +12,7 @@ use crate::app::AppState;
 const MIN_TAB_WIDTH: u16 = 8;
 const NEW_TAB_WIDTH: u16 = 3;
 const TAB_SCROLL_BUTTON_WIDTH: u16 = 3;
+const SESSION_CLOSE_WIDTH: u16 = 3;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TabBarView {
@@ -20,6 +21,9 @@ pub(crate) struct TabBarView {
     pub scroll_left_hit_area: Rect,
     pub scroll_right_hit_area: Rect,
     pub new_tab_hit_area: Rect,
+    /// Quits the whole session. Pinned to the far right of the bar, unlike the
+    /// new tab button which trails the last tab.
+    pub session_close_hit_area: Rect,
 }
 
 fn tab_width(ws: &crate::workspace::Workspace, tab_idx: usize) -> u16 {
@@ -131,6 +135,30 @@ pub(crate) fn compute_tab_bar_view(
             scroll_left_hit_area: Rect::default(),
             scroll_right_hit_area: Rect::default(),
             new_tab_hit_area: Rect::default(),
+            // Without mouse chrome there is nothing to click.
+            session_close_hit_area: Rect::default(),
+        };
+    }
+
+    // Reserve the session close button at the far right first, then lay the
+    // tabs and their controls out in what is left. Everything below therefore
+    // works against the reduced area.
+    let session_close_hit_area = Rect::new(
+        (area.x + area.width).saturating_sub(SESSION_CLOSE_WIDTH.min(area.width)),
+        area.y,
+        SESSION_CLOSE_WIDTH.min(area.width),
+        1,
+    );
+    let area = Rect::new(
+        area.x,
+        area.y,
+        area.width.saturating_sub(session_close_hit_area.width),
+        area.height,
+    );
+    if area.width == 0 {
+        return TabBarView {
+            session_close_hit_area,
+            ..TabBarView::default()
         };
     }
 
@@ -157,6 +185,7 @@ pub(crate) fn compute_tab_bar_view(
             scroll_left_hit_area: Rect::default(),
             scroll_right_hit_area: Rect::default(),
             new_tab_hit_area,
+            session_close_hit_area,
         };
     }
 
@@ -201,6 +230,7 @@ pub(crate) fn compute_tab_bar_view(
         scroll_left_hit_area: left_hit_area,
         scroll_right_hit_area: right_hit_area,
         new_tab_hit_area,
+        session_close_hit_area,
     }
 }
 
@@ -321,8 +351,15 @@ pub(super) fn render_tab_bar(app: &AppState, frame: &mut Frame, area: Rect) {
             continue;
         }
         let active = idx == ws.active_tab;
+        // A tab's own colour wins; otherwise it inherits the space's, so the tab
+        // bar shows which space you are in without a separate strip.
+        let active_bg = tab
+            .color
+            .or(ws.color)
+            .map(|color| color.resolve(p))
+            .unwrap_or(p.accent);
         let style = if active {
-            let base = Style::default().fg(panel_contrast_fg(p)).bg(p.accent);
+            let base = Style::default().fg(panel_contrast_fg(p)).bg(active_bg);
             if tab.is_auto_named() {
                 base
             } else {
@@ -340,6 +377,18 @@ pub(super) fn render_tab_bar(app: &AppState, frame: &mut Frame, area: Rect) {
         let name = tab_chrome_label(ws, idx);
         let text = format!(" {:width$}", name, width = width.saturating_sub(1));
         frame.render_widget(Paragraph::new(text).style(style), rect);
+
+        // An inactive tab with its own colour gets a ribbon in its leading
+        // cell, which the label already leaves blank. The active tab shows the
+        // colour as its background instead, so a ribbon there would be noise.
+        if !active && rect.width > 0 {
+            if let Some(color) = tab.color.map(|color| color.resolve(p)) {
+                frame.render_widget(
+                    Paragraph::new("▎").style(Style::default().fg(color).bg(p.surface0)),
+                    Rect::new(rect.x, rect.y, 1, 1),
+                );
+            }
+        }
     }
 
     if let Some(crate::app::state::DragState {
@@ -364,6 +413,15 @@ pub(super) fn render_tab_bar(app: &AppState, frame: &mut Frame, area: Rect) {
         frame.render_widget(
             Paragraph::new(" + ").style(Style::default().fg(p.overlay1)),
             app.view.new_tab_hit_area,
+        );
+    }
+
+    // Quitting the session is destructive, so this reads in the warning colour
+    // rather than the muted tone used by the other tab bar controls.
+    if app.mouse_capture && app.view.session_close_hit_area.width > 0 {
+        frame.render_widget(
+            Paragraph::new(" × ").style(Style::default().fg(p.red)),
+            app.view.session_close_hit_area,
         );
     }
 

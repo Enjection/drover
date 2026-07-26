@@ -788,12 +788,23 @@ pub(super) fn render_sidebar_collapsed(app: &AppState, frame: &mut Frame, area: 
         } else {
             Style::default()
         };
-        let num_style = if is_selected {
-            Style::default().fg(p.overlay1).bg(p.surface0)
-        } else if is_active {
-            Style::default().fg(p.text).bg(p.surface_dim)
-        } else {
-            Style::default().fg(p.overlay0)
+        // Collapsed rows have no room for a ribbon, so a coloured space wears
+        // its colour as the number's background instead. Selection still reads
+        // from the rest of the row, which keeps its own background.
+        let num_style = match ws.color.map(|color| color.resolve(p)) {
+            Some(color) => {
+                let base = Style::default()
+                    .fg(super::widgets::panel_contrast_fg(p))
+                    .bg(color);
+                if is_selected || is_active {
+                    base.add_modifier(Modifier::BOLD)
+                } else {
+                    base
+                }
+            }
+            None if is_selected => Style::default().fg(p.overlay1).bg(p.surface0),
+            None if is_active => Style::default().fg(p.text).bg(p.surface_dim),
+            None => Style::default().fg(p.overlay0),
         };
 
         if is_selected || is_active {
@@ -1233,21 +1244,48 @@ fn render_workspace_list(
             if row_index as u16 >= row_height || row_y + row_index as u16 >= list_bottom {
                 break;
             }
+            // A space with a chosen colour gets a stripe in the leading cell.
+            // It replaces an existing blank, so nothing shifts, and the group
+            // chevron takes the colour instead of occupying a second cell.
+            let color_picker = app
+                .workspaces
+                .get(card.ws_idx)
+                .and_then(|ws| ws.color)
+                .map(|color| color.resolve(p));
+            let stripe = |rest: &'static str| match color_picker {
+                Some(color) => vec![
+                    Span::styled("▎", Style::default().fg(color)),
+                    Span::raw(rest),
+                ],
+                None => vec![Span::raw(" "), Span::raw(rest)],
+            };
+
             let mut spans = Vec::new();
             if row_index == 0 {
                 if card.indented {
-                    spans.push(Span::raw("   "));
+                    spans.extend(stripe("  "));
                 } else if let Some((_, collapsed)) = parent_group.as_ref() {
                     spans.push(Span::styled(
                         if *collapsed { "▸" } else { "▾" },
-                        Style::default().fg(p.accent),
+                        Style::default().fg(color_picker.unwrap_or(p.accent)),
                     ));
                     spans.push(Span::raw(" "));
                 } else {
-                    spans.push(Span::raw(" "));
+                    spans.extend(stripe(""));
                 }
             } else {
-                spans.push(Span::raw(if card.indented { "     " } else { "   " }));
+                // Continuation rows carry the stripe too, so a coloured space
+                // reads as one block rather than a tint on its first line. The
+                // stripe takes the leading blank, so the row width is unchanged.
+                match color_picker {
+                    Some(color) => {
+                        spans.push(Span::styled("▎", Style::default().fg(color)));
+                        spans.push(Span::raw(if card.indented { "    " } else { "  " }));
+                    }
+                    None => {
+                        spans.push(Span::raw(if card.indented { "     " } else { "   " }));
+                    }
+                }
             }
             let prefix_width = if row_index == 0 {
                 if card.indented {
@@ -1539,7 +1577,10 @@ mod tests {
         let first = row_text(buffer, body.y, 25);
         let second = row_text(buffer, body.y + 1, 25);
         assert!(first.contains("one"));
-        assert_eq!(second, "   pi");
+        assert_eq!(
+            second, "   pi · /srv/app",
+            "the agent row should carry its working directory"
+        );
         assert!(!first.contains("working"));
         assert!(!second.contains("working"));
 
@@ -2044,6 +2085,43 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(detail_area.x, detail_area.y)].symbol(), "1");
         assert_eq!(buffer[(detail_area.x, detail_area.y + 1)].symbol(), "2");
+    }
+
+    #[test]
+    fn collapsed_sidebar_shows_space_colour_behind_the_number() {
+        use crate::app::state::AccentColor;
+
+        let mut app = crate::app::state::AppState::test_new();
+        app.workspaces = vec![
+            Workspace::test_new("plain"),
+            Workspace::test_new("coloured"),
+        ];
+        app.workspaces[1].color = Some(AccentColor::Teal);
+        app.ensure_test_terminals();
+
+        let area = Rect::new(0, 0, 4, 12);
+        let (ws_area, _, _) = collapsed_sidebar_sections(area);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height))
+            .expect("test terminal should initialize");
+        terminal
+            .draw(|frame| render_sidebar_collapsed(&app, frame, area))
+            .expect("collapsed sidebar should render");
+
+        let buffer = terminal.backend().buffer();
+        let plain = &buffer[(ws_area.x, ws_area.y)];
+        let coloured = &buffer[(ws_area.x, ws_area.y + 1)];
+
+        assert_eq!(coloured.symbol(), "2");
+        assert_eq!(
+            coloured.style().bg,
+            Some(AccentColor::Teal.resolve(&app.palette)),
+            "a collapsed row has no space for a ribbon, so the colour has to be the number's background"
+        );
+        assert_ne!(
+            plain.style().bg,
+            coloured.style().bg,
+            "an uncoloured space must not pick up the colour"
+        );
     }
 
     #[test]
