@@ -1512,10 +1512,17 @@ mod tests {
         assert!(first.starts_with('w'));
         assert!(second.starts_with('w'));
         assert_ne!(first, second);
-        assert!(first.len() <= 3, "unexpectedly long workspace id: {first}");
+
+        // Length is asserted against the encoder directly rather than against
+        // whatever the shared counter happens to be: `generate_workspace_id`
+        // reads a process-global counter, so any other test that makes a
+        // workspace first would otherwise decide how long these ids are.
+        assert_eq!(encode_public_number(1).len(), 1);
+        assert_eq!(encode_public_number(32).len(), 1);
+        assert_eq!(encode_public_number(33).len(), 2);
         assert!(
-            second.len() <= 3,
-            "unexpectedly long workspace id: {second}"
+            encode_public_number(1024).len() <= 2,
+            "a thousand spaces should still encode to a short handle"
         );
     }
 
