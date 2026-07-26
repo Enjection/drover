@@ -1158,6 +1158,7 @@ mod tests {
     fn agent_entry(primary_tab_label: Option<&str>, agent_label: Option<&str>) -> AgentPanelEntry {
         AgentPanelEntry {
             ws_idx: 0,
+            cwd: std::path::PathBuf::new(),
             tab_idx: 0,
             pane_id: PaneId::from_raw(1),
             primary_label: "herdr".into(),

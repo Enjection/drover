@@ -304,7 +304,7 @@ mod tests {
         assert_eq!(frame.hyperlinks, vec![uri.to_owned()]);
         assert_eq!(
             frame_digest(&frame),
-            "ce383feeaac30922502b7c4f8af53b5ca30e816ec4503ca6d015738b584da487"
+            "32459c639f4b2b44f8c95ac09b377c96c0e85eb478b1e2db676efd9ccb9cf930"
         );
     }
 

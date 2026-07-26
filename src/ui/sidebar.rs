@@ -29,6 +29,7 @@ pub(crate) struct AgentPanelEntry {
     pub pane_label: Option<String>,
     pub terminal_title: Option<String>,
     pub terminal_title_stripped: Option<String>,
+    pub cwd: std::path::PathBuf,
     pub agent_label: Option<String>,
     pub agent_kind_label: Option<String>,
     pub agent: Option<crate::detect::Agent>,
@@ -169,6 +170,7 @@ fn collect_agent_panel_entries_with_runtimes(
                         pane_label: detail.pane_label,
                         terminal_title: detail.terminal_title,
                         terminal_title_stripped: detail.terminal_title_stripped,
+                        cwd: detail.cwd,
                         agent_label: Some(detail.agent_label),
                         agent_kind_label: detail.agent_kind_label,
                         agent: detail.agent,
@@ -210,6 +212,7 @@ fn workspace_row_height(app: &AppState, ws: &crate::workspace::Workspace, indent
         SpaceTokenContext {
             workspace: &label,
             branch: ws.branch().as_deref(),
+            cwd: Some(ws.identity_cwd.as_path()),
             state_text: state_label(state, seen),
             ahead_behind: ws.git_ahead_behind(),
             tokens: &token_values,
@@ -941,6 +944,7 @@ fn resolved_token_spans(
             | ResolvedTokenKind::Pane(text)
             | ResolvedTokenKind::Agent(text)
             | ResolvedTokenKind::TerminalTitle(text)
+            | ResolvedTokenKind::Cwd(text)
             | ResolvedTokenKind::Branch(text)
             | ResolvedTokenKind::Custom(text) => display_width(text),
             _ => 0,
@@ -1074,6 +1078,14 @@ fn resolved_token_spans(
                         apply_token_style(Style::default().fg(p.red), token.style),
                     ));
                 }
+            }
+            ResolvedTokenKind::Cwd(text) => {
+                // Narrowed rather than clipped: the tail of a path is the part
+                // that identifies it, so losing the parents beats losing it.
+                spans.push(Span::styled(
+                    tokens::fit_path(text, budgets[index]),
+                    apply_token_style(custom_style, token.style),
+                ));
             }
             ResolvedTokenKind::TerminalTitle(text) | ResolvedTokenKind::Custom(text) => {
                 spans.push(Span::styled(
@@ -1209,6 +1221,7 @@ fn render_workspace_list(
             SpaceTokenContext {
                 workspace: &display_label,
                 branch: ws.branch().as_deref(),
+                cwd: Some(ws.identity_cwd.as_path()),
                 state_text: state_label(display_state, display_seen),
                 ahead_behind: ws.git_ahead_behind(),
                 tokens: &token_values,
@@ -1511,6 +1524,8 @@ mod tests {
         let terminal_state = app.terminals.get_mut(&terminal_id).unwrap();
         terminal_state.detected_agent = Some(Agent::Pi);
         terminal_state.state = AgentState::Working;
+        // Pinned so the rendered directory does not depend on where the tests run.
+        terminal_state.cwd = std::path::PathBuf::from("/srv/app");
 
         let area = Rect::new(0, 0, 26, 20);
         let mut terminal = Terminal::new(TestBackend::new(26, 20)).unwrap();

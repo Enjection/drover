@@ -110,6 +110,8 @@ pub enum AgentSidebarToken {
     Agent,
     TerminalTitle,
     TerminalTitleStripped,
+    /// Directory the pane's terminal is in.
+    Cwd,
     Custom(String),
     Styled {
         token: Box<AgentSidebarToken>,
@@ -123,6 +125,7 @@ pub enum SpaceSidebarToken {
     StateText,
     Workspace,
     Branch,
+    Cwd,
     GitStatus,
     Custom(String),
     Styled {
@@ -240,6 +243,7 @@ fn agent_token_name(token: &AgentSidebarToken) -> String {
         AgentSidebarToken::Agent => "agent".into(),
         AgentSidebarToken::TerminalTitle => "terminal_title".into(),
         AgentSidebarToken::TerminalTitleStripped => "terminal_title_stripped".into(),
+        AgentSidebarToken::Cwd => "cwd".into(),
         AgentSidebarToken::Custom(name) => format!("${name}"),
         AgentSidebarToken::Styled { token, .. } => agent_token_name(token),
     }
@@ -251,6 +255,7 @@ fn space_token_name(token: &SpaceSidebarToken) -> String {
         SpaceSidebarToken::StateText => "state_text".into(),
         SpaceSidebarToken::Workspace => "workspace".into(),
         SpaceSidebarToken::Branch => "branch".into(),
+        SpaceSidebarToken::Cwd => "cwd".into(),
         SpaceSidebarToken::GitStatus => "git_status".into(),
         SpaceSidebarToken::Custom(name) => format!("${name}"),
         SpaceSidebarToken::Styled { token, .. } => space_token_name(token),
@@ -294,6 +299,7 @@ impl<'de> Deserialize<'de> for AgentSidebarToken {
                 ("agent", Self::Agent),
                 ("terminal_title", Self::TerminalTitle),
                 ("terminal_title_stripped", Self::TerminalTitleStripped),
+                ("cwd", Self::Cwd),
             ],
         )
         .map_err(serde::de::Error::custom)?;
@@ -337,6 +343,7 @@ impl<'de> Deserialize<'de> for SpaceSidebarToken {
                 ("state_text", Self::StateText),
                 ("workspace", Self::Workspace),
                 ("branch", Self::Branch),
+                ("cwd", Self::Cwd),
                 ("git_status", Self::GitStatus),
             ],
         )
@@ -396,7 +403,7 @@ impl Default for AgentsSidebarConfig {
                     AgentSidebarToken::Workspace,
                     AgentSidebarToken::Tab,
                 ],
-                vec![AgentSidebarToken::Agent],
+                vec![AgentSidebarToken::Agent, AgentSidebarToken::Cwd],
             ],
             rows_by_agent: BTreeMap::new(),
             row_gap: DEFAULT_SIDEBAR_ROW_GAP,
@@ -417,7 +424,11 @@ impl Default for SpacesSidebarConfig {
         Self {
             rows: vec![
                 vec![SpaceSidebarToken::StateIcon, SpaceSidebarToken::Workspace],
-                vec![SpaceSidebarToken::Branch, SpaceSidebarToken::GitStatus],
+                vec![
+                    SpaceSidebarToken::Branch,
+                    SpaceSidebarToken::GitStatus,
+                    SpaceSidebarToken::Cwd,
+                ],
             ],
             row_gap: DEFAULT_SIDEBAR_ROW_GAP,
         }
@@ -446,7 +457,7 @@ mod tests {
                     AgentSidebarToken::Workspace,
                     AgentSidebarToken::Tab,
                 ],
-                vec![AgentSidebarToken::Agent],
+                vec![AgentSidebarToken::Agent, AgentSidebarToken::Cwd],
             ]
         );
         assert!(config.agents.rows_by_agent.is_empty());
@@ -455,7 +466,11 @@ mod tests {
             config.spaces.rows,
             vec![
                 vec![SpaceSidebarToken::StateIcon, SpaceSidebarToken::Workspace],
-                vec![SpaceSidebarToken::Branch, SpaceSidebarToken::GitStatus],
+                vec![
+                    SpaceSidebarToken::Branch,
+                    SpaceSidebarToken::GitStatus,
+                    SpaceSidebarToken::Cwd,
+                ],
             ]
         );
         assert_eq!(config.spaces.row_gap, 0);

@@ -3,6 +3,7 @@ use crate::config::{
     AgentSidebarToken, AgentsSidebarConfig, SidebarTokenStyle, SpaceSidebarToken,
     SpacesSidebarConfig,
 };
+use crate::ui::text::{display_width, truncate_end};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResolvedToken {
@@ -19,6 +20,7 @@ pub(super) enum ResolvedTokenKind {
     Pane(String),
     Agent(String),
     TerminalTitle(String),
+    Cwd(String),
     Branch(String),
     GitStatus { ahead: usize, behind: usize },
     Custom(String),
@@ -44,45 +46,47 @@ pub(super) fn agent_rows(
         .rows_for_agent(entry.agent)
         .iter()
         .filter_map(|row| {
-            let resolved = row
-                .iter()
-                .filter_map(|configured| {
-                    let (token, style) = configured.parts();
-                    let kind = match token {
-                        AgentSidebarToken::StateIcon => Some(ResolvedTokenKind::StateIcon),
-                        AgentSidebarToken::StateText => {
-                            Some(ResolvedTokenKind::StateText(state_text.to_string()))
-                        }
-                        AgentSidebarToken::Workspace => {
-                            Some(ResolvedTokenKind::Workspace(entry.primary_label.clone()))
-                        }
-                        AgentSidebarToken::Tab => {
-                            entry.primary_tab_label.clone().map(ResolvedTokenKind::Tab)
-                        }
-                        AgentSidebarToken::Pane => {
-                            entry.pane_label.clone().map(ResolvedTokenKind::Pane)
-                        }
-                        AgentSidebarToken::Agent => {
-                            entry.agent_label.clone().map(ResolvedTokenKind::Agent)
-                        }
-                        AgentSidebarToken::TerminalTitle => entry
-                            .terminal_title
-                            .clone()
-                            .map(ResolvedTokenKind::TerminalTitle),
-                        AgentSidebarToken::TerminalTitleStripped => entry
-                            .terminal_title_stripped
-                            .clone()
-                            .map(ResolvedTokenKind::TerminalTitle),
-                        AgentSidebarToken::Custom(name) => entry
-                            .tokens
-                            .get(name)
-                            .cloned()
-                            .map(ResolvedTokenKind::Custom),
-                        AgentSidebarToken::Styled { .. } => None,
-                    }?;
-                    Some(ResolvedToken::new(kind, style))
-                })
-                .collect::<Vec<_>>();
+            let resolved =
+                row.iter()
+                    .filter_map(|configured| {
+                        let (token, style) = configured.parts();
+                        let kind = match token {
+                            AgentSidebarToken::StateIcon => Some(ResolvedTokenKind::StateIcon),
+                            AgentSidebarToken::StateText => {
+                                Some(ResolvedTokenKind::StateText(state_text.to_string()))
+                            }
+                            AgentSidebarToken::Workspace => {
+                                Some(ResolvedTokenKind::Workspace(entry.primary_label.clone()))
+                            }
+                            AgentSidebarToken::Tab => {
+                                entry.primary_tab_label.clone().map(ResolvedTokenKind::Tab)
+                            }
+                            AgentSidebarToken::Pane => {
+                                entry.pane_label.clone().map(ResolvedTokenKind::Pane)
+                            }
+                            AgentSidebarToken::Agent => {
+                                entry.agent_label.clone().map(ResolvedTokenKind::Agent)
+                            }
+                            AgentSidebarToken::TerminalTitle => entry
+                                .terminal_title
+                                .clone()
+                                .map(ResolvedTokenKind::TerminalTitle),
+                            AgentSidebarToken::TerminalTitleStripped => entry
+                                .terminal_title_stripped
+                                .clone()
+                                .map(ResolvedTokenKind::TerminalTitle),
+                            AgentSidebarToken::Cwd => home_relative_path(&entry.cwd, home_dir())
+                                .map(ResolvedTokenKind::Cwd),
+                            AgentSidebarToken::Custom(name) => entry
+                                .tokens
+                                .get(name)
+                                .cloned()
+                                .map(ResolvedTokenKind::Custom),
+                            AgentSidebarToken::Styled { .. } => None,
+                        }?;
+                        Some(ResolvedToken::new(kind, style))
+                    })
+                    .collect::<Vec<_>>();
             (!resolved.is_empty()).then_some(resolved)
         })
         .collect()
@@ -91,6 +95,7 @@ pub(super) fn agent_rows(
 pub(super) struct SpaceTokenContext<'a> {
     pub workspace: &'a str,
     pub branch: Option<&'a str>,
+    pub cwd: Option<&'a std::path::Path>,
     pub state_text: &'a str,
     pub ahead_behind: Option<(usize, usize)>,
     pub tokens: &'a std::collections::HashMap<String, String>,
@@ -121,6 +126,10 @@ pub(super) fn space_rows(
                             .branch
                             .map(|branch| ResolvedTokenKind::Branch(branch.to_string())),
                         SpaceSidebarToken::Branch => None,
+                        SpaceSidebarToken::Cwd => context
+                            .cwd
+                            .and_then(|cwd| home_relative_path(cwd, home_dir()))
+                            .map(ResolvedTokenKind::Cwd),
                         SpaceSidebarToken::GitStatus if !context.suppress_git_details => context
                             .ahead_behind
                             .filter(|(ahead, behind)| *ahead > 0 || *behind > 0)
@@ -160,6 +169,7 @@ mod tests {
     fn entry() -> AgentPanelEntry {
         AgentPanelEntry {
             ws_idx: 0,
+            cwd: std::path::PathBuf::new(),
             tab_idx: 0,
             pane_id: crate::layout::PaneId::from_raw(1),
             primary_label: "repo".into(),
@@ -296,6 +306,7 @@ mod tests {
                 SpaceTokenContext {
                     workspace: "feature",
                     branch: Some("worktree/feature"),
+                    cwd: None,
                     state_text: "idle",
                     ahead_behind: Some((2, 1)),
                     tokens: &std::collections::HashMap::new(),
@@ -323,6 +334,7 @@ mod tests {
                 SpaceTokenContext {
                     workspace: "repo",
                     branch: None,
+                    cwd: None,
                     state_text: "idle",
                     ahead_behind: None,
                     tokens: &tokens,
@@ -333,5 +345,170 @@ mod tests {
                 "2 changes".into()
             ))]]
         );
+    }
+}
+
+/// Home directory, resolved once.
+///
+/// Read at startup rather than per render: this runs for every agent row on
+/// every frame, and tests elsewhere mutate HOME, which would otherwise make
+/// rendering depend on which test happened to be running.
+fn home_dir() -> Option<&'static str> {
+    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| std::env::var("HOME").ok().filter(|home| !home.is_empty()))
+        .as_deref()
+}
+
+/// A directory as it should read in the sidebar, with `$HOME` collapsed to `~`.
+///
+/// The full path is kept here; narrowing it to the space available is
+/// [`fit_path`]'s job at render time, when the budget is actually known.
+/// Returns None for an empty path so the token disappears rather than
+/// rendering blank.
+pub(crate) fn home_relative_path(path: &std::path::Path, home: Option<&str>) -> Option<String> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let mut display = raw.to_string();
+    if let Some(home) = home {
+        if !home.is_empty() && (display == home || display.starts_with(&format!("{home}/"))) {
+            display = format!("~{}", &display[home.len()..]);
+        }
+    }
+    Some(display)
+}
+
+/// Narrows a directory to `budget` columns by initialling its parent
+/// components: `~/homespace/jspace` becomes `~/h/jspace`.
+///
+/// The last component is what identifies the directory, so it survives intact
+/// while everything above it shrinks to one character — enough to still tell
+/// two sibling trees apart. Paths that already fit are left exactly as they
+/// are, so the common case reads normally.
+pub(crate) fn fit_path(display: &str, budget: usize) -> String {
+    if display_width(display) <= budget {
+        return display.to_string();
+    }
+
+    let rooted = display.starts_with('/');
+    let parts: Vec<&str> = display.split('/').filter(|part| !part.is_empty()).collect();
+    // Nothing to gain when there is no parent to shorten.
+    if parts.len() < 2 {
+        return truncate_end(display, budget);
+    }
+
+    let (last, parents) = parts.split_last().expect("checked non-empty above");
+    let mut out = String::new();
+    if rooted {
+        out.push('/');
+    }
+    for parent in parents {
+        out.push_str(&initial(parent));
+        out.push('/');
+    }
+    out.push_str(last);
+
+    truncate_end(&out, budget)
+}
+
+/// One character standing in for a path component, keeping the leading dot of
+/// hidden directories so `.config` reads as `.c` rather than a bare `.`.
+fn initial(component: &str) -> String {
+    let mut chars = component.chars();
+    match chars.next() {
+        Some('.') => match chars.next() {
+            Some(second) => format!(".{second}"),
+            None => ".".to_string(),
+        },
+        Some(first) => first.to_string(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod cwd_tests {
+    use super::{fit_path, home_relative_path};
+    use std::path::Path;
+
+    // Home is passed in rather than read from the environment, so these do not
+    // depend on the machine or on tests elsewhere mutating HOME.
+    const HOME: &str = "/Users/test";
+
+    #[test]
+    fn empty_path_yields_no_token() {
+        assert_eq!(home_relative_path(Path::new(""), Some(HOME)), None);
+    }
+
+    #[test]
+    fn home_collapses_to_tilde() {
+        assert_eq!(
+            home_relative_path(Path::new(HOME), Some(HOME)),
+            Some("~".to_string()),
+            "the home directory itself should render as ~"
+        );
+        assert_eq!(
+            home_relative_path(Path::new("/Users/test/a/b/c"), Some(HOME)),
+            Some("~/a/b/c".to_string()),
+            "the whole path is kept; narrowing happens at render time"
+        );
+    }
+
+    #[test]
+    fn a_path_merely_prefixed_by_home_is_not_collapsed() {
+        // "/Users/testOther" must not be treated as living under "/Users/test".
+        let rendered = home_relative_path(Path::new("/Users/testOther"), Some(HOME)).unwrap();
+        assert!(!rendered.starts_with('~'), "got {rendered}");
+    }
+
+    #[test]
+    fn absent_home_leaves_paths_absolute() {
+        assert_eq!(
+            home_relative_path(Path::new("/Users/test/src"), None),
+            Some("/Users/test/src".to_string())
+        );
+    }
+
+    #[test]
+    fn paths_that_fit_are_untouched() {
+        assert_eq!(fit_path("~/homespace/jspace", 40), "~/homespace/jspace");
+        assert_eq!(fit_path("/var/log", 20), "/var/log");
+    }
+
+    #[test]
+    fn parents_shrink_to_initials_when_the_path_is_too_wide() {
+        assert_eq!(fit_path("~/homespace/jspace", 12), "~/h/jspace");
+        assert_eq!(fit_path("~/one/two/three/lastdir", 15), "~/o/t/t/lastdir");
+        // Already as narrow as initialling can make it.
+        assert_eq!(fit_path("~/a/b/c/lastdir", 15), "~/a/b/c/lastdir");
+    }
+
+    #[test]
+    fn rooted_paths_keep_their_leading_slash() {
+        assert_eq!(fit_path("/absolute/dir1", 10), "/a/dir1");
+        assert_eq!(fit_path("/var/log/nginx/access", 13), "/v/l/n/access");
+    }
+
+    #[test]
+    fn hidden_directories_keep_a_letter_after_the_dot() {
+        // A bare "." would say nothing about which hidden directory it was.
+        assert_eq!(fit_path("~/.config/herdr/panes", 12), "~/.c/h/panes");
+    }
+
+    #[test]
+    fn a_last_component_too_wide_to_fit_is_clipped() {
+        let fitted = fit_path("~/homespace/an-extremely-long-directory-name", 10);
+        assert!(
+            crate::ui::text::display_width(&fitted) <= 10,
+            "must never overflow its budget, got {fitted:?}"
+        );
+    }
+
+    #[test]
+    fn a_single_component_has_nothing_to_shorten() {
+        assert_eq!(fit_path("~", 1), "~");
+        let fitted = fit_path("/verylongsinglecomponent", 8);
+        assert!(crate::ui::text::display_width(&fitted) <= 8, "{fitted:?}");
     }
 }

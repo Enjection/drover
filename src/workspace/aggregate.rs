@@ -15,6 +15,8 @@ pub struct PaneDetail {
     pub pane_label: Option<String>,
     pub terminal_title: Option<String>,
     pub terminal_title_stripped: Option<String>,
+    /// Directory the pane's terminal is in, for showing where an agent works.
+    pub cwd: std::path::PathBuf,
     pub agent_label: String,
     pub agent_kind_label: Option<String>,
     pub agent: Option<Agent>,
@@ -66,6 +68,7 @@ impl Tab {
                         .or_else(|| terminal.manual_label.clone()),
                     terminal_title: terminal.terminal_title.clone(),
                     terminal_title_stripped: terminal.terminal_title_stripped(),
+                    cwd: terminal.cwd.clone(),
                     agent_label,
                     agent_kind_label,
                     agent: terminal.effective_known_agent(),
