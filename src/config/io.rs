@@ -864,6 +864,25 @@ resume_agents_on_restore = true
     }
 
     #[test]
+    fn load_live_config_parses_agent_resume_args() {
+        let loaded = load_live_config_from_str(
+            r#"
+[session]
+agent_resume_args = { claude = ["--dangerously-skip-permissions"] }
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            loaded.config.session.agent_resume_args.get("claude"),
+            Some(&vec!["--dangerously-skip-permissions".to_string()]),
+            "resume args must survive parsing, or restarts silently drop the flags"
+        );
+        assert!(loaded.diagnostics.is_empty());
+        assert!(loaded.invalid_sections.is_empty());
+    }
+
+    #[test]
     fn load_live_config_warns_about_unknown_top_level_sections() {
         let loaded = load_live_config_from_str(
             r#"

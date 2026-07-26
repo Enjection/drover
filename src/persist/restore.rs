@@ -23,7 +23,7 @@ use super::{
 };
 
 struct AgentRestoreState<'a> {
-    enabled: bool,
+    policy: &'a crate::agent_resume::AgentResumePolicy,
     resumed_sessions: &'a mut HashSet<String>,
 }
 
@@ -37,7 +37,7 @@ struct PaneRestoreStartup<'a> {
 struct RestoreRuntimeContext<'a> {
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'a>,
-    resume_agents_on_restore: bool,
+    agent_resume: &'a crate::agent_resume::AgentResumePolicy,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<AtomicBool>,
@@ -70,7 +70,7 @@ pub fn restore(
     scrollback_limit_bytes: usize,
     default_shell: &str,
     shell_mode: crate::config::ShellModeConfig,
-    resume_agents_on_restore: bool,
+    agent_resume: &crate::agent_resume::AgentResumePolicy,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<AtomicBool>,
@@ -83,7 +83,7 @@ pub fn restore(
         cols,
         scrollback_limit_bytes,
         crate::pane::PaneShellConfig::new(default_shell, shell_mode),
-        resume_agents_on_restore,
+        agent_resume,
         &mut imported_panes,
         events,
         render_notify,
@@ -109,7 +109,9 @@ pub fn restore_handoff(
         80,
         scrollback_limit_bytes,
         crate::pane::PaneShellConfig::new(default_shell, shell_mode),
-        true,
+        // A handoff carries live processes across, so nothing is relaunched;
+        // the policy only matters for panes that have to be respawned.
+        &crate::agent_resume::AgentResumePolicy::enabled(true),
         imports,
         events,
         render_notify,
@@ -192,7 +194,7 @@ fn restore_with_imports_strict(
     cols: u16,
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
-    resume_agents_on_restore: bool,
+    agent_resume: &crate::agent_resume::AgentResumePolicy,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
@@ -205,7 +207,7 @@ fn restore_with_imports_strict(
         cols,
         scrollback_limit_bytes,
         shell_config,
-        resume_agents_on_restore,
+        agent_resume,
         imported_panes,
         events,
         render_notify,
@@ -232,7 +234,7 @@ fn restore_with_imports(
     cols: u16,
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
-    resume_agents_on_restore: bool,
+    agent_resume: &crate::agent_resume::AgentResumePolicy,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
@@ -245,7 +247,7 @@ fn restore_with_imports(
         cols,
         scrollback_limit_bytes,
         shell_config,
-        resume_agents_on_restore,
+        agent_resume,
         imported_panes,
         events,
         render_notify,
@@ -261,7 +263,7 @@ fn restore_with_imports_and_failures(
     cols: u16,
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
-    resume_agents_on_restore: bool,
+    agent_resume: &crate::agent_resume::AgentResumePolicy,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
@@ -276,7 +278,7 @@ fn restore_with_imports_and_failures(
         let runtime_context = RestoreRuntimeContext {
             scrollback_limit_bytes,
             shell_config,
-            resume_agents_on_restore,
+            agent_resume,
             events: events.clone(),
             render_notify: render_notify.clone(),
             render_dirty: render_dirty.clone(),
@@ -501,7 +503,7 @@ fn restore_tab(
             old_id.and_then(|old_id| history.and_then(|history| history.panes.get(old_id)));
         let startup = {
             let mut agent_restore = AgentRestoreState {
-                enabled: runtime_context.resume_agents_on_restore,
+                policy: runtime_context.agent_resume,
                 resumed_sessions: resumed_agent_sessions,
             };
             pane_restore_startup(saved_agent_session, saved_history, &mut agent_restore)
@@ -743,7 +745,7 @@ fn pane_restore_startup<'a>(
     // presentation history into that terminal, even when this pane is a
     // duplicate suppressed by session de-duplication.
     let restore_plan =
-        session.and_then(|session| restore_plan_for_snapshot(session, agent_restore.enabled));
+        session.and_then(|session| restore_plan_for_snapshot(session, agent_restore.policy));
     let has_native_agent_restore = restore_plan.is_some();
     // Reserve before spawning so later panes in the same restore pass cannot
     // launch the same native agent session. The caller rolls this reservation
@@ -780,13 +782,10 @@ fn pane_restore_startup<'a>(
 
 fn restore_plan_for_snapshot(
     session: &PaneAgentSessionSnapshot,
-    resume_agents_on_restore: bool,
+    agent_resume: &crate::agent_resume::AgentResumePolicy,
 ) -> Option<crate::agent_resume::AgentResumePlan> {
-    if !resume_agents_on_restore {
-        return None;
-    }
     let persisted = persisted_agent_session_from_snapshot(session)?;
-    crate::agent_resume::plan(&session.source, &session.agent, &persisted.session_ref)
+    agent_resume.plan_for(&session.source, &session.agent, &persisted.session_ref)
 }
 
 fn persisted_agent_session_from_snapshot(
@@ -813,10 +812,10 @@ fn restored_terminal_agent_session(
 #[cfg(test)]
 fn take_restore_plan_for_snapshot(
     session: &PaneAgentSessionSnapshot,
-    resume_agents_on_restore: bool,
+    agent_resume: &crate::agent_resume::AgentResumePolicy,
     resumed_agent_sessions: &mut HashSet<String>,
 ) -> Option<crate::agent_resume::AgentResumePlan> {
-    restore_plan_for_snapshot(session, resume_agents_on_restore)
+    restore_plan_for_snapshot(session, agent_resume)
         .filter(|plan| resumed_agent_sessions.insert(plan.dedupe_key.clone()))
 }
 
@@ -913,6 +912,14 @@ fn collect_ids_inner(node: &Node, ids: &mut Vec<PaneId>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn policy_on() -> crate::agent_resume::AgentResumePolicy {
+        crate::agent_resume::AgentResumePolicy::enabled(true)
+    }
+
+    fn policy_off() -> crate::agent_resume::AgentResumePolicy {
+        crate::agent_resume::AgentResumePolicy::enabled(false)
+    }
 
     fn test_session_path(name: &str) -> String {
         std::env::current_dir()
@@ -1016,9 +1023,42 @@ mod tests {
             value: pi_session_path.clone(),
         };
 
-        assert!(restore_plan_for_snapshot(&session, false).is_none());
+        assert!(restore_plan_for_snapshot(&session, &policy_off()).is_none());
         assert_eq!(
-            restore_plan_for_snapshot(&session, true).unwrap().argv,
+            restore_plan_for_snapshot(&session, &policy_on())
+                .unwrap()
+                .argv,
+            vec!["pi", "--session", pi_session_path.as_str()]
+        );
+
+        // Configured arguments are appended, so flags the agent was originally
+        // launched with survive a restore instead of being silently dropped.
+        let mut with_args = policy_on();
+        with_args.extra_args.insert(
+            "pi".to_string(),
+            vec!["--dangerously-skip-permissions".to_string()],
+        );
+        assert_eq!(
+            restore_plan_for_snapshot(&session, &with_args)
+                .unwrap()
+                .argv,
+            vec![
+                "pi",
+                "--session",
+                pi_session_path.as_str(),
+                "--dangerously-skip-permissions"
+            ]
+        );
+
+        // Arguments configured for a different agent must not leak in.
+        let mut other_agent = policy_on();
+        other_agent
+            .extra_args
+            .insert("claude".to_string(), vec!["--wrong".to_string()]);
+        assert_eq!(
+            restore_plan_for_snapshot(&session, &other_agent)
+                .unwrap()
+                .argv,
             vec!["pi", "--session", pi_session_path.as_str()]
         );
 
@@ -1028,7 +1068,7 @@ mod tests {
             kind: crate::agent_resume::AgentSessionRefKind::Path,
             value: test_session_path("claude-session"),
         };
-        assert!(restore_plan_for_snapshot(&unsupported_path, true).is_none());
+        assert!(restore_plan_for_snapshot(&unsupported_path, &policy_on()).is_none());
     }
 
     #[test]
@@ -1042,16 +1082,16 @@ mod tests {
         };
         let mut resumed = HashSet::new();
 
-        assert!(take_restore_plan_for_snapshot(&session, false, &mut resumed).is_none());
+        assert!(take_restore_plan_for_snapshot(&session, &policy_off(), &mut resumed).is_none());
         assert!(resumed.is_empty());
 
-        let first = take_restore_plan_for_snapshot(&session, true, &mut resumed)
+        let first = take_restore_plan_for_snapshot(&session, &policy_on(), &mut resumed)
             .expect("first restore should get a plan");
         assert_eq!(
             first.argv,
             vec!["pi", "--session", pi_session_path.as_str()]
         );
-        assert!(take_restore_plan_for_snapshot(&session, true, &mut resumed).is_none());
+        assert!(take_restore_plan_for_snapshot(&session, &policy_on(), &mut resumed).is_none());
     }
 
     #[test]
@@ -1068,7 +1108,7 @@ mod tests {
         };
         let mut resumed = HashSet::new();
         let mut agent_restore = AgentRestoreState {
-            enabled: true,
+            policy: &policy_on(),
             resumed_sessions: &mut resumed,
         };
 
@@ -1093,7 +1133,7 @@ mod tests {
         };
         let mut resumed = HashSet::new();
         let mut agent_restore = AgentRestoreState {
-            enabled: true,
+            policy: &policy_on(),
             resumed_sessions: &mut resumed,
         };
 
@@ -1121,7 +1161,7 @@ mod tests {
         };
         let mut resumed = HashSet::new();
         let mut agent_restore = AgentRestoreState {
-            enabled: false,
+            policy: &policy_off(),
             resumed_sessions: &mut resumed,
         };
 
@@ -1149,6 +1189,101 @@ mod tests {
         assert_eq!(preserved.session_ref.value, "hermes-session");
     }
 
+    #[tokio::test]
+    async fn restore_reapplies_space_and_tab_colours() {
+        let cwd = std::env::current_dir().unwrap();
+        let snapshot = SessionSnapshot {
+            version: super::super::snapshot::SNAPSHOT_VERSION,
+            workspaces: vec![WorkspaceSnapshot {
+                id: Some("w1".into()),
+                custom_name: None,
+                identity_cwd: cwd.clone(),
+                color: Some("teal".into()),
+                worktree_space: None,
+                public_pane_numbers: HashMap::new(),
+                next_public_pane_number: 0,
+                public_tab_numbers: Vec::new(),
+                next_public_tab_number: 0,
+                tabs: vec![
+                    TabSnapshot {
+                        custom_name: None,
+                        color: Some("peach".into()),
+                        layout: LayoutSnapshot::Pane(0),
+                        panes: HashMap::from([(
+                            0,
+                            super::super::snapshot::PaneSnapshot {
+                                cwd: cwd.clone(),
+                                label: None,
+                                agent_name: None,
+                                managed_agent_kind: None,
+                                agent_session: None,
+                                launch_argv: None,
+                            },
+                        )]),
+                        zoomed: false,
+                        focused: Some(0),
+                        root_pane: Some(0),
+                    },
+                    TabSnapshot {
+                        custom_name: None,
+                        // A colour name from a newer build must not poison the
+                        // whole restore — the tab just comes back uncoloured.
+                        color: Some("chartreuse".into()),
+                        layout: LayoutSnapshot::Pane(1),
+                        panes: HashMap::from([(
+                            1,
+                            super::super::snapshot::PaneSnapshot {
+                                cwd,
+                                label: None,
+                                agent_name: None,
+                                managed_agent_kind: None,
+                                agent_session: None,
+                                launch_argv: None,
+                            },
+                        )]),
+                        zoomed: false,
+                        focused: Some(1),
+                        root_pane: Some(1),
+                    },
+                ],
+                active_tab: 0,
+            }],
+            active: Some(0),
+            selected: 0,
+            sidebar_width: None,
+            sidebar_section_split: None,
+            collapsed_space_keys: Default::default(),
+        };
+        let (events, _event_rx) = mpsc::channel(4);
+
+        let (workspaces, _terminals, _runtimes) = restore(
+            &snapshot,
+            None,
+            24,
+            80,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            &policy_off(),
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let workspace = workspaces.first().expect("workspace should restore");
+        assert_eq!(
+            workspace.color,
+            Some(crate::app::state::AccentColor::Teal),
+            "space colour should come back"
+        );
+        assert_eq!(
+            workspace.tabs[0].color,
+            Some(crate::app::state::AccentColor::Peach),
+            "tab colour should come back"
+        );
+        assert_eq!(workspace.tabs[1].color, None);
+    }
+
     #[test]
     fn restore_does_not_rehydrate_duplicate_agent_session_metadata() {
         let session = super::super::snapshot::PaneAgentSessionSnapshot {
@@ -1158,8 +1293,8 @@ mod tests {
             value: test_session_path("pi-session.jsonl"),
         };
         let mut resumed = HashSet::new();
-        assert!(take_restore_plan_for_snapshot(&session, true, &mut resumed).is_some());
-        assert!(take_restore_plan_for_snapshot(&session, true, &mut resumed).is_none());
+        assert!(take_restore_plan_for_snapshot(&session, &policy_on(), &mut resumed).is_some());
+        assert!(take_restore_plan_for_snapshot(&session, &policy_on(), &mut resumed).is_none());
 
         assert!(restored_terminal_agent_session(Some(&session), true).is_none());
     }
@@ -1219,7 +1354,7 @@ mod tests {
             0,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
-            false,
+            &policy_off(),
             events,
             Arc::new(Notify::new()),
             Arc::new(AtomicBool::new(false)),
@@ -1312,7 +1447,7 @@ mod tests {
             0,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
-            false,
+            &policy_off(),
             events,
             Arc::new(Notify::new()),
             Arc::new(AtomicBool::new(false)),
@@ -1419,7 +1554,7 @@ mod tests {
             0,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
-            false,
+            &policy_off(),
             events,
             Arc::new(Notify::new()),
             Arc::new(AtomicBool::new(false)),
@@ -1530,7 +1665,7 @@ mod tests {
             0,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
-            true,
+            &policy_on(),
             events,
             Arc::new(Notify::new()),
             Arc::new(AtomicBool::new(false)),
@@ -1593,7 +1728,7 @@ mod tests {
             4096,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
-            false,
+            &policy_off(),
             events,
             render_notify,
             render_dirty,
@@ -1631,7 +1766,7 @@ mod tests {
             4096,
             test_restore_shell(),
             crate::config::ShellModeConfig::NonLogin,
-            false,
+            &policy_off(),
             events,
             render_notify,
             render_dirty,

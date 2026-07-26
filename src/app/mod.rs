@@ -422,7 +422,10 @@ impl App {
                 config.advanced.scrollback_limit_bytes,
                 &config.terminal.default_shell,
                 config.terminal.shell_mode,
-                config.session.resume_agents_on_restore,
+                &crate::agent_resume::AgentResumePolicy {
+                    enabled: config.session.resume_agents_on_restore,
+                    extra_args: config.session.agent_resume_args.clone(),
+                },
                 event_tx.clone(),
                 render_notify.clone(),
                 render_dirty.clone(),

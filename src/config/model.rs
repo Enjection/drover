@@ -247,12 +247,18 @@ pub struct SessionConfig {
     /// Resume supported AI-agent panes into their native conversation sessions
     /// when restoring a Herdr session. Default: true.
     pub resume_agents_on_restore: bool,
+    /// Extra arguments appended to an agent's resume command, keyed by agent
+    /// name. A resume command is rebuilt from the recorded session id rather
+    /// than replayed from the original launch, so flags the agent was started
+    /// with are otherwise lost on restore. Default: none.
+    pub agent_resume_args: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             resume_agents_on_restore: true,
+            agent_resume_args: std::collections::HashMap::new(),
         }
     }
 }

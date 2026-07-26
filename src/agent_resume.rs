@@ -25,6 +25,45 @@ pub struct AgentResumePlan {
     pub dedupe_key: String,
 }
 
+/// How agent panes come back when a session is restored.
+///
+/// A resume command is rebuilt from the recorded session id, not replayed from
+/// how the pane was originally launched, so any flags the user started the
+/// agent with are otherwise dropped. `extra_args` puts them back.
+#[derive(Debug, Clone, Default)]
+pub struct AgentResumePolicy {
+    /// Resume supported agents into their native conversation sessions.
+    pub enabled: bool,
+    /// Arguments appended to the resume command, keyed by agent name.
+    pub extra_args: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl AgentResumePolicy {
+    pub fn enabled(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    /// The resume command for an agent, with any configured arguments appended.
+    pub fn plan_for(
+        &self,
+        source: &str,
+        agent: &str,
+        session_ref: &AgentSessionRef,
+    ) -> Option<AgentResumePlan> {
+        if !self.enabled {
+            return None;
+        }
+        let mut plan = plan(source, agent, session_ref)?;
+        if let Some(extra) = self.extra_args.get(agent) {
+            plan.argv.extend(extra.iter().cloned());
+        }
+        Some(plan)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedAgentSession {
     pub source: String,
