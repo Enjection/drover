@@ -1950,6 +1950,17 @@ impl HeadlessServer {
         .unwrap_or_else(|_| "{}".to_string())
     }
 
+    /// Titles the host terminal window so external tools can find the window
+    /// belonging to this session.
+    ///
+    /// herdr has no window of its own — it borrows whichever terminal the
+    /// client attached from — so the title is the only durable handle an
+    /// outside process (a launcher, a window manager) can match on.
+    fn stamp_session_window_marker(&mut self) {
+        let title = session_window_marker(crate::session::active_name().as_deref());
+        self.send_to_foreground_client(ServerMessage::WindowTitle { title: Some(title) });
+    }
+
     fn handle_client_window_title_api(&mut self, id: String, title: Option<String>) -> String {
         use api::schema::{ClientWindowTitleReason, ResponseResult};
 
@@ -2707,6 +2718,9 @@ impl HeadlessServer {
                 }
                 if first_app_client {
                     self.app.mark_git_status_refresh_due(Instant::now());
+                }
+                if !direct_attach_requested {
+                    self.stamp_session_window_marker();
                 }
                 self.sync_foreground_client_state();
                 self.resize_shared_runtime_to_effective_size();
@@ -4195,6 +4209,15 @@ fn sanitize_notification_text(value: &str, max_chars: usize) -> Option<String> {
     (!sanitized.is_empty()).then_some(sanitized)
 }
 
+/// Window title marking a terminal as hosting a herdr session.
+///
+/// Stable and prefix-matchable: external tools look for `herdr · ` and read
+/// the session name after it. The default session has no name of its own, so
+/// it is reported as `default`.
+pub(crate) fn session_window_marker(session: Option<&str>) -> String {
+    format!("herdr · {}", session.unwrap_or("default"))
+}
+
 fn sanitize_window_title_text(value: &str, max_chars: usize) -> Option<String> {
     let sanitized = value
         .chars()
@@ -4667,6 +4690,31 @@ mod tests {
             .iter()
             .filter(|(_, event)| event.event == api::schema::EventKind::PaneUpdated)
             .count()
+    }
+
+    #[test]
+    fn session_window_marker_is_prefix_matchable() {
+        assert_eq!(
+            super::session_window_marker(Some("ottrtl")),
+            "herdr · ottrtl"
+        );
+        assert!(super::session_window_marker(Some("ottrtl")).starts_with("herdr · "));
+    }
+
+    #[test]
+    fn session_window_marker_names_the_default_session() {
+        assert_eq!(super::session_window_marker(None), "herdr · default");
+    }
+
+    #[test]
+    fn session_window_marker_survives_the_title_sanitizer() {
+        // The marker goes out through the same path as a user-set title, so it
+        // must not be rejected or truncated by sanitisation.
+        let marker = super::session_window_marker(Some("ottrtl"));
+        assert_eq!(
+            super::sanitize_window_title_text(&marker, 200).as_deref(),
+            Some(marker.as_str())
+        );
     }
 
     #[test]
