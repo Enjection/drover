@@ -238,6 +238,10 @@ pub enum ClientError {
     ConnectionFailed(io::Error),
     /// Server rejected our handshake.
     HandshakeRejected { version: u32, error: String },
+    /// The server's handshake reply could not be decoded, so it never got the
+    /// chance to accept or reject us. Carries the protocol version recovered
+    /// from the raw payload, when one could be recovered at all.
+    HandshakeUndecodable { reason: String },
     /// Server shut down.
     ServerShutdown { reason: Option<String> },
     /// Lost connection to the server.
@@ -260,6 +264,9 @@ impl std::fmt::Display for ClientError {
             }
             ClientError::HandshakeRejected { version, error } => {
                 write!(f, "server rejected handshake (version {version}): {error}")
+            }
+            ClientError::HandshakeUndecodable { reason } => {
+                write!(f, "{reason}")
             }
             ClientError::ServerShutdown { reason } => {
                 match reason.as_deref() {
@@ -773,12 +780,30 @@ fn do_handshake(
         Some(handshake_read_timeout()),
         "client handshake read timeout unavailable",
     )?;
-    let welcome: ServerMessage = protocol::read_message(stream, MAX_FRAME_SIZE)?;
+    // Keep the raw payload: if the server's Welcome has a different shape, it
+    // will not decode, and the peeked protocol version is the only thing that
+    // can explain why. Mirrors the server side in `client_transport.rs`.
+    let welcome_payload = protocol::read_frame_payload(stream, MAX_FRAME_SIZE)?;
     set_handshake_recv_timeout(
         stream,
         None,
         "failed to clear client handshake read timeout",
     )?;
+
+    let welcome: ServerMessage = match protocol::decode_payload(&welcome_payload) {
+        Ok(msg) => msg,
+        Err(err) => {
+            let peer_version = protocol::peek_handshake_protocol_version(&welcome_payload);
+            warn!(
+                err = %err,
+                peer_protocol = ?peer_version,
+                "server welcome failed to decode"
+            );
+            return Err(ClientError::HandshakeUndecodable {
+                reason: protocol::undecodable_handshake_reason(peer_version, "server"),
+            });
+        }
+    };
 
     match welcome {
         ServerMessage::Welcome {
@@ -2629,6 +2654,101 @@ mod tests {
             msg.contains("herdr server"),
             "should suggest starting server: {msg}"
         );
+    }
+
+    /// A server built from a different source tree whose `Welcome` gained a
+    /// field. Encoding this and sending it makes the real client's decode fail.
+    #[cfg(unix)]
+    #[derive(serde::Serialize)]
+    enum ForeignServerMessage {
+        WelcomeWithExtraField {
+            version: u32,
+            encoding: RenderEncoding,
+            error: Option<String>,
+            server_name: String,
+        },
+    }
+
+    /// The client-side half of the fix: when the server's Welcome cannot be
+    /// decoded, the client must still report both protocol numbers instead of a
+    /// bare framing error. Mirrors the server-side case proven in
+    /// `client_transport`.
+    #[cfg(unix)]
+    #[test]
+    fn undecodable_welcome_is_reported_with_both_protocol_versions() {
+        use std::io::Write as _;
+
+        let path = std::env::temp_dir().join(format!(
+            "herdr-bad-welcome-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = crate::ipc::bind_local_listener(&path).expect("bind fake server");
+
+        let server = std::thread::spawn(move || {
+            use interprocess::local_socket::traits::ListenerExt as _;
+            let mut conn = listener.incoming().next().expect("accept").expect("stream");
+            // Consume the client's Hello so it does not see a broken pipe first.
+            let _ = protocol::read_frame_payload(&mut conn, MAX_FRAME_SIZE);
+            let payload = bincode::serde::encode_to_vec(
+                ForeignServerMessage::WelcomeWithExtraField {
+                    version: PROTOCOL_VERSION + 1,
+                    encoding: RenderEncoding::SemanticFrame,
+                    error: None,
+                    server_name: "future".to_owned(),
+                },
+                bincode::config::standard(),
+            )
+            .expect("encode foreign welcome");
+            let _ = conn.write_all(&(payload.len() as u32).to_le_bytes());
+            let _ = conn.write_all(&payload);
+            let _ = conn.flush();
+            // Hold the connection open so the client sees a decode failure
+            // rather than an EOF.
+            std::thread::sleep(Duration::from_millis(500));
+        });
+
+        let mut stream = crate::ipc::connect_local_stream(&path).expect("connect to fake server");
+        let result = do_handshake(
+            &mut stream,
+            80,
+            24,
+            0,
+            0,
+            RenderEncoding::SemanticFrame,
+            false,
+        );
+        let _ = server.join();
+        let _ = std::fs::remove_file(&path);
+
+        match result {
+            Err(ClientError::HandshakeUndecodable { reason }) => {
+                assert!(
+                    reason.contains(&(PROTOCOL_VERSION + 1).to_string()),
+                    "should name the server's protocol, recovered from an \
+                     undecodable payload: {reason}"
+                );
+                assert!(
+                    reason.contains(&PROTOCOL_VERSION.to_string()),
+                    "should name our own protocol: {reason}"
+                );
+            }
+            other => panic!("expected HandshakeUndecodable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn client_error_display_handshake_undecodable_surfaces_the_reason() {
+        let err = ClientError::HandshakeUndecodable {
+            reason: "server speaks protocol 19 but this build speaks protocol 18".into(),
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("protocol 19"), "{msg}");
+        assert!(msg.contains("protocol 18"), "{msg}");
     }
 
     #[test]

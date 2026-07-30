@@ -861,6 +861,23 @@ pub fn read_message<R: Read, M: for<'de> Deserialize<'de>>(
     reader: &mut R,
     max_frame_size: usize,
 ) -> Result<M, FramingError> {
+    let payload = read_frame_payload(reader, max_frame_size)?;
+    decode_payload(&payload)
+}
+
+/// Reads one length-prefixed frame and returns its raw payload, without
+/// attempting to decode it.
+///
+/// Split out of `read_message` so a caller whose decode fails can still inspect
+/// the bytes it received — see `peek_handshake_protocol_version`.
+///
+/// Reassembles partial reads correctly. Rejects frames whose declared
+/// length exceeds `max_frame_size` without panicking or allocating
+/// oversized buffers.
+pub fn read_frame_payload<R: Read>(
+    reader: &mut R,
+    max_frame_size: usize,
+) -> Result<Vec<u8>, FramingError> {
     // Read the 4-byte length prefix, reassembling partial reads.
     let mut len_buf = [0u8; LENGTH_PREFIX_BYTES];
     read_exact_or_eof(reader, &mut len_buf)?;
@@ -876,17 +893,22 @@ pub fn read_message<R: Read, M: for<'de> Deserialize<'de>>(
     // Read the payload, reassembling partial reads.
     let mut payload = vec![0u8; claimed_len];
     read_exact_or_eof(reader, &mut payload)?;
+    Ok(payload)
+}
 
-    let (msg, consumed) = bincode::serde::decode_from_slice(&payload, bincode::config::standard())
+/// Deserializes a payload previously returned by `read_frame_payload`.
+pub fn decode_payload<M: for<'de> Deserialize<'de>>(payload: &[u8]) -> Result<M, FramingError> {
+    let (msg, consumed) = bincode::serde::decode_from_slice(payload, bincode::config::standard())
         .map_err(|e| FramingError::Bincode(e.to_string()))?;
 
     // Enforce that the decoder consumed the full payload.
     // Trailing bytes after the decoded message indicate a protocol violation
     // (e.g., a corrupted length prefix or concatenated payloads).
-    if consumed != claimed_len {
+    if consumed != payload.len() {
         return Err(FramingError::Bincode(format!(
-            "decoded {} bytes but payload length was {claimed_len}; trailing bytes are not allowed",
-            consumed
+            "decoded {} bytes but payload length was {}; trailing bytes are not allowed",
+            consumed,
+            payload.len()
         )));
     }
 
@@ -917,6 +939,86 @@ pub enum VersionCheck {
     Compatible,
     /// Versions are incompatible. The server should reply with a Welcome error and close.
     Incompatible(String),
+}
+
+/// Reads one bincode `standard()` varint, returning its value and the offset
+/// just past it.
+///
+/// bincode 2's standard config encodes integers as variable-length: a leading
+/// byte below 251 is the value itself, otherwise it selects a fixed-width
+/// little-endian follow-up. Because varints are self-delimiting, a fixed byte
+/// offset for any given field does not exist — which is why this walks the
+/// encoding rather than indexing into it.
+fn read_varint(buf: &[u8], at: usize) -> Option<(u64, usize)> {
+    match *buf.get(at)? {
+        v @ 0..=250 => Some((u64::from(v), at + 1)),
+        251 => {
+            let b = buf.get(at + 1..at + 3)?;
+            Some((u64::from(u16::from_le_bytes([b[0], b[1]])), at + 3))
+        }
+        252 => {
+            let b = buf.get(at + 1..at + 5)?;
+            Some((
+                u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                at + 5,
+            ))
+        }
+        253 => {
+            let b = buf.get(at + 1..at + 9)?;
+            let mut wide = [0u8; 8];
+            wide.copy_from_slice(b);
+            Some((u64::from_le_bytes(wide), at + 9))
+        }
+        // 254 (u128) cannot be a valid protocol version.
+        _ => None,
+    }
+}
+
+/// Recovers the protocol version from a handshake payload that failed to decode.
+///
+/// A peer built from a different source tree may have changed the *shape* of
+/// `ClientMessage::Hello` or `ServerMessage::Welcome`. Because bincode is
+/// positional and not self-describing, such a payload fails to decode before any
+/// version check can run, which would otherwise leave the connection to die with
+/// no diagnosis at all.
+///
+/// This depends on exactly one invariant, enforced by
+/// `handshake_layout_is_frozen_for_peek`: the handshake message is variant 0 of
+/// its enum and carries its `u32` version as the first field. Both
+/// `ClientMessage::Hello` and `ServerMessage::Welcome` satisfy this, and both
+/// must keep satisfying it.
+///
+/// Returns `None` when the leading variant index is not 0 — in that case the
+/// second varint is some other variant's first field, not a version, and
+/// reporting it would be worse than admitting ignorance.
+pub fn peek_handshake_protocol_version(payload: &[u8]) -> Option<u32> {
+    let (variant, next) = read_varint(payload, 0)?;
+    if variant != 0 {
+        return None;
+    }
+    let (version, _) = read_varint(payload, next)?;
+    u32::try_from(version).ok()
+}
+
+/// Builds the message shown when a peer's handshake payload could not be decoded.
+///
+/// `peer_version` is the result of `peek_handshake_protocol_version`.
+pub fn undecodable_handshake_reason(peer_version: Option<u32>, peer_label: &str) -> String {
+    match peer_version {
+        Some(version) if version != PROTOCOL_VERSION => format!(
+            "{peer_label} speaks protocol {version} but this build speaks protocol \
+             {PROTOCOL_VERSION}; the handshake could not be decoded. Upgrade whichever side is older."
+        ),
+        Some(version) => format!(
+            "{peer_label} reports protocol {version}, matching this build, but its handshake \
+             could not be decoded; the two builds disagree on the message layout for that protocol \
+             version. This is a herdr bug — please report it."
+        ),
+        None => format!(
+            "{peer_label} sent a handshake this build could not decode, and its protocol version \
+             could not be determined; this build speaks protocol {PROTOCOL_VERSION}"
+        ),
+    }
 }
 
 /// Checks whether a client's protocol version is compatible with this server.
@@ -1644,6 +1746,157 @@ mod tests {
         let mut chunked = ChunkedReader::new(full_buf, 7);
         let decoded: ClientMessage = read_message(&mut chunked, MAX_FRAME_SIZE).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    // ---- Undecodable-handshake diagnosis ----
+
+    /// Encodes a `Hello` whose shape differs from the current one, the way a
+    /// peer built from a different source tree would.
+    #[derive(Serialize)]
+    enum ForeignClientMessage {
+        HelloWithExtraField {
+            version: u32,
+            cols: u16,
+            rows: u16,
+            cell_width_px: u32,
+            cell_height_px: u32,
+            requested_encoding: RenderEncoding,
+            keybindings: ClientKeybindings,
+            launch_mode: ClientLaunchMode,
+            client_name: String,
+        },
+    }
+
+    fn current_hello(version: u32) -> ClientMessage {
+        ClientMessage::Hello {
+            version,
+            cols: 120,
+            rows: 40,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            requested_encoding: RenderEncoding::SemanticFrame,
+            keybindings: ClientKeybindings::Server,
+            launch_mode: ClientLaunchMode::App,
+        }
+    }
+
+    fn encode(msg: &impl Serialize) -> Vec<u8> {
+        bincode::serde::encode_to_vec(msg, bincode::config::standard()).unwrap()
+    }
+
+    /// The single invariant `peek_handshake_protocol_version` relies on: the
+    /// handshake message is variant 0 of its enum and its `u32` version is the
+    /// first field. If this test fails, the peek is silently reading some other
+    /// field as a version — fix the layout rather than the test.
+    #[test]
+    fn handshake_layout_is_frozen_for_peek() {
+        for version in [1u32, 18, 250, 251, 300, 70_000, 5_000_000] {
+            let hello = encode(&current_hello(version));
+            assert_eq!(
+                hello.first(),
+                Some(&0u8),
+                "ClientMessage::Hello must stay variant 0"
+            );
+            assert_eq!(
+                peek_handshake_protocol_version(&hello),
+                Some(version),
+                "Hello version must stay the first field"
+            );
+
+            let welcome = encode(&ServerMessage::Welcome {
+                version,
+                encoding: RenderEncoding::SemanticFrame,
+                error: None,
+            });
+            assert_eq!(
+                welcome.first(),
+                Some(&0u8),
+                "ServerMessage::Welcome must stay variant 0"
+            );
+            assert_eq!(
+                peek_handshake_protocol_version(&welcome),
+                Some(version),
+                "Welcome version must stay the first field"
+            );
+        }
+    }
+
+    /// The case that is undiagnosable without the peek: the payload cannot be
+    /// decoded at all, yet the version is still recoverable.
+    #[test]
+    fn peek_recovers_version_from_a_payload_that_cannot_decode() {
+        let foreign = encode(&ForeignClientMessage::HelloWithExtraField {
+            version: 18,
+            cols: 120,
+            rows: 40,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            requested_encoding: RenderEncoding::SemanticFrame,
+            keybindings: ClientKeybindings::Server,
+            launch_mode: ClientLaunchMode::App,
+            client_name: "happy".to_owned(),
+        });
+
+        // Precondition: this really is undecodable, so the version check that
+        // consumes a decoded Hello could never have run.
+        assert!(decode_payload::<ClientMessage>(&foreign).is_err());
+
+        assert_eq!(peek_handshake_protocol_version(&foreign), Some(18));
+    }
+
+    #[test]
+    fn peek_declines_when_the_variant_is_not_the_handshake() {
+        let input = encode(&ClientMessage::Input {
+            data: vec![7, 7, 7],
+        });
+        assert_ne!(input.first(), Some(&0u8));
+        assert_eq!(peek_handshake_protocol_version(&input), None);
+    }
+
+    #[test]
+    fn peek_declines_on_truncated_and_empty_payloads() {
+        assert_eq!(peek_handshake_protocol_version(&[]), None);
+        // Variant 0 followed by a varint marker with no body.
+        assert_eq!(peek_handshake_protocol_version(&[0, 252, 1]), None);
+    }
+
+    #[test]
+    fn undecodable_reason_names_both_protocol_numbers() {
+        let reason = undecodable_handshake_reason(Some(PROTOCOL_VERSION + 1), "client");
+        assert!(reason.contains(&(PROTOCOL_VERSION + 1).to_string()));
+        assert!(reason.contains(&PROTOCOL_VERSION.to_string()));
+    }
+
+    #[test]
+    fn undecodable_reason_is_honest_when_the_version_is_unknown() {
+        let reason = undecodable_handshake_reason(None, "server");
+        assert!(reason.contains("could not be determined"));
+        assert!(reason.contains(&PROTOCOL_VERSION.to_string()));
+    }
+
+    #[test]
+    fn undecodable_reason_flags_same_version_layout_disagreement_as_a_bug() {
+        let reason = undecodable_handshake_reason(Some(PROTOCOL_VERSION), "client");
+        assert!(reason.contains("bug"));
+    }
+
+    /// `read_frame_payload` + `decode_payload` must behave exactly as the
+    /// `read_message` they were factored out of.
+    #[test]
+    fn split_read_matches_read_message() {
+        let msg = ClientMessage::Input { data: vec![9; 300] };
+        let mut buf = Vec::new();
+        write_message(&mut buf, &msg).unwrap();
+
+        let mut a = buf.as_slice();
+        let via_read_message: ClientMessage = read_message(&mut a, MAX_FRAME_SIZE).unwrap();
+
+        let mut b = buf.as_slice();
+        let payload = read_frame_payload(&mut b, MAX_FRAME_SIZE).unwrap();
+        let via_split: ClientMessage = decode_payload(&payload).unwrap();
+
+        assert_eq!(via_read_message, via_split);
+        assert_eq!(via_split, msg);
     }
 
     // ---- Version negotiation ----

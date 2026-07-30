@@ -452,9 +452,12 @@ pub(crate) fn handle_client_handshake(
         client_id,
     )?;
 
-    // Read the Hello message.
-    let hello: ClientMessage = match protocol::read_message(&mut stream, MAX_FRAME_SIZE) {
-        Ok(msg) => msg,
+    // Read the Hello frame. The payload is kept so that a decode failure can
+    // still be diagnosed: a client built from a different source tree may have
+    // changed Hello's shape, and bincode is positional, so decoding fails before
+    // the version check would ever run.
+    let hello_payload = match protocol::read_frame_payload(&mut stream, MAX_FRAME_SIZE) {
+        Ok(payload) => payload,
         Err(protocol::FramingError::UnexpectedEof) => {
             debug!(client_id, "client disconnected before handshake");
             return Ok(());
@@ -465,6 +468,27 @@ pub(crate) fn handle_client_handshake(
         }
         Err(err) => {
             debug!(client_id, err = %err, "failed to read client hello");
+            return Ok(());
+        }
+    };
+
+    let hello: ClientMessage = match protocol::decode_payload(&hello_payload) {
+        Ok(msg) => msg,
+        Err(err) => {
+            let peer_version = protocol::peek_handshake_protocol_version(&hello_payload);
+            let reason = protocol::undecodable_handshake_reason(peer_version, "client");
+            warn!(
+                client_id,
+                err = %err,
+                peer_protocol = ?peer_version,
+                "client hello failed to decode; replying with a protocol diagnosis"
+            );
+            let welcome = ServerMessage::Welcome {
+                version: PROTOCOL_VERSION,
+                encoding: RenderEncoding::SemanticFrame,
+                error: Some(reason),
+            };
+            let _ = protocol::write_message(&mut stream, &welcome);
             return Ok(());
         }
     };
