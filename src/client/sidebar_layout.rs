@@ -412,3 +412,114 @@ mod row_text_tests {
         assert_eq!(row_text(&[], "●"), "");
     }
 }
+
+/// Renders the whole sidebar client-side, from the API model to finished text.
+///
+/// This is the full chain in one call — model → row sources → resolved tokens →
+/// text — and exists mainly so it can be exercised end to end. A real renderer
+/// wants spans and widths rather than strings, but every decision above the
+/// styling layer is made here.
+pub fn render_sidebar_text(
+    model: &SessionModel,
+    config: &crate::config::SpacesSidebarConfig,
+    selection: &SidebarSelection,
+    state_icon: &str,
+) -> Vec<String> {
+    use crate::ui::sidebar::tokens::{space_rows, SpaceTokenContext};
+
+    let mut lines = Vec::new();
+    for row in sidebar_rows(model, selection) {
+        let cwd = row.source.cwd.as_ref().map(std::path::PathBuf::from);
+        let resolved = space_rows(
+            config,
+            SpaceTokenContext {
+                workspace: &row.source.label,
+                branch: row.source.branch.as_deref(),
+                cwd: cwd.as_deref(),
+                state_text: row.source.state_text,
+                ahead_behind: row.source.ahead_behind,
+                tokens: &row.source.tokens,
+                suppress_git_details: false,
+            },
+        );
+        for token_row in resolved {
+            lines.push(row_text(&token_row, state_icon));
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod end_to_end_tests {
+    use super::*;
+    use crate::config::{SpaceSidebarToken, SpacesSidebarConfig};
+    use serde_json::json;
+
+    fn model() -> SessionModel {
+        let workspaces = vec![
+            serde_json::from_value(json!({
+                "workspace_id": "w1", "number": 1, "label": "alpha", "focused": true,
+                "pane_count": 1, "tab_count": 1, "active_tab_id": "w1:t1",
+                "agent_status": "working",
+                "git": {"branch": "main", "ahead": 2, "behind": 3},
+                "cwd": "/home/dev/alpha",
+            }))
+            .expect("workspace"),
+            serde_json::from_value(json!({
+                "workspace_id": "w2", "number": 2, "label": "beta", "focused": false,
+                "pane_count": 1, "tab_count": 1, "active_tab_id": "w2:t1",
+                "agent_status": "done",
+                "git": {"branch": "release"},
+            }))
+            .expect("workspace"),
+        ];
+        let mut model = SessionModel::new();
+        model.reset_to_snapshot(workspaces, Vec::new(), Vec::new());
+        model
+    }
+
+    fn config() -> SpacesSidebarConfig {
+        SpacesSidebarConfig {
+            rows: vec![
+                vec![SpaceSidebarToken::StateIcon, SpaceSidebarToken::Workspace],
+                vec![SpaceSidebarToken::Branch, SpaceSidebarToken::GitStatus],
+                vec![SpaceSidebarToken::StateText],
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// The whole client-side chain, with nothing from the server but its JSON.
+    #[test]
+    fn the_full_chain_renders_a_sidebar_from_api_data_alone() {
+        let lines = render_sidebar_text(&model(), &config(), &SidebarSelection::new(), "●");
+        assert_eq!(
+            lines,
+            vec![
+                "● alpha",
+                "main ↑2 ↓3",
+                "working",
+                "● beta",
+                "release",
+                "done",
+            ]
+        );
+    }
+
+    /// A workspace level with upstream drops the counts entirely rather than
+    /// rendering an empty arrow pair — the row is just the branch.
+    #[test]
+    fn a_workspace_without_upstream_counts_shows_only_its_branch() {
+        let lines = render_sidebar_text(&model(), &config(), &SidebarSelection::new(), "●");
+        assert!(
+            lines.contains(&"release".to_string()),
+            "expected a bare branch row, got {lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_session_renders_nothing() {
+        let model = SessionModel::new();
+        assert!(render_sidebar_text(&model, &config(), &SidebarSelection::new(), "●").is_empty());
+    }
+}
