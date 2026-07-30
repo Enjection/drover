@@ -14,6 +14,7 @@
 
 mod input;
 pub(crate) mod session_model;
+pub(crate) mod sidebar_source;
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write as _};

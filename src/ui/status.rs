@@ -218,7 +218,9 @@ pub(super) fn agent_icon(
     }
 }
 
-pub(super) fn state_label(state: AgentState, seen: bool) -> &'static str {
+// pub(crate) so a client deriving rows from the JSON API can be pinned against
+// this mapping rather than duplicating it silently.
+pub(crate) fn state_label(state: AgentState, seen: bool) -> &'static str {
     match (state, seen) {
         (AgentState::Blocked, _) => "blocked",
         (AgentState::Working, _) => "working",
