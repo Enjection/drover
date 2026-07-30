@@ -698,6 +698,24 @@ pub enum ServerMessage {
         /// Whether the ASCII input source should be active.
         active: bool,
     },
+
+    /// Where one pane's cursor is, and whether that pane wants the host cursor
+    /// hidden.
+    ///
+    /// The server resolves the final cursor itself for clients whose chrome it
+    /// draws. A client drawing its own chrome — and, under federation, choosing
+    /// between panes on different servers — needs the inputs rather than the
+    /// answer, because only it knows whether an overlay is up.
+    ///
+    /// Appended, not inserted: bincode encodes variants positionally.
+    PaneCursor {
+        /// Pane this refers to, in the sending server's own id space.
+        pane_id: String,
+        /// Cursor within the pane, absent when the pane has none.
+        cursor: Option<CursorState>,
+        /// The application in the pane asked for the host cursor to be hidden.
+        suppressed: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1764,6 +1782,59 @@ mod tests {
         let mut chunked = ChunkedReader::new(full_buf, 7);
         let decoded: ClientMessage = read_message(&mut chunked, MAX_FRAME_SIZE).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn server_pane_cursor_roundtrip() {
+        for (cursor, suppressed) in [
+            (
+                Some(CursorState {
+                    x: 4,
+                    y: 2,
+                    visible: true,
+                    shape: CursorShapeParam::default(),
+                }),
+                false,
+            ),
+            (None, true),
+        ] {
+            let msg = ServerMessage::PaneCursor {
+                pane_id: "w1:p1".to_owned(),
+                cursor,
+                suppressed,
+            };
+            let mut buf = Vec::new();
+            write_message(&mut buf, &msg).unwrap();
+            let decoded: ServerMessage = read_message(&mut buf.as_slice(), MAX_FRAME_SIZE).unwrap();
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    /// Same positional hazard as on the client side: appending must not move
+    /// any existing ServerMessage variant.
+    #[test]
+    fn appending_pane_cursor_did_not_shift_server_variants() {
+        let cases: [(ServerMessage, u8); 3] = [
+            (
+                ServerMessage::Welcome {
+                    version: PROTOCOL_VERSION,
+                    encoding: RenderEncoding::SemanticFrame,
+                    error: None,
+                },
+                0,
+            ),
+            (ServerMessage::Graphics { bytes: vec![] }, 3),
+            (ServerMessage::ReloadSoundConfig, 8),
+        ];
+        for (message, expected_index) in cases {
+            let encoded =
+                bincode::serde::encode_to_vec(&message, bincode::config::standard()).unwrap();
+            assert_eq!(
+                encoded.first(),
+                Some(&expected_index),
+                "{message:?} moved to a different variant index"
+            );
+        }
     }
 
     #[test]

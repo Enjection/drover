@@ -184,6 +184,7 @@ mod tests {
             | ServerMessage::PrefixInputSource { .. } => Scope::Global,
 
             ServerMessage::Welcome { .. }
+            | ServerMessage::PaneCursor { .. }
             | ServerMessage::Frame(_)
             | ServerMessage::Terminal(_)
             | ServerMessage::Graphics { .. }

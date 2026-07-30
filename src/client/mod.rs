@@ -1548,6 +1548,11 @@ async fn run_client_loop(
                 }
             }
             ClientLoopEvent::ServerMessage(msg) => match msg {
+                // The thin client lets the server resolve the cursor for it, so
+                // it has no use for the per-pane inputs. Ignored rather than
+                // treated as unexpected: a server may send these to whichever
+                // client asked, and this one simply did not.
+                ServerMessage::PaneCursor { .. } => {}
                 ServerMessage::Frame(frame_data) => {
                     let frame_data = if state.draw_host_cursor {
                         render_ansi::frame_with_drawn_cursor(frame_data)
