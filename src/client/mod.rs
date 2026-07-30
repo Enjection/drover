@@ -13,6 +13,7 @@
 //! - Displays sound/toast notifications forwarded from server
 
 pub(crate) mod federation;
+pub(crate) mod graphics_ids;
 mod input;
 pub(crate) mod session_model;
 pub(crate) mod sidebar_layout;
