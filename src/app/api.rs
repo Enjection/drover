@@ -28,6 +28,25 @@ enum RuntimeExitAction {
     ClosePane,
 }
 
+/// The git facts a `workspace.git_updated` event reports, captured so a refresh
+/// can tell an actual change from a no-op re-poll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspaceGitFacts {
+    workspace_id: String,
+    branch: Option<String>,
+    ahead_behind: Option<(usize, usize)>,
+}
+
+impl WorkspaceGitFacts {
+    fn of(workspace: &crate::workspace::Workspace) -> Self {
+        Self {
+            workspace_id: workspace.id.clone(),
+            branch: workspace.branch(),
+            ahead_behind: workspace.git_ahead_behind(),
+        }
+    }
+}
+
 impl App {
     pub(crate) fn dispatch_api_request(
         &mut self,
@@ -87,14 +106,56 @@ impl App {
         } else {
             self.last_git_remote_status_refresh = Instant::now();
         }
+        // Snapshot the git facts so only workspaces whose git state actually
+        // moved emit an event. A refresh runs on a timer, so emitting per
+        // refresh rather than per change would flood subscribers.
+        let before: Vec<WorkspaceGitFacts> = self
+            .state
+            .workspaces
+            .iter()
+            .map(WorkspaceGitFacts::of)
+            .collect();
+
         let changed = self
             .state
             .apply_workspace_git_statuses(&self.terminal_runtimes, results);
+
+        let git_changed: Vec<usize> = self
+            .state
+            .workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, ws)| {
+                let now = WorkspaceGitFacts::of(ws);
+                before
+                    .iter()
+                    .find(|was| was.workspace_id == now.workspace_id)
+                    .is_some_and(|was| was != &now)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        for ws_idx in git_changed {
+            self.emit_workspace_git_updated(ws_idx);
+        }
+
         if changed {
             self.render_dirty.store(true, Ordering::Release);
             self.render_notify.notify_one();
         }
         changed
+    }
+
+    /// Emits `workspace.git_updated` for one workspace.
+    ///
+    /// Kept separate from `WorkspaceUpdated` so subscribers that do not care
+    /// about git are not woken by a periodic refresh.
+    fn emit_workspace_git_updated(&mut self, ws_idx: usize) {
+        self.emit_event(crate::api::schema::EventEnvelope {
+            event: crate::api::schema::EventKind::WorkspaceGitUpdated,
+            data: crate::api::schema::EventData::WorkspaceGitUpdated {
+                workspace: self.workspace_info(ws_idx),
+            },
+        });
     }
 
     pub(crate) fn handle_internal_event(&mut self, ev: AppEvent) {

@@ -22,6 +22,12 @@ pub enum Subscription {
     WorkspaceUpdated {},
     #[serde(rename = "workspace.metadata_updated")]
     WorkspaceMetadataUpdated {},
+    /// Workspace git state changed.
+    ///
+    /// Subscribing also declares interest: the server only refreshes upstream
+    /// ahead/behind counts while some consumer is watching for them.
+    #[serde(rename = "workspace.git_updated")]
+    WorkspaceGitUpdated {},
     #[serde(rename = "workspace.renamed")]
     WorkspaceRenamed {},
     #[serde(rename = "workspace.moved")]
@@ -193,6 +199,7 @@ pub enum EventKind {
     WorkspaceCreated,
     WorkspaceUpdated,
     WorkspaceMetadataUpdated,
+    WorkspaceGitUpdated,
     WorkspaceClosed,
     WorkspaceRenamed,
     WorkspaceMoved,
@@ -223,6 +230,7 @@ impl EventKind {
             EventKind::WorkspaceCreated => "workspace.created",
             EventKind::WorkspaceUpdated => "workspace.updated",
             EventKind::WorkspaceMetadataUpdated => "workspace.metadata_updated",
+            EventKind::WorkspaceGitUpdated => "workspace.git_updated",
             EventKind::WorkspaceClosed => "workspace.closed",
             EventKind::WorkspaceRenamed => "workspace.renamed",
             EventKind::WorkspaceMoved => "workspace.moved",
@@ -254,6 +262,7 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::WorkspaceCreated,
     EventKind::WorkspaceUpdated,
     EventKind::WorkspaceMetadataUpdated,
+    EventKind::WorkspaceGitUpdated,
     EventKind::WorkspaceClosed,
     EventKind::WorkspaceRenamed,
     EventKind::WorkspaceMoved,
@@ -421,6 +430,9 @@ pub enum EventData {
         workspace: WorkspaceInfo,
     },
     WorkspaceMetadataUpdated {
+        workspace: WorkspaceInfo,
+    },
+    WorkspaceGitUpdated {
         workspace: WorkspaceInfo,
     },
     WorkspaceClosed {

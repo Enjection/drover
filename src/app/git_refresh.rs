@@ -99,8 +99,25 @@ impl App {
         .then_some(self.last_git_remote_status_refresh + GIT_REMOTE_STATUS_REFRESH_INTERVAL)
     }
 
+    /// What git facts anything currently wants kept fresh.
+    ///
+    /// Two independent consumers, unioned:
+    ///
+    /// - API subscribers watching `workspace.git_updated`, which want both
+    ///   facts because `WorkspaceInfo.git` carries both.
+    /// - The local TUI's configured sidebar tokens.
+    ///
+    /// The second is a layering wart: the server decides what git work to do by
+    /// reading the local client's presentation config. It is retained because
+    /// the TUI is still server-side, and it is what the API consumer path
+    /// replaces once chrome moves client-side — at that point the client
+    /// declares interest by subscribing, like any other consumer.
     fn git_refresh_demand(&self) -> GitStatusRefreshDemand {
         let mut demand = GitStatusRefreshDemand::default();
+        if self.event_hub.git_is_watched() {
+            demand.branch = true;
+            demand.ahead_behind = true;
+        }
         for token in self.state.sidebar_spaces.rows.iter().flatten() {
             match token.parts().0 {
                 crate::config::SpaceSidebarToken::Branch => demand.branch = true,
@@ -330,6 +347,42 @@ mod tests {
 
         assert!(!app.git_refresh_in_flight);
         assert!(app.event_rx.try_recv().is_err());
+    }
+
+    /// An API consumer must be able to get git state without depending on
+    /// whether the local TUI happens to display it. This is the coupling that
+    /// `WorkspaceInfo.git` would otherwise inherit.
+    #[test]
+    fn api_interest_drives_git_refresh_without_any_sidebar_token() {
+        let config = crate::config::Config::default();
+        let mut app = test_app(&config);
+        app.state.workspaces.push(Workspace::test_new("test"));
+        app.state.sidebar_spaces.rows = vec![vec![crate::config::SpaceSidebarToken::Workspace]];
+
+        assert_eq!(
+            app.git_refresh_demand(),
+            GitStatusRefreshDemand::default(),
+            "no sidebar token and no subscriber means no git work"
+        );
+        assert!(app.git_refresh_deadline().is_none());
+
+        let watch = app.event_hub.watch_git();
+        assert_eq!(
+            app.git_refresh_demand(),
+            GitStatusRefreshDemand {
+                branch: true,
+                ahead_behind: true,
+            },
+            "a git subscriber wants both facts, since WorkspaceInfo.git carries both"
+        );
+        assert!(app.git_refresh_deadline().is_some());
+
+        drop(watch);
+        assert_eq!(
+            app.git_refresh_demand(),
+            GitStatusRefreshDemand::default(),
+            "demand must stop when the last subscriber disconnects"
+        );
     }
 
     #[test]

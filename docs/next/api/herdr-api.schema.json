@@ -132,6 +132,22 @@
             {
               "properties": {
                 "type": {
+                  "const": "workspace_git_updated",
+                  "type": "string"
+                },
+                "workspace": {
+                  "$ref": "#/schemas/event/$defs/WorkspaceInfo"
+                }
+              },
+              "required": [
+                "type",
+                "workspace"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
                   "const": "workspace_closed",
                   "type": "string"
                 },
@@ -699,6 +715,7 @@
             "workspace_created",
             "workspace_updated",
             "workspace_metadata_updated",
+            "workspace_git_updated",
             "workspace_closed",
             "workspace_renamed",
             "workspace_moved",
@@ -1035,6 +1052,37 @@
           ],
           "type": "object"
         },
+        "WorkspaceGitInfo": {
+          "description": "Git state of a workspace's repository.\n\n`ahead`/`behind` are `None` rather than `0` when they have not been\ncomputed. The server only refreshes upstream counts when some client has\ndeclared interest in them, so \"not computed\" and \"in sync\" are genuinely\ndifferent states and must not collapse.",
+          "properties": {
+            "ahead": {
+              "description": "Commits ahead of the branch's upstream.",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "behind": {
+              "description": "Commits behind the branch's upstream.",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "branch": {
+              "description": "Current branch name, when the repository is on one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "WorkspaceInfo": {
           "properties": {
             "active_tab_id": {
@@ -1045,6 +1093,17 @@
             },
             "focused": {
               "type": "boolean"
+            },
+            "git": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/WorkspaceGitInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Git facts about the workspace's repository, when it is in one.\n\nAbsent for workspaces outside a repository, and absent for facts the\nserver has not been asked to compute — see `WorkspaceGitInfo`."
             },
             "label": {
               "type": "string"
@@ -3630,6 +3689,19 @@
               "properties": {
                 "type": {
                   "const": "workspace.metadata_updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Workspace git state changed.\n\nSubscribing also declares interest: the server only refreshes upstream\nahead/behind counts while some consumer is watching for them.",
+              "properties": {
+                "type": {
+                  "const": "workspace.git_updated",
                   "type": "string"
                 }
               },
@@ -6270,6 +6342,22 @@
             {
               "properties": {
                 "type": {
+                  "const": "workspace_git_updated",
+                  "type": "string"
+                },
+                "workspace": {
+                  "$ref": "#/schemas/success_response/$defs/WorkspaceInfo"
+                }
+              },
+              "required": [
+                "type",
+                "workspace"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
                   "const": "workspace_closed",
                   "type": "string"
                 },
@@ -6852,6 +6940,7 @@
             "workspace_created",
             "workspace_updated",
             "workspace_metadata_updated",
+            "workspace_git_updated",
             "workspace_closed",
             "workspace_renamed",
             "workspace_moved",
@@ -9678,6 +9767,37 @@
           ],
           "type": "object"
         },
+        "WorkspaceGitInfo": {
+          "description": "Git state of a workspace's repository.\n\n`ahead`/`behind` are `None` rather than `0` when they have not been\ncomputed. The server only refreshes upstream counts when some client has\ndeclared interest in them, so \"not computed\" and \"in sync\" are genuinely\ndifferent states and must not collapse.",
+          "properties": {
+            "ahead": {
+              "description": "Commits ahead of the branch's upstream.",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "behind": {
+              "description": "Commits behind the branch's upstream.",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "branch": {
+              "description": "Current branch name, when the repository is on one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "WorkspaceInfo": {
           "properties": {
             "active_tab_id": {
@@ -9688,6 +9808,17 @@
             },
             "focused": {
               "type": "boolean"
+            },
+            "git": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/WorkspaceGitInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Git facts about the workspace's repository, when it is in one.\n\nAbsent for workspaces outside a repository, and absent for facts the\nserver has not been asked to compute — see `WorkspaceGitInfo`."
             },
             "label": {
               "type": "string"

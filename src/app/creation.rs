@@ -511,6 +511,7 @@ impl App {
                     checkout_path: space.checkout_path.display().to_string(),
                     is_linked_worktree: space.is_linked_worktree,
                 }),
+            git: crate::api::schema::WorkspaceGitInfo::new(ws.branch(), ws.git_ahead_behind()),
         }
     }
 }
