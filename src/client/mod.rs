@@ -19,6 +19,7 @@ pub(crate) mod graphics_ids;
 pub(crate) mod inbox;
 mod input;
 pub(crate) mod mode_ownership;
+pub(crate) mod mode_router;
 pub(crate) mod session_model;
 pub(crate) mod sidebar_layout;
 pub(crate) mod sidebar_source;
