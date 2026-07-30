@@ -48,6 +48,11 @@ pub(super) enum MouseAction {
         source_tab_idx: usize,
         insert_idx: usize,
     },
+    MoveTabToWorkspace {
+        ws_idx: usize,
+        source_tab_idx: usize,
+        dest_ws_idx: usize,
+    },
     SetSplitRatio {
         path: Vec<bool>,
         ratio: f32,
@@ -668,6 +673,18 @@ impl AppState {
 
                 let workspace_drop_index = self.workspace_drop_index_at_row(mouse.row);
                 let tab_drop_index = self.tab_drop_index_at(mouse.column, mouse.row);
+                // Column bound matters: workspace_at_row only looks at the row,
+                // which the tab bar shares with the top of the space list.
+                let sidebar = self.view.sidebar_rect;
+                let over_sidebar = sidebar.width > 0
+                    && mouse.column >= sidebar.x
+                    && mouse.column < sidebar.x + sidebar.width;
+                let sidebar_workspace_under_pointer = over_sidebar
+                    .then(|| {
+                        self.workspace_at_row(mouse.row)
+                            .or_else(|| self.collapsed_workspace_at_row(mouse.row))
+                    })
+                    .flatten();
                 if self.drag.is_none() {
                     if let Some(press) = &self.workspace_press {
                         let delta_col = mouse.column.abs_diff(press.start_col);
@@ -693,6 +710,7 @@ impl AppState {
                                     ws_idx: press.ws_idx,
                                     source_tab_idx: press.tab_idx,
                                     insert_idx: tab_drop_index,
+                                    drop_ws_idx: None,
                                 },
                             });
                         }
@@ -707,11 +725,17 @@ impl AppState {
                 } else if let Some(DragState {
                     target:
                         DragTarget::TabReorder {
-                            ws_idx, insert_idx, ..
+                            ws_idx,
+                            insert_idx,
+                            drop_ws_idx,
+                            ..
                         },
                 }) = &mut self.drag
                 {
-                    if self.active == Some(*ws_idx) {
+                    // Over the sidebar the gesture is a hand-over, not a
+                    // reorder, so the insert position stops tracking.
+                    *drop_ws_idx = sidebar_workspace_under_pointer;
+                    if drop_ws_idx.is_none() && self.active == Some(*ws_idx) {
                         *insert_idx = tab_drop_index;
                     }
                 } else if let Some(drag) = &self.drag {
@@ -845,7 +869,30 @@ impl AppState {
                             DragTarget::TabReorder {
                                 ws_idx,
                                 source_tab_idx,
+                                drop_ws_idx: Some(dest_ws_idx),
+                                ..
+                            },
+                    }) => {
+                        self.mode = Mode::Terminal;
+                        // Dropped back on its own space: nothing to do. The tab
+                        // is already there, and reordering off a sidebar
+                        // position the user never aimed at would be a surprise.
+                        if dest_ws_idx == ws_idx {
+                            return None;
+                        }
+                        return Some(MouseAction::MoveTabToWorkspace {
+                            ws_idx,
+                            source_tab_idx,
+                            dest_ws_idx,
+                        });
+                    }
+                    Some(DragState {
+                        target:
+                            DragTarget::TabReorder {
+                                ws_idx,
+                                source_tab_idx,
                                 insert_idx: Some(insert_idx),
+                                drop_ws_idx: None,
                             },
                     }) => {
                         if self.active == Some(ws_idx) {

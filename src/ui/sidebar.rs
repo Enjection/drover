@@ -1152,6 +1152,17 @@ fn render_workspace_list(
         }) => workspace_drop_indicator_row(&app.view.workspace_card_areas, area, *insert_idx),
         _ => None,
     };
+    // The space a dragged tab would land in, so the drop target is visible
+    // before releasing.
+    let tab_drop_ws_idx = match app.drag.as_ref().map(|drag| &drag.target) {
+        // Its own space is a no-op drop, so it gets no target highlight.
+        Some(crate::app::state::DragTarget::TabReorder {
+            ws_idx,
+            drop_ws_idx,
+            ..
+        }) => drop_ws_idx.filter(|idx| idx != ws_idx),
+        _ => None,
+    };
 
     let list_bottom = area.y + area.height.saturating_sub(1);
     if area.height > 0 {
@@ -1176,11 +1187,16 @@ fn render_workspace_list(
         let selected = i == app.selected && is_navigating;
         let is_active = Some(i) == app.active;
         let is_dragged = dragged_ws_idx == Some(i);
-        let highlighted = selected || is_active || is_dragged;
+        let is_tab_drop_target = tab_drop_ws_idx == Some(i);
+        let highlighted = selected || is_active || is_dragged || is_tab_drop_target;
         let (agg_state, agg_seen) = ws.aggregate_state(&app.terminals);
 
         if highlighted {
-            let bg = if selected {
+            let bg = if is_tab_drop_target {
+                // Strongest of the highlights: it answers "where will this
+                // land", which matters more mid-drag than what is selected.
+                p.surface1
+            } else if selected {
                 p.surface0
             } else if is_dragged {
                 p.surface1

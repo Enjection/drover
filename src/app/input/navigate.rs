@@ -521,6 +521,33 @@ impl App {
             crate::api::schema::TabMoveParams {
                 tab_id,
                 insert_index: insert_idx,
+                workspace_id: None,
+            },
+        );
+    }
+
+    /// Hand a tab to another space, keeping its panes and their processes.
+    pub(crate) fn move_tab_to_workspace_via_api(
+        &mut self,
+        ws_idx: usize,
+        source_tab_idx: usize,
+        dest_ws_idx: usize,
+    ) {
+        let Some(tab_id) = self.public_tab_id(ws_idx, source_tab_idx) else {
+            return;
+        };
+        let Some(dest) = self.state.workspaces.get(dest_ws_idx) else {
+            return;
+        };
+        // Land it at the end, where a newly created tab would go.
+        let insert_index = dest.tabs.len();
+        let workspace_id = self.public_workspace_id(dest_ws_idx);
+        self.runtime_tab_move(
+            "tui.tab.move_to_workspace",
+            crate::api::schema::TabMoveParams {
+                tab_id,
+                insert_index,
+                workspace_id: Some(workspace_id),
             },
         );
     }

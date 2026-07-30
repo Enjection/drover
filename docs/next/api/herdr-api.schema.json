@@ -4011,6 +4011,13 @@
             },
             "tab_id": {
               "type": "string"
+            },
+            "workspace_id": {
+              "description": "Move the tab to this workspace. Omit to reorder within its own.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

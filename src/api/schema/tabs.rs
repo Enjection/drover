@@ -34,6 +34,9 @@ pub struct TabRenameParams {
 pub struct TabMoveParams {
     pub tab_id: String,
     pub insert_index: usize,
+    /// Move the tab to this workspace. Omit to reorder within its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

@@ -1239,6 +1239,54 @@ impl Workspace {
         self.register_new_pane_with_number(pane_id, self.next_public_pane_number);
     }
 
+    /// Take a tab out of this workspace so another one can adopt it.
+    ///
+    /// Unlike `close_tab` the tab is handed back rather than dropped, and its
+    /// panes are unregistered here so the destination can number them as its
+    /// own. A workspace must always keep at least one tab, so the last one
+    /// cannot be detached.
+    pub fn detach_tab(&mut self, idx: usize) -> Option<Tab> {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
+            return None;
+        }
+        let tab = self.tabs.remove(idx);
+        for pane_id in tab.panes.keys() {
+            self.unregister_pane(*pane_id);
+        }
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        } else if idx <= self.active_tab && self.active_tab > 0 {
+            self.active_tab -= 1;
+        }
+        Some(tab)
+    }
+
+    /// Adopt a tab detached from another workspace, at `insert_idx`.
+    ///
+    /// Tab and pane numbers are per workspace, so the tab is renumbered here:
+    /// carrying the old numbers across would collide with this workspace's own.
+    /// Returns the index the tab landed at.
+    pub fn attach_tab(&mut self, mut tab: Tab, insert_idx: usize) -> usize {
+        tab.number = self.next_public_tab_number;
+        self.next_public_tab_number += 1;
+
+        // Root pane first so it takes the lowest number, matching how a
+        // freshly created tab numbers its panes.
+        let mut pane_ids: Vec<PaneId> = tab.panes.keys().copied().collect();
+        pane_ids.sort_by_key(|pane_id| (*pane_id != tab.root_pane, pane_id.raw()));
+        for pane_id in pane_ids {
+            let number = self.next_public_pane_number;
+            self.register_new_pane_with_number(pane_id, number);
+        }
+
+        let insert_idx = insert_idx.min(self.tabs.len());
+        self.tabs.insert(insert_idx, tab);
+        if insert_idx <= self.active_tab && self.tabs.len() > 1 {
+            self.active_tab = (self.active_tab + 1).min(self.tabs.len() - 1);
+        }
+        insert_idx
+    }
+
     fn register_new_pane_with_number(&mut self, pane_id: PaneId, number: usize) {
         self.public_pane_numbers.insert(pane_id, number);
         self.next_public_pane_number = self.next_public_pane_number.max(number + 1);
@@ -1622,6 +1670,54 @@ mod tests {
         let fourth_root = ws.tabs[fourth_tab].root_pane;
         assert_eq!(ws.public_tab_number_for_pane(fourth_root), Some(4));
         ws.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn a_tab_moved_between_workspaces_is_renumbered_by_its_new_owner() {
+        let mut source = Workspace::test_new("source");
+        let mut dest = Workspace::test_new("dest");
+        dest.test_add_tab(Some("existing"));
+
+        let moved_idx = source.test_add_tab(Some("travelling"));
+        let moved_root = source.tabs[moved_idx].root_pane;
+        let old_number = source.tabs[moved_idx].number;
+
+        let tab = source.detach_tab(moved_idx).expect("tab should detach");
+        assert_eq!(source.tabs.len(), 1, "source keeps its remaining tab");
+        assert_eq!(
+            source.public_pane_numbers.get(&moved_root),
+            None,
+            "the source must stop numbering panes it no longer owns"
+        );
+
+        let landed = dest.attach_tab(tab, dest.tabs.len());
+        assert_eq!(dest.tabs[landed].custom_name.as_deref(), Some("travelling"));
+        assert_eq!(
+            dest.tabs[landed].root_pane, moved_root,
+            "the pane tree travels with the tab, so its processes survive"
+        );
+        assert_ne!(
+            dest.tabs[landed].number, old_number,
+            "tab numbers are per workspace; keeping the old one would collide"
+        );
+        assert!(
+            dest.public_pane_numbers.contains_key(&moved_root),
+            "the destination has to number the adopted panes"
+        );
+
+        source.assert_invariants_for_test();
+        dest.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn the_last_tab_of_a_workspace_cannot_be_moved_away() {
+        let mut source = Workspace::test_new("source");
+        assert_eq!(source.tabs.len(), 1);
+        assert!(
+            source.detach_tab(0).is_none(),
+            "a workspace must always keep at least one tab"
+        );
+        source.assert_invariants_for_test();
     }
 
     #[test]

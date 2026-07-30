@@ -1280,6 +1280,10 @@ pub(crate) enum DragTarget {
         ws_idx: usize,
         source_tab_idx: usize,
         insert_idx: Option<usize>,
+        /// The space under the pointer, if any. Over a different space the
+        /// tab is handed over on release; over its own space the drop is a
+        /// no-op, so a mis-aimed drag does not silently reorder anything.
+        drop_ws_idx: Option<usize>,
     },
     WorkspaceListScrollbar {
         grab_row_offset: u16,
@@ -2381,8 +2385,17 @@ impl AppState {
                     ws_idx,
                     source_tab_idx,
                     insert_idx,
+                    drop_ws_idx,
                 } => {
                     assert_tab_index(*ws_idx, *source_tab_idx, "tab drag source");
+                    if let Some(drop_ws_idx) = drop_ws_idx {
+                        assert!(
+                            *drop_ws_idx < self.workspaces.len(),
+                            "tab drag drop workspace {} out of bounds ({} workspaces)",
+                            drop_ws_idx,
+                            self.workspaces.len()
+                        );
+                    }
                     if let Some(insert_idx) = insert_idx {
                         assert!(
                             *insert_idx <= self.workspaces[*ws_idx].tabs.len(),

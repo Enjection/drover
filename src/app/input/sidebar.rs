@@ -1441,6 +1441,84 @@ mod tests {
         assert!(app.state.view.tab_hit_areas[last_idx].width > 0);
     }
 
+    /// Drags tab 0 of the active space onto the sidebar row of `target_ws_idx`
+    /// and releases there. Returns the app for inspection.
+    fn drag_first_tab_onto_space(target_ws_idx: usize) -> crate::app::App {
+        let mut app = app_for_mouse_test();
+        let mut first = Workspace::test_new("first");
+        first.test_add_tab(Some("travelling"));
+        let second = Workspace::test_new("second");
+        app.state.workspaces = vec![first, second];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+
+        let source = app.state.view.tab_hit_areas[1];
+        let card = app
+            .state
+            .view
+            .workspace_card_areas
+            .iter()
+            .find(|card| card.ws_idx == target_ws_idx)
+            .expect("target space card")
+            .rect;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            source.x + 1,
+            source.y,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            card.x + 1,
+            card.y,
+        ));
+        app.handle_mouse(mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            card.x + 1,
+            card.y,
+        ));
+        app
+    }
+
+    #[test]
+    fn dragging_a_tab_onto_another_space_hands_it_over() {
+        let app = drag_first_tab_onto_space(1);
+
+        assert_eq!(
+            app.state.workspaces[0].tabs.len(),
+            1,
+            "the tab should have left its original space"
+        );
+        assert_eq!(
+            app.state.workspaces[1].tabs.len(),
+            2,
+            "and arrived in the target space"
+        );
+        assert_eq!(
+            app.state.workspaces[1].tabs[1].custom_name.as_deref(),
+            Some("travelling")
+        );
+        app.state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn dropping_a_tab_on_its_own_space_does_nothing() {
+        // A mis-aimed drag must not silently reorder off a sidebar position
+        // the user never intended as an insert point.
+        let app = drag_first_tab_onto_space(0);
+
+        assert_eq!(app.state.workspaces[0].tabs.len(), 2);
+        assert_eq!(app.state.workspaces[1].tabs.len(), 1);
+        assert_eq!(
+            app.state.workspaces[0].tabs[1].custom_name.as_deref(),
+            Some("travelling"),
+            "the tab should not have moved within its own space either"
+        );
+        app.state.assert_invariants_for_test();
+    }
+
     #[test]
     fn dragging_tab_reorders_auto_and_custom_names_without_materializing_numbers() {
         let mut app = app_for_mouse_test();
@@ -1473,6 +1551,7 @@ mod tests {
                 ws_idx: 0,
                 source_tab_idx: 0,
                 insert_idx: Some(3),
+                drop_ws_idx: None,
             })
         ));
         app.handle_mouse(mouse(

@@ -183,6 +183,23 @@ impl App {
         let Some(ws) = self.state.workspaces.get(ws_idx) else {
             return tab_not_found(id, &params.tab_id);
         };
+
+        // A target workspace turns this into a move between spaces; the tab
+        // keeps its panes and their processes and is renumbered by its new
+        // owner.
+        if let Some(target_workspace) = params.workspace_id.clone() {
+            let Some(dest_idx) = self.parse_workspace_id(&target_workspace) else {
+                return encode_error(
+                    id,
+                    "tab_move_failed",
+                    format!("workspace {target_workspace} not found"),
+                );
+            };
+            if dest_idx != ws_idx {
+                return self.move_tab_to_workspace(id, ws_idx, tab_idx, dest_idx, params);
+            }
+        }
+
         if params.insert_index > ws.tabs.len() {
             return encode_error(
                 id,
@@ -219,6 +236,69 @@ impl App {
             });
         }
 
+        encode_success(id, ResponseResult::TabList { tabs })
+    }
+
+    /// Move a tab into another workspace, keeping its panes and processes.
+    fn move_tab_to_workspace(
+        &mut self,
+        id: String,
+        ws_idx: usize,
+        tab_idx: usize,
+        dest_idx: usize,
+        params: TabMoveParams,
+    ) -> String {
+        let dest_len = self
+            .state
+            .workspaces
+            .get(dest_idx)
+            .map(|ws| ws.tabs.len())
+            .unwrap_or(0);
+        if params.insert_index > dest_len {
+            return encode_error(
+                id,
+                "tab_move_failed",
+                format!("insert_index {} is out of bounds", params.insert_index),
+            );
+        }
+
+        let Some(tab) = self
+            .state
+            .workspaces
+            .get_mut(ws_idx)
+            .and_then(|ws| ws.detach_tab(tab_idx))
+        else {
+            return encode_error(
+                id,
+                "tab_move_failed",
+                "a workspace must keep at least one tab".to_string(),
+            );
+        };
+
+        let Some(dest) = self.state.workspaces.get_mut(dest_idx) else {
+            return encode_error(id, "tab_move_failed", "workspace disappeared".to_string());
+        };
+        let landed = dest.attach_tab(tab, params.insert_index);
+
+        let workspace_id = self.public_workspace_id(dest_idx);
+        let tab_id = self
+            .public_tab_id(dest_idx, landed)
+            .unwrap_or_else(|| params.tab_id.clone());
+        self.schedule_session_save();
+        if self.state.active == Some(ws_idx) || self.state.active == Some(dest_idx) {
+            self.state.tab_scroll_follow_active = true;
+            self.state.refresh_tab_bar_view();
+        }
+        let tabs = self.tab_list_info(dest_idx);
+        self.emit_event(EventEnvelope {
+            event: EventKind::TabMoved,
+            data: EventData::TabMoved {
+                tab_id,
+                workspace_id,
+                insert_index: landed,
+                tabs: tabs.clone(),
+            },
+        });
         encode_success(id, ResponseResult::TabList { tabs })
     }
 
@@ -324,6 +404,7 @@ mod tests {
             TabMoveParams {
                 tab_id: moved_id.clone(),
                 insert_index: 3,
+                workspace_id: None,
             },
         );
 
