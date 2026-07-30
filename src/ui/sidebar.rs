@@ -1,4 +1,7 @@
-mod tokens;
+// pub(crate) so the row-equivalence test can resolve the same tokens from
+// server state and from API-derived state and compare them. Phase 2 of the
+// federation plan calls this out as the visibility refactor it needs.
+pub(crate) mod tokens;
 
 use ratatui::{
     layout::{Alignment, Rect},

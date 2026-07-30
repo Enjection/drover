@@ -251,3 +251,147 @@ mod tests {
         assert_eq!(labels, vec!["alpha", "beta"]);
     }
 }
+
+/// Row-level equivalence between the server's sidebar and the same rows built
+/// from API data alone — plan criterion 6.
+///
+/// This is the check the whole client-side-chrome argument rests on: if the
+/// API cannot reproduce the server's rows, moving chrome to the client changes
+/// what users see.
+///
+/// Coverage limit, stated rather than implied: these workspaces have no
+/// terminals, so their aggregate agent state is `Unknown` on both sides and
+/// these tests do **not** discriminate the state-text mapping. That mapping is
+/// pinned exhaustively and separately by
+/// [`super::tests::state_text_matches_the_server_mapping`]. Verified
+/// non-vacuous by mutation: breaking the branch derivation fails three of the
+/// four tests below.
+#[cfg(test)]
+mod server_equivalence {
+    use super::*;
+    use crate::config::{Config, SpaceSidebarToken, SpacesSidebarConfig};
+    use crate::ui::sidebar::tokens::{space_rows, SpaceTokenContext};
+    use crate::workspace::Workspace;
+
+    fn app_with_workspace(
+        branch: Option<&str>,
+        ahead_behind: Option<(usize, usize)>,
+    ) -> crate::app::App {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut workspace = Workspace::test_new("alpha");
+        workspace.cached_git_branch = branch.map(str::to_owned);
+        workspace.cached_git_ahead_behind = ahead_behind;
+        app.state.workspaces.push(workspace);
+        app.state.active = Some(0);
+        app
+    }
+
+    /// Every space token the sidebar can be configured with, so the comparison
+    /// is not accidentally limited to the ones that happen to be on by default.
+    fn all_space_tokens() -> SpacesSidebarConfig {
+        SpacesSidebarConfig {
+            rows: vec![
+                vec![SpaceSidebarToken::StateIcon, SpaceSidebarToken::Workspace],
+                vec![SpaceSidebarToken::Branch, SpaceSidebarToken::GitStatus],
+                vec![SpaceSidebarToken::StateText],
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Resolves the same row config twice — once from server state the way
+    /// `ui::sidebar` does, once from the API projection — and returns both.
+    fn resolve_both(
+        app: &crate::app::App,
+        config: &SpacesSidebarConfig,
+    ) -> (
+        Vec<Vec<crate::ui::sidebar::tokens::ResolvedToken>>,
+        Vec<Vec<crate::ui::sidebar::tokens::ResolvedToken>>,
+    ) {
+        let workspace = &app.state.workspaces[0];
+        let (state, seen) = workspace.aggregate_state(&app.state.terminals);
+        let label = workspace.display_name_from(&app.state.terminals, &app.terminal_runtimes);
+        let server_cwd =
+            workspace.resolved_identity_cwd_from(&app.state.terminals, &app.terminal_runtimes);
+        let server_tokens = workspace.metadata_tokens.values();
+        let server = space_rows(
+            config,
+            SpaceTokenContext {
+                workspace: &label,
+                branch: workspace.branch().as_deref(),
+                cwd: server_cwd.as_deref(),
+                state_text: crate::ui::status::state_label(state, seen),
+                ahead_behind: workspace.git_ahead_behind(),
+                tokens: &server_tokens,
+                suppress_git_details: false,
+            },
+        );
+
+        // The client side: nothing but what crosses the API.
+        let info = app.workspace_info(0);
+        let mut model = SessionModel::new();
+        model.reset_to_snapshot(vec![info], Vec::new(), Vec::new());
+        let row = space_row_source(&model, &app.state.workspaces[0].id)
+            .or_else(|| space_row_sources(&model).into_iter().next())
+            .expect("the API must describe the workspace");
+        let client_cwd = row.cwd.as_ref().map(std::path::PathBuf::from);
+        let client = space_rows(
+            config,
+            SpaceTokenContext {
+                workspace: &row.label,
+                branch: row.branch.as_deref(),
+                cwd: client_cwd.as_deref(),
+                state_text: row.state_text,
+                ahead_behind: row.ahead_behind,
+                tokens: &row.tokens,
+                suppress_git_details: false,
+            },
+        );
+        (server, client)
+    }
+
+    #[test]
+    fn rows_match_for_a_workspace_with_full_git_state() {
+        let app = app_with_workspace(Some("main"), Some((2, 3)));
+        let config = all_space_tokens();
+        let (server, client) = resolve_both(&app, &config);
+        assert_eq!(
+            client, server,
+            "rows built from API data alone must match the server-rendered rows"
+        );
+        assert!(!server.is_empty(), "the comparison must not be vacuous");
+    }
+
+    #[test]
+    fn rows_match_for_a_workspace_with_no_upstream_counts() {
+        let app = app_with_workspace(Some("main"), None);
+        let config = all_space_tokens();
+        let (server, client) = resolve_both(&app, &config);
+        assert_eq!(client, server);
+    }
+
+    #[test]
+    fn rows_match_for_a_workspace_outside_a_repository() {
+        let app = app_with_workspace(None, None);
+        let config = all_space_tokens();
+        let (server, client) = resolve_both(&app, &config);
+        assert_eq!(client, server);
+    }
+
+    /// A workspace level with upstream must render identically on both sides —
+    /// this is where an Option collapsed to 0 would have shown up.
+    #[test]
+    fn rows_match_when_level_with_upstream() {
+        let app = app_with_workspace(Some("main"), Some((0, 0)));
+        let config = all_space_tokens();
+        let (server, client) = resolve_both(&app, &config);
+        assert_eq!(client, server);
+    }
+}
