@@ -13,6 +13,7 @@
 //! - Displays sound/toast notifications forwarded from server
 
 mod input;
+pub(crate) mod session_model;
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write as _};
