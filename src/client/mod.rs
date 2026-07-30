@@ -14,6 +14,7 @@
 
 pub(crate) mod arbitration;
 pub(crate) mod cursor;
+pub(crate) mod drag;
 pub(crate) mod federated_client;
 pub(crate) mod federation;
 pub(crate) mod graphics_ids;
