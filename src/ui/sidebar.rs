@@ -207,12 +207,13 @@ fn workspace_row_height(app: &AppState, ws: &crate::workspace::Workspace, indent
         ws.display_name_from_terminals(&app.terminals)
     };
     let token_values = ws.metadata_tokens.values();
+    let resolved_cwd = ws.resolved_identity_cwd_from_terminals(&app.terminals);
     tokens::space_rows(
         &app.sidebar_spaces,
         SpaceTokenContext {
             workspace: &label,
             branch: ws.branch().as_deref(),
-            cwd: Some(ws.identity_cwd.as_path()),
+            cwd: Some(resolved_cwd.as_path()),
             state_text: state_label(state, seen),
             ahead_behind: ws.git_ahead_behind(),
             tokens: &token_values,
@@ -1227,12 +1228,16 @@ fn render_workspace_list(
             p.overlay0
         });
         let token_values = ws.metadata_tokens.values();
+        // Resolved, not `identity_cwd`: the latter is where the space was
+        // created and never follows a `cd`, which would leave the directory
+        // disagreeing with the name right above it.
+        let resolved_cwd = ws.resolved_identity_cwd_from(&app.terminals, terminal_runtimes);
         let rows = tokens::space_rows(
             &app.sidebar_spaces,
             SpaceTokenContext {
                 workspace: &display_label,
                 branch: ws.branch().as_deref(),
-                cwd: Some(ws.identity_cwd.as_path()),
+                cwd: resolved_cwd.as_deref(),
                 state_text: state_label(display_state, display_seen),
                 ahead_behind: ws.git_ahead_behind(),
                 tokens: &token_values,

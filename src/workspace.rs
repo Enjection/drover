@@ -1124,6 +1124,25 @@ impl Workspace {
         self.automatic_display_name_for_cwd(cwd)
     }
 
+    /// Where the workspace currently is, resolved from its root pane without
+    /// needing the runtime registry.
+    ///
+    /// The terminals-only counterpart to `resolved_identity_cwd_from`, in the
+    /// same spirit as `display_name_from_terminals`. `identity_cwd` is where
+    /// the workspace was created and does not follow a `cd`, so anything shown
+    /// to the user should resolve rather than read it directly.
+    pub(crate) fn resolved_identity_cwd_from_terminals(
+        &self,
+        terminals: &HashMap<TerminalId, TerminalState>,
+    ) -> PathBuf {
+        self.tabs
+            .first()
+            .and_then(|tab| tab.terminal_id(tab.root_pane))
+            .and_then(|terminal_id| terminals.get(terminal_id))
+            .map(|terminal| terminal.cwd.clone())
+            .unwrap_or_else(|| self.identity_cwd.clone())
+    }
+
     pub fn display_name_from(
         &self,
         terminals: &HashMap<TerminalId, TerminalState>,

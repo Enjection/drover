@@ -718,6 +718,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn space_cwd_follows_the_pane_rather_than_where_the_space_was_created() {
+        // identity_cwd is fixed at creation. A pane that has cd'd elsewhere
+        // must not leave the sidebar naming one directory and showing another.
+        let mut app = crate::app::state::AppState::test_new();
+        let mut ws = Workspace::test_new("space");
+        ws.identity_cwd = std::path::PathBuf::from("/tmp/alpha");
+        app.workspaces = vec![ws];
+        app.ensure_test_terminals();
+        let root_pane = app.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.workspaces[0].tabs[0].panes[&root_pane]
+            .attached_terminal_id
+            .clone();
+        app.terminals
+            .get_mut(&terminal_id)
+            .expect("root pane terminal")
+            .cwd = std::path::PathBuf::from("/tmp/omega");
+        app.active = Some(0);
+        app.selected = 0;
+        app.mode = crate::app::state::Mode::Terminal;
+
+        let area = Rect::new(0, 0, 106, 20);
+        compute_view(&mut app, area);
+        let card = app
+            .view
+            .workspace_card_areas
+            .first()
+            .copied()
+            .expect("one space card");
+
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        terminal.draw(|frame| render(&app, frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rendered = (0..card.rect.height)
+            .map(|offset| buffer_row_text(buffer, card.rect, card.rect.y + offset))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            rendered.contains("omega"),
+            "the sidebar should show where the pane is now, got {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("alpha"),
+            "the creation directory is stale once the pane moves, got {rendered:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn space_colour_stripe_spans_every_row_of_the_card() {
         // A space renders its name on one row and its branch on the next. The
         // stripe has to cover both, or a coloured space reads as a tint on its
