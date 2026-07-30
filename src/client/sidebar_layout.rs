@@ -310,6 +310,11 @@ mod tests {
 ///
 /// `state_icon` is passed in because which glyph represents a state is client
 /// configuration, not something the model decides.
+///
+/// This is a second formatting path alongside [`sidebar_row_spans`], kept
+/// because a palette-free text form is useful on its own. The two are pinned
+/// together by `span_tests::spans_carry_the_same_text_as_the_text_renderer`, so
+/// they cannot drift unnoticed.
 pub fn row_text(
     tokens: &[crate::ui::sidebar::tokens::ResolvedToken],
     state_icon: &str,
@@ -588,6 +593,180 @@ mod end_to_end_tests {
         let model = SessionModel::new();
         assert!(
             render_sidebar_text(&model, &config(), &SidebarSelection::new(), "●", 80).is_empty()
+        );
+    }
+}
+
+/// Styles a client applies to sidebar rows.
+///
+/// The client owns these: palette and glyph choice are presentation config, and
+/// the server never needed to know them. Passing them explicitly is what lets
+/// [`sidebar_row_spans`] be a pure function of tokens plus appearance.
+#[derive(Debug, Clone)]
+pub struct SidebarStyles<'a> {
+    pub state_icon: (&'a str, ratatui::style::Style),
+    pub state_text: ratatui::style::Style,
+    pub workspace: ratatui::style::Style,
+    pub secondary: ratatui::style::Style,
+    pub custom: ratatui::style::Style,
+    pub palette: &'a crate::app::state::Palette,
+}
+
+/// Renders one row's tokens to styled spans, through the same function the
+/// server renderer uses.
+///
+/// Sharing it is the point: a client that built lookalike spans would drift the
+/// first time styling changed on one side only.
+pub fn sidebar_row_spans(
+    tokens: &[crate::ui::sidebar::tokens::ResolvedToken],
+    styles: &SidebarStyles<'_>,
+    max_width: usize,
+) -> Vec<ratatui::text::Span<'static>> {
+    crate::ui::sidebar::resolved_token_spans(
+        tokens,
+        styles.state_icon,
+        styles.state_text,
+        styles.workspace,
+        styles.secondary,
+        styles.custom,
+        styles.palette,
+        max_width,
+    )
+}
+
+/// Renders the whole sidebar to styled lines, ready for a client to draw.
+pub fn render_sidebar_lines(
+    model: &SessionModel,
+    config: &crate::config::SpacesSidebarConfig,
+    selection: &SidebarSelection,
+    styles: &SidebarStyles<'_>,
+    max_width: usize,
+) -> Vec<ratatui::text::Line<'static>> {
+    use crate::ui::sidebar::tokens::{space_rows, SpaceTokenContext};
+
+    let mut lines = Vec::new();
+    for row in sidebar_rows(model, selection) {
+        let cwd = row.source.cwd.as_ref().map(std::path::PathBuf::from);
+        let resolved = space_rows(
+            config,
+            SpaceTokenContext {
+                workspace: &row.source.label,
+                branch: row.source.branch.as_deref(),
+                cwd: cwd.as_deref(),
+                state_text: row.source.state_text,
+                ahead_behind: row.source.ahead_behind,
+                tokens: &row.source.tokens,
+                suppress_git_details: false,
+            },
+        );
+        for token_row in resolved {
+            lines.push(ratatui::text::Line::from(sidebar_row_spans(
+                &token_row, styles, max_width,
+            )));
+        }
+    }
+    lines
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+    use crate::app::state::Palette;
+    use crate::config::{SpaceSidebarToken, SpacesSidebarConfig};
+    use ratatui::style::Style;
+    use serde_json::json;
+
+    fn model() -> SessionModel {
+        let workspaces = vec![serde_json::from_value(json!({
+            "workspace_id": "w1", "number": 1, "label": "alpha", "focused": true,
+            "pane_count": 1, "tab_count": 1, "active_tab_id": "w1:t1",
+            "agent_status": "working",
+            "git": {"branch": "main", "ahead": 2, "behind": 3},
+        }))
+        .expect("workspace")];
+        let mut model = SessionModel::new();
+        model.reset_to_snapshot(workspaces, Vec::new(), Vec::new());
+        model
+    }
+
+    fn config() -> SpacesSidebarConfig {
+        SpacesSidebarConfig {
+            rows: vec![
+                vec![SpaceSidebarToken::StateIcon, SpaceSidebarToken::Workspace],
+                vec![SpaceSidebarToken::Branch, SpaceSidebarToken::GitStatus],
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn styles(palette: &Palette) -> SidebarStyles<'_> {
+        SidebarStyles {
+            state_icon: ("●", Style::default()),
+            state_text: Style::default(),
+            workspace: Style::default(),
+            secondary: Style::default(),
+            custom: Style::default(),
+            palette,
+        }
+    }
+
+    /// The spans a client draws must carry the same text as the shared text
+    /// renderer produces, or the two views of the same row would disagree.
+    #[test]
+    fn spans_carry_the_same_text_as_the_text_renderer() {
+        let palette = Palette::catppuccin();
+        let styles = styles(&palette);
+        let lines =
+            render_sidebar_lines(&model(), &config(), &SidebarSelection::new(), &styles, 40);
+        let text = render_sidebar_text(&model(), &config(), &SidebarSelection::new(), "●", 40);
+
+        let from_spans: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(from_spans, text);
+    }
+
+    #[test]
+    fn spans_respect_the_width_they_are_given() {
+        let palette = Palette::catppuccin();
+        let styles = styles(&palette);
+        for width in [6usize, 10, 20, 40] {
+            let lines = render_sidebar_lines(
+                &model(),
+                &config(),
+                &SidebarSelection::new(),
+                &styles,
+                width,
+            );
+            for line in &lines {
+                let rendered: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                assert!(
+                    crate::ui::text::display_width(&rendered) <= width,
+                    "width {width}: {rendered:?} is {} columns",
+                    crate::ui::text::display_width(&rendered)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_session_renders_no_lines() {
+        let palette = Palette::catppuccin();
+        let styles = styles(&palette);
+        let model = SessionModel::new();
+        assert!(
+            render_sidebar_lines(&model, &config(), &SidebarSelection::new(), &styles, 40)
+                .is_empty()
         );
     }
 }

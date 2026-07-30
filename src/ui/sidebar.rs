@@ -928,7 +928,12 @@ pub(super) fn render_sidebar(
     render_sidebar_toggle(app, frame, area, false, p);
 }
 
-fn resolved_token_spans(
+/// Turns a row's resolved tokens into styled spans, fitted to `max_width`.
+///
+/// `pub(crate)` so a client drawing its own chrome produces the *same* spans
+/// rather than a lookalike. All styling arrives as parameters, so this stays a
+/// pure function of the tokens and the caller's palette.
+pub(crate) fn resolved_token_spans(
     resolved: &[ResolvedToken],
     state_icon: (&str, Style),
     state_text_style: Style,
