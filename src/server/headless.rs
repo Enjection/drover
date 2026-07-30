@@ -3988,7 +3988,12 @@ impl HeadlessServer {
 
         changed |= self.app.clear_due_selection_highlight(now);
 
-        if self.has_app_client() {
+        // Git work is done for whoever wants it. An attached TUI is one such
+        // consumer; an API client subscribed to workspace.git_updated is
+        // another, and it may be the only one on a server with no TUI attached
+        // at all. Gating solely on the TUI would silently starve every
+        // non-TUI consumer of `WorkspaceInfo.git`.
+        if self.has_app_client() || self.app.event_hub.git_is_watched() {
             self.app.start_git_status_refresh_if_due(now);
         }
 
