@@ -96,6 +96,7 @@ mod terminal;
 mod terminal_modes;
 mod terminal_notify;
 mod terminal_theme;
+mod transport;
 mod ui;
 mod update;
 mod workspace;
