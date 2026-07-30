@@ -770,3 +770,171 @@ mod span_tests {
         );
     }
 }
+
+/// How many lines each workspace occupies, in sidebar order.
+///
+/// A workspace is not one line: it renders one line per configured token row,
+/// and rows that resolve to nothing are dropped. Hit-testing and scrolling both
+/// need the real heights, not a count of workspaces.
+pub fn row_heights(
+    model: &SessionModel,
+    config: &crate::config::SpacesSidebarConfig,
+    selection: &SidebarSelection,
+) -> Vec<usize> {
+    use crate::ui::sidebar::tokens::{space_rows, SpaceTokenContext};
+
+    sidebar_rows(model, selection)
+        .into_iter()
+        .map(|row| {
+            let cwd = row.source.cwd.as_ref().map(std::path::PathBuf::from);
+            space_rows(
+                config,
+                SpaceTokenContext {
+                    workspace: &row.source.label,
+                    branch: row.source.branch.as_deref(),
+                    cwd: cwd.as_deref(),
+                    state_text: row.source.state_text,
+                    ahead_behind: row.source.ahead_behind,
+                    tokens: &row.source.tokens,
+                    suppress_git_details: false,
+                },
+            )
+            .len()
+            // A workspace always occupies at least one line, even if every
+            // configured token resolved to nothing — otherwise it would be
+            // unclickable and invisible while still existing. The server's own
+            // height calculation does the same `.len().max(1)`, so the two
+            // agree on how tall a row is.
+            .max(1)
+        })
+        .collect()
+}
+
+/// Maps a click to a workspace index.
+///
+/// `y_offset` is measured from the top of the list area, in lines. Returns
+/// `None` for a click below the last row, which must not select the last
+/// workspace by accident — clicking empty space is not clicking a row.
+///
+/// Pure, and client-side by construction: resolving a click to a row is
+/// presentation, so it never needs the server.
+pub fn hit_test(heights: &[usize], scroll_offset: usize, y_offset: usize) -> Option<usize> {
+    let mut consumed = 0usize;
+    for (index, height) in heights.iter().enumerate().skip(scroll_offset) {
+        let next = consumed + height;
+        if y_offset < next {
+            return Some(index);
+        }
+        consumed = next;
+    }
+    None
+}
+
+#[cfg(test)]
+mod hit_test_tests {
+    use super::*;
+    use crate::config::{SpaceSidebarToken, SpacesSidebarConfig};
+    use serde_json::json;
+
+    fn model(count: usize) -> SessionModel {
+        let workspaces = (0..count)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "workspace_id": format!("w{}", i + 1),
+                    "number": i + 1,
+                    "label": format!("ws{}", i + 1),
+                    "focused": i == 0,
+                    "pane_count": 1, "tab_count": 1,
+                    "active_tab_id": format!("w{}:t1", i + 1),
+                    "agent_status": "working",
+                    "git": {"branch": "main"},
+                }))
+                .expect("workspace")
+            })
+            .collect();
+        let mut model = SessionModel::new();
+        model.reset_to_snapshot(workspaces, Vec::new(), Vec::new());
+        model
+    }
+
+    fn two_line_config() -> SpacesSidebarConfig {
+        SpacesSidebarConfig {
+            rows: vec![
+                vec![SpaceSidebarToken::Workspace],
+                vec![SpaceSidebarToken::Branch],
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn heights_count_the_lines_a_workspace_actually_renders() {
+        let heights = row_heights(&model(3), &two_line_config(), &SidebarSelection::new());
+        assert_eq!(heights, vec![2, 2, 2]);
+    }
+
+    /// A configured row that resolves to nothing is dropped, so height follows
+    /// what renders rather than what was configured.
+    #[test]
+    fn a_row_that_resolves_to_nothing_does_not_take_a_line() {
+        let config = SpacesSidebarConfig {
+            rows: vec![
+                vec![SpaceSidebarToken::Workspace],
+                // No workspace here has upstream counts, so this row vanishes.
+                vec![SpaceSidebarToken::GitStatus],
+            ],
+            ..Default::default()
+        };
+        let heights = row_heights(&model(2), &config, &SidebarSelection::new());
+        assert_eq!(heights, vec![1, 1]);
+    }
+
+    #[test]
+    fn every_line_of_a_multi_line_row_hits_the_same_workspace() {
+        let heights = vec![2usize, 2, 2];
+        assert_eq!(hit_test(&heights, 0, 0), Some(0));
+        assert_eq!(hit_test(&heights, 0, 1), Some(0));
+        assert_eq!(hit_test(&heights, 0, 2), Some(1));
+        assert_eq!(hit_test(&heights, 0, 3), Some(1));
+        assert_eq!(hit_test(&heights, 0, 4), Some(2));
+    }
+
+    /// Clicking below the last row is clicking nothing. Returning the last
+    /// workspace instead would make empty space silently selectable.
+    #[test]
+    fn clicking_past_the_end_selects_nothing() {
+        let heights = vec![2usize, 2];
+        assert_eq!(hit_test(&heights, 0, 4), None);
+        assert_eq!(hit_test(&heights, 0, 99), None);
+    }
+
+    #[test]
+    fn hit_testing_accounts_for_scroll() {
+        let heights = vec![2usize, 2, 2];
+        // Scrolled past the first workspace, the top line belongs to the second.
+        assert_eq!(hit_test(&heights, 1, 0), Some(1));
+        assert_eq!(hit_test(&heights, 1, 2), Some(2));
+        assert_eq!(hit_test(&heights, 1, 4), None);
+    }
+
+    #[test]
+    fn an_empty_sidebar_has_nothing_to_hit() {
+        assert_eq!(hit_test(&[], 0, 0), None);
+    }
+
+    /// Round-trip: whatever hit_test resolves must be selectable, and selecting
+    /// it must not move anything else.
+    #[test]
+    fn a_hit_can_be_turned_into_a_selection() {
+        let model = model(3);
+        let config = two_line_config();
+        let mut selection = SidebarSelection::new();
+        let heights = row_heights(&model, &config, &selection);
+
+        let hit = hit_test(&heights, 0, 3).expect("line 3 is inside the second workspace");
+        assert_eq!(hit, 1);
+        assert!(selection.select(hit, heights.len()));
+        assert_eq!(selection.selected(), 1);
+        assert!(sidebar_rows(&model, &selection)[1].selected);
+    }
+}
