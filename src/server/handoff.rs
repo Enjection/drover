@@ -223,6 +223,42 @@ pub(crate) fn wait_owned_ack(stream: &mut UnixStream) {
     }
 }
 
+/// Decides whether an incoming handoff manifest may be accepted by this build.
+///
+/// Compatibility is keyed on the **protocol**, not on build identity.
+/// `expected_version` is an opt-in assertion: only the updater sets it
+/// (`src/update.rs`), to confirm that the server it just downloaded is the
+/// artifact it intended, while rollback is still possible. A plain
+/// `herdr server live-handoff` leaves it unset, so two builds reporting
+/// different herdr versions but the same protocol hand off successfully.
+///
+/// Split out of `receive` so this policy is testable without a socket.
+#[cfg(unix)]
+pub(crate) fn check_handoff_compatibility(
+    handoff_version: u32,
+    expected_protocol: Option<u32>,
+    expected_version: Option<&str>,
+) -> Result<(), String> {
+    if handoff_version != HANDOFF_VERSION {
+        return Err(format!("unsupported handoff version {handoff_version}"));
+    }
+    if expected_protocol.is_some_and(|protocol| protocol != crate::protocol::PROTOCOL_VERSION) {
+        return Err(format!(
+            "handoff expected protocol {}, but this server speaks protocol {}",
+            expected_protocol.unwrap_or_default(),
+            crate::protocol::PROTOCOL_VERSION
+        ));
+    }
+    if expected_version.is_some_and(|version| version != crate::build_info::version()) {
+        return Err(format!(
+            "handoff expected herdr v{}, but this server is v{}",
+            expected_version.unwrap_or("unknown"),
+            crate::build_info::version()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHandoff> {
     let mut stream = UnixStream::connect(socket_path)?;
@@ -233,33 +269,12 @@ pub(crate) fn receive(socket_path: &Path, token: &str) -> io::Result<ReceivedHan
     let manifest_line = read_line_unbuffered(&mut stream)?;
     let manifest: HandoffManifest =
         serde_json::from_str(&manifest_line).map_err(io::Error::other)?;
-    if manifest.version != HANDOFF_VERSION {
-        return Err(io::Error::other(format!(
-            "unsupported handoff version {}",
-            manifest.version
-        )));
-    }
-    if manifest
-        .expected_protocol
-        .is_some_and(|protocol| protocol != crate::protocol::PROTOCOL_VERSION)
-    {
-        return Err(io::Error::other(format!(
-            "handoff expected protocol {}, but this server speaks protocol {}",
-            manifest.expected_protocol.unwrap_or_default(),
-            crate::protocol::PROTOCOL_VERSION
-        )));
-    }
-    if manifest
-        .expected_version
-        .as_deref()
-        .is_some_and(|version| version != crate::build_info::version())
-    {
-        return Err(io::Error::other(format!(
-            "handoff expected herdr v{}, but this server is v{}",
-            manifest.expected_version.as_deref().unwrap_or("unknown"),
-            crate::build_info::version()
-        )));
-    }
+    check_handoff_compatibility(
+        manifest.version,
+        manifest.expected_protocol,
+        manifest.expected_version.as_deref(),
+    )
+    .map_err(io::Error::other)?;
     stream.write_all(b"validated\n")?;
     stream.flush()?;
     let fds = recv_fds(&stream, manifest.panes.len())?;
@@ -463,4 +478,67 @@ fn recv_fds(stream: &UnixStream, expected: usize) -> io::Result<Vec<RawFd>> {
 #[cfg(unix)]
 pub(crate) fn log_import_result(panes: usize) {
     info!(panes, "handoff import ready");
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Federation's premise: machines are not upgraded in lockstep, so two
+    /// builds reporting different herdr versions must still hand off as long as
+    /// they agree on the protocol. Federation never sets `expected_version`.
+    #[test]
+    fn handoff_accepts_a_different_build_at_the_same_protocol() {
+        assert_eq!(
+            check_handoff_compatibility(
+                HANDOFF_VERSION,
+                Some(crate::protocol::PROTOCOL_VERSION),
+                None,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn handoff_accepts_when_no_expectations_are_declared() {
+        assert_eq!(
+            check_handoff_compatibility(HANDOFF_VERSION, None, None),
+            Ok(())
+        );
+    }
+
+    /// The updater's opt-in assertion: it has just downloaded a specific
+    /// release and confirms the new server is that artifact before the commit
+    /// point, while rollback is still possible.
+    #[test]
+    fn handoff_honours_an_explicit_version_expectation() {
+        let this_build = crate::build_info::version();
+        assert_eq!(
+            check_handoff_compatibility(HANDOFF_VERSION, None, Some(this_build.as_str())),
+            Ok(())
+        );
+
+        let err = check_handoff_compatibility(HANDOFF_VERSION, None, Some("0.0.0-not-this-build"))
+            .expect_err("a mismatched explicit version expectation must be refused");
+        assert!(err.contains("0.0.0-not-this-build"), "{err}");
+        assert!(err.contains(this_build.as_str()), "{err}");
+    }
+
+    #[test]
+    fn handoff_refuses_a_different_protocol() {
+        let err = check_handoff_compatibility(
+            HANDOFF_VERSION,
+            Some(crate::protocol::PROTOCOL_VERSION + 1),
+            None,
+        )
+        .expect_err("a protocol mismatch must be refused");
+        assert!(err.contains("protocol"), "{err}");
+    }
+
+    #[test]
+    fn handoff_refuses_an_unsupported_manifest_version() {
+        let err = check_handoff_compatibility(HANDOFF_VERSION + 1, None, None)
+            .expect_err("an unknown handoff manifest version must be refused");
+        assert!(err.contains("unsupported handoff version"), "{err}");
+    }
 }
