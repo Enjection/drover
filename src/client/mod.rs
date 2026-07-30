@@ -16,6 +16,8 @@ pub(crate) mod arbitration;
 pub(crate) mod cursor;
 pub(crate) mod drag;
 pub(crate) mod federated_client;
+#[cfg(unix)]
+pub(crate) mod federated_runner;
 pub(crate) mod federation;
 pub(crate) mod graphics_ids;
 pub(crate) mod inbox;
