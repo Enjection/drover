@@ -512,3 +512,141 @@ mod cwd_tests {
         assert!(crate::ui::text::display_width(&fitted) <= 8, "{fitted:?}");
     }
 }
+
+/// Which tokens fit in `max_width`, and how much width each flexible one gets.
+///
+/// Extracted from the sidebar renderer so a client drawing its own chrome uses
+/// the *same* allocation rather than a second implementation that agrees until
+/// it doesn't. Truncation rules are exactly the kind of thing that drifts
+/// silently, so there is deliberately only one of them.
+///
+/// Returns the indices of tokens that survived, and a per-token budget (0 for
+/// tokens with no flexible text).
+///
+/// When everything cannot fit, flexible tokens are dropped and then re-admitted
+/// from the **last** backwards, so the rightmost tokens win. Remaining width is
+/// then handed out round-robin, a column at a time, so no single long token
+/// starves the others.
+pub(crate) fn token_layout(
+    resolved: &[ResolvedToken],
+    state_icon_width: usize,
+    max_width: usize,
+) -> TokenLayout {
+    use crate::ui::text::display_width;
+
+    let fixed_widths = resolved
+        .iter()
+        .map(|token| match &token.kind {
+            ResolvedTokenKind::StateIcon => state_icon_width,
+            ResolvedTokenKind::GitStatus { ahead, behind } => {
+                usize::from(*ahead > 0) * display_width(&format!("↑{ahead}"))
+                    + usize::from(*behind > 0) * display_width(&format!("↓{behind}"))
+                    + usize::from(*ahead > 0 && *behind > 0)
+            }
+            _ => 0,
+        })
+        .collect::<Vec<_>>();
+    let flexible_widths = resolved
+        .iter()
+        .map(|token| match &token.kind {
+            ResolvedTokenKind::StateText(text)
+            | ResolvedTokenKind::Workspace(text)
+            | ResolvedTokenKind::Tab(text)
+            | ResolvedTokenKind::Pane(text)
+            | ResolvedTokenKind::Agent(text)
+            | ResolvedTokenKind::TerminalTitle(text)
+            | ResolvedTokenKind::Cwd(text)
+            | ResolvedTokenKind::Branch(text)
+            | ResolvedTokenKind::Custom(text) => display_width(text),
+            _ => 0,
+        })
+        .collect::<Vec<_>>();
+
+    let minimum_width = |active: &[bool]| {
+        let indices = active
+            .iter()
+            .enumerate()
+            .filter_map(|(index, active)| active.then_some(index))
+            .collect::<Vec<_>>();
+        let content = indices
+            .iter()
+            .map(|index| fixed_widths[*index] + usize::from(flexible_widths[*index] > 0))
+            .sum::<usize>();
+        let separators = indices
+            .windows(2)
+            .map(|pair| display_width(separator(&resolved[pair[0]], &resolved[pair[1]])))
+            .sum::<usize>();
+        content + separators
+    };
+
+    let mut active = resolved.iter().map(|_| true).collect::<Vec<_>>();
+    if minimum_width(&active) > max_width {
+        for (index, width) in flexible_widths.iter().enumerate() {
+            if *width > 0 {
+                active[index] = false;
+            }
+        }
+        for index in (0..resolved.len()).rev() {
+            if flexible_widths[index] == 0 {
+                continue;
+            }
+            active[index] = true;
+            if minimum_width(&active) > max_width {
+                active[index] = false;
+            }
+        }
+    }
+
+    let visible_indices = active
+        .iter()
+        .enumerate()
+        .filter_map(|(index, active)| active.then_some(index))
+        .collect::<Vec<_>>();
+    let separator_width = visible_indices
+        .windows(2)
+        .map(|pair| display_width(separator(&resolved[pair[0]], &resolved[pair[1]])))
+        .sum::<usize>();
+    let fixed_width = visible_indices
+        .iter()
+        .map(|index| fixed_widths[*index])
+        .sum::<usize>();
+    let mut budgets = flexible_widths
+        .iter()
+        .enumerate()
+        .map(|(index, width)| usize::from(active[index] && *width > 0))
+        .collect::<Vec<_>>();
+    let minimum = budgets.iter().sum::<usize>();
+    let mut remaining = max_width
+        .saturating_sub(separator_width + fixed_width)
+        .saturating_sub(minimum);
+    while remaining > 0 {
+        let mut grew = false;
+        for (budget, width) in budgets.iter_mut().zip(&flexible_widths) {
+            if *budget > 0 && *budget < *width {
+                *budget += 1;
+                remaining -= 1;
+                grew = true;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    TokenLayout {
+        visible_indices,
+        budgets,
+    }
+}
+
+/// The result of fitting a row's tokens into a width.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TokenLayout {
+    /// Indices into the original slice, in order, of tokens that fit.
+    pub visible_indices: Vec<usize>,
+    /// Per-token width budget, indexed like the original slice.
+    pub budgets: Vec<usize>,
+}

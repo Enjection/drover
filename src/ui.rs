@@ -19,7 +19,7 @@ pub(crate) mod sidebar;
 pub(crate) mod status;
 mod tab_surface;
 mod tabs;
-mod text;
+pub(crate) mod text;
 mod widgets;
 
 pub(crate) use self::dialogs::{

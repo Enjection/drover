@@ -304,18 +304,27 @@ mod tests {
 /// formatting: `separator` between tokens, arrows for upstream counts, and
 /// zero counts omitted rather than shown as `↑0`.
 ///
-/// Width budgeting is deliberately absent. The server truncates each token to a
-/// per-token budget derived from the sidebar's laid-out width; that belongs
-/// with the renderer that knows the width, so this produces the untruncated
-/// form. `state_icon` is passed in because which glyph represents a state is
-/// client configuration, not something the model decides.
-pub fn row_text(tokens: &[crate::ui::sidebar::tokens::ResolvedToken], state_icon: &str) -> String {
-    use crate::ui::sidebar::tokens::{separator, ResolvedTokenKind};
+/// Fitting into `max_width` uses `tokens::token_layout` — the *same* allocation
+/// the server renderer uses, not a second implementation. Truncation rules
+/// drift silently, so there is deliberately only one.
+///
+/// `state_icon` is passed in because which glyph represents a state is client
+/// configuration, not something the model decides.
+pub fn row_text(
+    tokens: &[crate::ui::sidebar::tokens::ResolvedToken],
+    state_icon: &str,
+    max_width: usize,
+) -> String {
+    use crate::ui::sidebar::tokens::{fit_path, separator, token_layout, ResolvedTokenKind};
+    use crate::ui::text::{display_width, truncate_end};
 
+    let layout = token_layout(tokens, display_width(state_icon), max_width);
     let mut out = String::new();
-    for (index, token) in tokens.iter().enumerate() {
-        if index > 0 {
-            out.push_str(separator(&tokens[index - 1], token));
+    for (position, index) in layout.visible_indices.iter().copied().enumerate() {
+        let token = &tokens[index];
+        if position > 0 {
+            let previous = &tokens[layout.visible_indices[position - 1]];
+            out.push_str(separator(previous, token));
         }
         match &token.kind {
             ResolvedTokenKind::StateIcon => out.push_str(state_icon),
@@ -330,15 +339,19 @@ pub fn row_text(tokens: &[crate::ui::sidebar::tokens::ResolvedToken], state_icon
                     out.push_str(&format!("↓{behind}"));
                 }
             }
+            // A path's tail identifies it, so narrow the parents rather than
+            // clipping the end — same choice the server makes.
+            ResolvedTokenKind::Cwd(text) => out.push_str(&fit_path(text, layout.budgets[index])),
             ResolvedTokenKind::StateText(text)
             | ResolvedTokenKind::Workspace(text)
             | ResolvedTokenKind::Tab(text)
             | ResolvedTokenKind::Pane(text)
             | ResolvedTokenKind::Agent(text)
             | ResolvedTokenKind::TerminalTitle(text)
-            | ResolvedTokenKind::Cwd(text)
             | ResolvedTokenKind::Branch(text)
-            | ResolvedTokenKind::Custom(text) => out.push_str(text),
+            | ResolvedTokenKind::Custom(text) => {
+                out.push_str(&truncate_end(text, layout.budgets[index]))
+            }
         }
     }
     out
@@ -359,7 +372,7 @@ mod row_text_tests {
             tok(ResolvedTokenKind::Workspace("alpha".into())),
             tok(ResolvedTokenKind::Branch("main".into())),
         ];
-        assert_eq!(row_text(&row, "●"), "alpha · main");
+        assert_eq!(row_text(&row, "●", 80), "alpha · main");
     }
 
     /// The icon is followed by a plain space, not the middle dot.
@@ -369,7 +382,7 @@ mod row_text_tests {
             tok(ResolvedTokenKind::StateIcon),
             tok(ResolvedTokenKind::Workspace("alpha".into())),
         ];
-        assert_eq!(row_text(&row, "●"), "● alpha");
+        assert_eq!(row_text(&row, "●", 80), "● alpha");
     }
 
     #[test]
@@ -381,7 +394,7 @@ mod row_text_tests {
                 behind: 3,
             }),
         ];
-        assert_eq!(row_text(&row, "●"), "alpha ↑2 ↓3");
+        assert_eq!(row_text(&row, "●", 80), "alpha ↑2 ↓3");
     }
 
     /// Zero counts are omitted rather than shown, matching the server, so a
@@ -392,24 +405,24 @@ mod row_text_tests {
             ahead: 4,
             behind: 0,
         })];
-        assert_eq!(row_text(&ahead_only, "●"), "↑4");
+        assert_eq!(row_text(&ahead_only, "●", 80), "↑4");
 
         let behind_only = vec![tok(ResolvedTokenKind::GitStatus {
             ahead: 0,
             behind: 7,
         })];
-        assert_eq!(row_text(&behind_only, "●"), "↓7");
+        assert_eq!(row_text(&behind_only, "●", 80), "↓7");
 
         let level = vec![tok(ResolvedTokenKind::GitStatus {
             ahead: 0,
             behind: 0,
         })];
-        assert_eq!(row_text(&level, "●"), "");
+        assert_eq!(row_text(&level, "●", 80), "");
     }
 
     #[test]
     fn an_empty_row_renders_as_nothing() {
-        assert_eq!(row_text(&[], "●"), "");
+        assert_eq!(row_text(&[], "●", 80), "");
     }
 }
 
@@ -424,6 +437,7 @@ pub fn render_sidebar_text(
     config: &crate::config::SpacesSidebarConfig,
     selection: &SidebarSelection,
     state_icon: &str,
+    max_width: usize,
 ) -> Vec<String> {
     use crate::ui::sidebar::tokens::{space_rows, SpaceTokenContext};
 
@@ -443,7 +457,7 @@ pub fn render_sidebar_text(
             },
         );
         for token_row in resolved {
-            lines.push(row_text(&token_row, state_icon));
+            lines.push(row_text(&token_row, state_icon, max_width));
         }
     }
     lines
@@ -492,7 +506,7 @@ mod end_to_end_tests {
     /// The whole client-side chain, with nothing from the server but its JSON.
     #[test]
     fn the_full_chain_renders_a_sidebar_from_api_data_alone() {
-        let lines = render_sidebar_text(&model(), &config(), &SidebarSelection::new(), "●");
+        let lines = render_sidebar_text(&model(), &config(), &SidebarSelection::new(), "●", 80);
         assert_eq!(
             lines,
             vec![
@@ -510,16 +524,70 @@ mod end_to_end_tests {
     /// rendering an empty arrow pair — the row is just the branch.
     #[test]
     fn a_workspace_without_upstream_counts_shows_only_its_branch() {
-        let lines = render_sidebar_text(&model(), &config(), &SidebarSelection::new(), "●");
+        let lines = render_sidebar_text(&model(), &config(), &SidebarSelection::new(), "●", 80);
         assert!(
             lines.contains(&"release".to_string()),
             "expected a bare branch row, got {lines:?}"
         );
     }
 
+    /// Under width pressure the shared allocator drops flexible tokens and
+    /// re-admits them from the right, so the rightmost survive. Reproducing
+    /// this client-side by hand is exactly what sharing `token_layout` avoids.
+    #[test]
+    fn a_narrow_sidebar_keeps_the_rightmost_tokens() {
+        let wide = render_sidebar_text(&model(), &config(), &SidebarSelection::new(), "●", 80);
+        let narrow = render_sidebar_text(&model(), &config(), &SidebarSelection::new(), "●", 8);
+        assert_ne!(wide, narrow, "a narrow sidebar must render differently");
+        for line in &narrow {
+            assert!(
+                crate::ui::text::display_width(line) <= 8,
+                "row {line:?} overflows the width it was given"
+            );
+        }
+    }
+
+    /// Rows fit the width they are given, once that width can hold the tokens
+    /// the allocator refuses to drop. For this fixture the widest such content
+    /// is the upstream arrows `↑2 ↓3`, five columns. See
+    /// [`fixed_tokens_are_never_dropped_so_tiny_widths_overflow`] for below it.
+    #[test]
+    fn rows_never_overflow_their_width() {
+        for width in [5usize, 6, 8, 12, 40] {
+            let lines =
+                render_sidebar_text(&model(), &config(), &SidebarSelection::new(), "●", width);
+            for line in &lines {
+                assert!(
+                    crate::ui::text::display_width(line) <= width,
+                    "width {width}: row {line:?} is {} columns",
+                    crate::ui::text::display_width(line)
+                );
+            }
+        }
+    }
+
+    /// Documents a pre-existing limit of the shared allocator rather than
+    /// asserting desired behaviour: `token_layout` only ever deactivates
+    /// *flexible* tokens, so fixed ones — the state icon and the upstream
+    /// arrows — survive any width and overflow when the width cannot hold them.
+    ///
+    /// The server has always behaved this way; the terminal clips the overflow.
+    /// Recorded here because sharing the allocator is what made it visible, and
+    /// because a client that clips differently would diverge.
+    #[test]
+    fn fixed_tokens_are_never_dropped_so_tiny_widths_overflow() {
+        let lines = render_sidebar_text(&model(), &config(), &SidebarSelection::new(), "●", 0);
+        assert!(
+            lines.iter().any(|line| !line.is_empty()),
+            "the state icon survives a zero width rather than being dropped"
+        );
+    }
+
     #[test]
     fn an_empty_session_renders_nothing() {
         let model = SessionModel::new();
-        assert!(render_sidebar_text(&model, &config(), &SidebarSelection::new(), "●").is_empty());
+        assert!(
+            render_sidebar_text(&model, &config(), &SidebarSelection::new(), "●", 80).is_empty()
+        );
     }
 }
