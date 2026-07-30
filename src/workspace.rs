@@ -98,6 +98,16 @@ impl WorkspaceGitStatusSnapshot {
 static NEXT_WORKSPACE_ID: AtomicU64 = AtomicU64::new(1);
 const PUBLIC_ID_ALPHABET: &[u8; 32] = b"123456789ABCDEFGHJKMNPQRSTVWXYZ0";
 
+/// The alphabet public ids are built from.
+///
+/// Exists so federation can assert its `/` separator cannot appear inside an
+/// id — see `client::federation`. Test-only: production code has no reason to
+/// inspect the alphabet.
+#[cfg(test)]
+pub(crate) fn public_id_alphabet() -> &'static [u8] {
+    PUBLIC_ID_ALPHABET
+}
+
 pub(crate) fn generate_workspace_id() -> String {
     let counter = NEXT_WORKSPACE_ID.fetch_add(1, Ordering::Relaxed);
     format!("w{}", encode_public_number(counter as usize))
