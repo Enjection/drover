@@ -15,6 +15,7 @@
 pub(crate) mod arbitration;
 pub(crate) mod federation;
 pub(crate) mod graphics_ids;
+pub(crate) mod inbox;
 mod input;
 pub(crate) mod session_model;
 pub(crate) mod sidebar_layout;
