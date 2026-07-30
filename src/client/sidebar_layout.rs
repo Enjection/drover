@@ -299,3 +299,116 @@ mod tests {
         assert!(visible.last().expect("a visible row").selected);
     }
 }
+
+/// Renders one row's resolved tokens to text, matching the server's own
+/// formatting: `separator` between tokens, arrows for upstream counts, and
+/// zero counts omitted rather than shown as `↑0`.
+///
+/// Width budgeting is deliberately absent. The server truncates each token to a
+/// per-token budget derived from the sidebar's laid-out width; that belongs
+/// with the renderer that knows the width, so this produces the untruncated
+/// form. `state_icon` is passed in because which glyph represents a state is
+/// client configuration, not something the model decides.
+pub fn row_text(tokens: &[crate::ui::sidebar::tokens::ResolvedToken], state_icon: &str) -> String {
+    use crate::ui::sidebar::tokens::{separator, ResolvedTokenKind};
+
+    let mut out = String::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if index > 0 {
+            out.push_str(separator(&tokens[index - 1], token));
+        }
+        match &token.kind {
+            ResolvedTokenKind::StateIcon => out.push_str(state_icon),
+            ResolvedTokenKind::GitStatus { ahead, behind } => {
+                if *ahead > 0 {
+                    out.push_str(&format!("↑{ahead}"));
+                }
+                if *ahead > 0 && *behind > 0 {
+                    out.push(' ');
+                }
+                if *behind > 0 {
+                    out.push_str(&format!("↓{behind}"));
+                }
+            }
+            ResolvedTokenKind::StateText(text)
+            | ResolvedTokenKind::Workspace(text)
+            | ResolvedTokenKind::Tab(text)
+            | ResolvedTokenKind::Pane(text)
+            | ResolvedTokenKind::Agent(text)
+            | ResolvedTokenKind::TerminalTitle(text)
+            | ResolvedTokenKind::Cwd(text)
+            | ResolvedTokenKind::Branch(text)
+            | ResolvedTokenKind::Custom(text) => out.push_str(text),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod row_text_tests {
+    use super::*;
+    use crate::ui::sidebar::tokens::{ResolvedToken, ResolvedTokenKind};
+
+    fn tok(kind: ResolvedTokenKind) -> ResolvedToken {
+        ResolvedToken::unstyled(kind)
+    }
+
+    #[test]
+    fn tokens_are_joined_with_the_servers_separator() {
+        let row = vec![
+            tok(ResolvedTokenKind::Workspace("alpha".into())),
+            tok(ResolvedTokenKind::Branch("main".into())),
+        ];
+        assert_eq!(row_text(&row, "●"), "alpha · main");
+    }
+
+    /// The icon is followed by a plain space, not the middle dot.
+    #[test]
+    fn the_state_icon_uses_a_plain_space() {
+        let row = vec![
+            tok(ResolvedTokenKind::StateIcon),
+            tok(ResolvedTokenKind::Workspace("alpha".into())),
+        ];
+        assert_eq!(row_text(&row, "●"), "● alpha");
+    }
+
+    #[test]
+    fn upstream_counts_render_as_arrows() {
+        let row = vec![
+            tok(ResolvedTokenKind::Workspace("alpha".into())),
+            tok(ResolvedTokenKind::GitStatus {
+                ahead: 2,
+                behind: 3,
+            }),
+        ];
+        assert_eq!(row_text(&row, "●"), "alpha ↑2 ↓3");
+    }
+
+    /// Zero counts are omitted rather than shown, matching the server, so a
+    /// branch level with upstream reads as a bare branch name.
+    #[test]
+    fn zero_counts_are_omitted() {
+        let ahead_only = vec![tok(ResolvedTokenKind::GitStatus {
+            ahead: 4,
+            behind: 0,
+        })];
+        assert_eq!(row_text(&ahead_only, "●"), "↑4");
+
+        let behind_only = vec![tok(ResolvedTokenKind::GitStatus {
+            ahead: 0,
+            behind: 7,
+        })];
+        assert_eq!(row_text(&behind_only, "●"), "↓7");
+
+        let level = vec![tok(ResolvedTokenKind::GitStatus {
+            ahead: 0,
+            behind: 0,
+        })];
+        assert_eq!(row_text(&level, "●"), "");
+    }
+
+    #[test]
+    fn an_empty_row_renders_as_nothing() {
+        assert_eq!(row_text(&[], "●"), "");
+    }
+}
