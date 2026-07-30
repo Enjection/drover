@@ -12,6 +12,7 @@
 //! - Forwards OSC 52 clipboard writes from server to its own stdout
 //! - Displays sound/toast notifications forwarded from server
 
+pub(crate) mod arbitration;
 pub(crate) mod federation;
 pub(crate) mod graphics_ids;
 mod input;
