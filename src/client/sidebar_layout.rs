@@ -938,3 +938,109 @@ mod hit_test_tests {
         assert!(sidebar_rows(&model, &selection)[1].selected);
     }
 }
+
+/// The pane area a client-drawn chrome leaves for server content.
+///
+/// Geometry currently runs one way: the server lays out chrome and derives each
+/// pane's PTY size from what is left. Once the client owns sidebar width, the
+/// server no longer knows that, so the direction inverts — the client computes
+/// the remaining area and reports it.
+///
+/// This uses `ui::split_chrome`, the same function the server's layout uses, so
+/// during the transition both sides necessarily agree. Duplicating the
+/// calculation would let them drift, and a pane sized from a stale rect is a
+/// shell that wraps its output in the wrong place.
+pub fn pane_area(
+    total: ratatui::layout::Rect,
+    widths: &crate::ui::ChromeWidths,
+) -> ratatui::layout::Rect {
+    crate::ui::split_chrome(total, widths).main
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    use crate::config::SidebarCollapsedModeConfig;
+    use crate::ui::ChromeWidths;
+    use ratatui::layout::Rect;
+
+    fn widths(collapsed: bool, mode: SidebarCollapsedModeConfig, width: u16) -> ChromeWidths {
+        ChromeWidths {
+            collapsed,
+            collapsed_mode: mode,
+            width,
+            min_width: 10,
+            max_width: 60,
+        }
+    }
+
+    #[test]
+    fn an_expanded_sidebar_takes_its_width_from_the_pane() {
+        let total = Rect::new(0, 0, 100, 30);
+        let area = pane_area(
+            total,
+            &widths(false, SidebarCollapsedModeConfig::Compact, 26),
+        );
+        assert_eq!(area.x, 26);
+        assert_eq!(area.width, 74);
+        assert_eq!(area.height, 30, "chrome is horizontal here, not vertical");
+    }
+
+    /// Width is clamped, so a configured value outside the allowed range must
+    /// not silently produce a pane of the wrong size.
+    #[test]
+    fn sidebar_width_is_clamped_before_the_pane_is_sized() {
+        let total = Rect::new(0, 0, 100, 30);
+        let too_wide = pane_area(
+            total,
+            &widths(false, SidebarCollapsedModeConfig::Compact, 500),
+        );
+        assert_eq!(too_wide.x, 60, "clamped to max_width");
+
+        let too_narrow = pane_area(
+            total,
+            &widths(false, SidebarCollapsedModeConfig::Compact, 1),
+        );
+        assert_eq!(too_narrow.x, 10, "clamped to min_width");
+    }
+
+    #[test]
+    fn a_hidden_sidebar_gives_the_pane_the_whole_width() {
+        let total = Rect::new(0, 0, 100, 30);
+        let area = pane_area(total, &widths(true, SidebarCollapsedModeConfig::Hidden, 26));
+        assert_eq!(area.x, 0);
+        assert_eq!(area.width, 100);
+    }
+
+    #[test]
+    fn a_compact_sidebar_still_reserves_its_columns() {
+        let total = Rect::new(0, 0, 100, 30);
+        let area = pane_area(
+            total,
+            &widths(true, SidebarCollapsedModeConfig::Compact, 26),
+        );
+        assert!(
+            area.x > 0 && area.width < 100,
+            "compact mode is narrow, not absent: {area:?}"
+        );
+    }
+
+    /// Whatever the sidebar takes, the pane gets the rest — no column is lost
+    /// or double-counted between them.
+    #[test]
+    fn the_sidebar_and_pane_exactly_cover_the_terminal() {
+        for width in [40u16, 80, 100, 200] {
+            for sidebar in [0u16, 12, 26, 60] {
+                let total = Rect::new(0, 0, width, 30);
+                let widths = widths(false, SidebarCollapsedModeConfig::Compact, sidebar);
+                let split = crate::ui::split_chrome(total, &widths);
+                assert_eq!(
+                    split.sidebar.width + split.main.width,
+                    width,
+                    "columns lost at total={width} sidebar={sidebar}"
+                );
+                assert_eq!(split.main.x, split.sidebar.width);
+            }
+        }
+    }
+}

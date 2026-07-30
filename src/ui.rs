@@ -213,6 +213,62 @@ fn desktop_tab_bar_and_terminal_area(
     }
 }
 
+/// The inputs that decide how wide the sidebar is.
+///
+/// Split out of `compute_view_internal` because this is the one geometry
+/// decision a client drawing its own chrome has to make for itself — and once
+/// it does, the server can no longer derive a pane's rect. Sharing the
+/// calculation is what keeps the two answers identical during that transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChromeWidths {
+    pub collapsed: bool,
+    pub collapsed_mode: crate::config::SidebarCollapsedModeConfig,
+    pub width: u16,
+    pub min_width: u16,
+    pub max_width: u16,
+}
+
+impl ChromeWidths {
+    pub(crate) fn from_state(app: &AppState) -> Self {
+        Self {
+            collapsed: app.sidebar_collapsed,
+            collapsed_mode: app.sidebar_collapsed_mode,
+            width: app.sidebar_width,
+            min_width: app.sidebar_min_width,
+            max_width: app.sidebar_max_width,
+        }
+    }
+
+    /// How many columns the sidebar occupies.
+    pub(crate) fn sidebar_columns(&self) -> u16 {
+        if self.collapsed {
+            match self.collapsed_mode {
+                crate::config::SidebarCollapsedModeConfig::Compact => COLLAPSED_WIDTH,
+                crate::config::SidebarCollapsedModeConfig::Hidden => 0,
+            }
+        } else {
+            self.width.clamp(self.min_width, self.max_width)
+        }
+    }
+}
+
+/// Where chrome ends and pane content begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChromeSplit {
+    pub sidebar: Rect,
+    pub main: Rect,
+}
+
+/// Divides the terminal between sidebar and everything else.
+pub(crate) fn split_chrome(area: Rect, widths: &ChromeWidths) -> ChromeSplit {
+    let [sidebar, main] = Layout::horizontal([
+        Constraint::Length(widths.sidebar_columns()),
+        Constraint::Min(1),
+    ])
+    .areas(area);
+    ChromeSplit { sidebar, main }
+}
+
 fn compute_view_internal(
     app: &mut AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
@@ -225,18 +281,10 @@ fn compute_view_internal(
         return;
     }
 
-    let sidebar_w = if app.sidebar_collapsed {
-        match app.sidebar_collapsed_mode {
-            crate::config::SidebarCollapsedModeConfig::Compact => COLLAPSED_WIDTH,
-            crate::config::SidebarCollapsedModeConfig::Hidden => 0,
-        }
-    } else {
-        app.sidebar_width
-            .clamp(app.sidebar_min_width, app.sidebar_max_width)
-    };
-
-    let [sidebar_area, main_area] =
-        Layout::horizontal([Constraint::Length(sidebar_w), Constraint::Min(1)]).areas(area);
+    let ChromeSplit {
+        sidebar: sidebar_area,
+        main: main_area,
+    } = split_chrome(area, &ChromeWidths::from_state(app));
 
     let (tab_bar_rect, terminal_area) = app
         .active
