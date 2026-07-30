@@ -379,3 +379,159 @@ mod server_equivalence {
         assert_eq!(client, server);
     }
 }
+
+/// Everything an agent-panel row needs, sourced from the API alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRowSource {
+    pub pane_id: String,
+    pub workspace_label: String,
+    pub tab_label: Option<String>,
+    pub pane_label: Option<String>,
+    pub agent_label: Option<String>,
+    pub terminal_title: Option<String>,
+    pub terminal_title_stripped: Option<String>,
+    pub cwd: Option<String>,
+    pub state_text: &'static str,
+    pub agent: Option<crate::detect::Agent>,
+    pub tokens: std::collections::HashMap<String, String>,
+}
+
+/// Agent-panel rows for every pane running an agent, in server order.
+///
+/// A pane qualifies by having an agent, not by its status: a pane whose agent
+/// is idle is still an agent pane, and dropping it would make the panel flicker
+/// as agents go quiet.
+pub fn agent_row_sources(model: &SessionModel) -> Vec<AgentRowSource> {
+    model
+        .panes()
+        .iter()
+        .filter(|pane| pane.agent.is_some() || pane.display_agent.is_some())
+        .map(|pane| {
+            let workspace = model.workspace(&pane.workspace_id);
+            let tab = model.tabs().iter().find(|tab| tab.tab_id == pane.tab_id);
+            let agent_label = pane.display_agent.clone().or_else(|| pane.agent.clone());
+            AgentRowSource {
+                pane_id: pane.pane_id.clone(),
+                workspace_label: workspace
+                    .map(|ws| ws.label.clone())
+                    .unwrap_or_else(|| pane.workspace_id.clone()),
+                tab_label: tab.map(|tab| tab.label.clone()),
+                pane_label: pane.label.clone(),
+                agent: agent_label
+                    .as_deref()
+                    .and_then(crate::detect::parse_agent_label),
+                agent_label,
+                terminal_title: pane.terminal_title.clone(),
+                terminal_title_stripped: pane.terminal_title_stripped.clone(),
+                cwd: pane.foreground_cwd.clone().or_else(|| pane.cwd.clone()),
+                state_text: state_text(pane.agent_status),
+                tokens: std::collections::HashMap::new(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod agent_row_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn model_with(panes: Vec<serde_json::Value>) -> SessionModel {
+        let workspace = serde_json::from_value(json!({
+            "workspace_id": "w1", "number": 1, "label": "alpha", "focused": true,
+            "pane_count": panes.len(), "tab_count": 1, "active_tab_id": "w1:t1",
+            "agent_status": "working",
+        }))
+        .expect("workspace");
+        let tab = serde_json::from_value(json!({
+            "tab_id": "w1:t1", "workspace_id": "w1", "number": 1, "label": "1",
+            "focused": true, "pane_count": panes.len(), "agent_status": "working",
+        }))
+        .expect("tab");
+        let panes = panes
+            .into_iter()
+            .map(|pane| serde_json::from_value(pane).expect("pane"))
+            .collect();
+        let mut model = SessionModel::new();
+        model.reset_to_snapshot(vec![workspace], vec![tab], panes);
+        model
+    }
+
+    fn pane(id: &str, agent: Option<&str>) -> serde_json::Value {
+        let mut value = json!({
+            "pane_id": id, "terminal_id": format!("t_{id}"),
+            "workspace_id": "w1", "tab_id": "w1:t1", "focused": true,
+            "revision": 0, "agent_status": "working",
+            "cwd": "/repo",
+            "scroll": {"offset_from_bottom": 0, "max_offset_from_bottom": 0, "viewport_rows": 24},
+        });
+        if let Some(agent) = agent {
+            value["agent"] = json!(agent);
+        }
+        value
+    }
+
+    #[test]
+    fn only_panes_running_an_agent_appear() {
+        let model = model_with(vec![
+            pane("w1:p1", Some("claude")),
+            pane("w1:p2", None),
+            pane("w1:p3", Some("codex")),
+        ]);
+        let rows = agent_row_sources(&model);
+        let ids: Vec<&str> = rows.iter().map(|row| row.pane_id.as_str()).collect();
+        assert_eq!(ids, vec!["w1:p1", "w1:p3"]);
+    }
+
+    /// Membership is having an agent, not being busy — otherwise the panel
+    /// would flicker as agents go idle.
+    #[test]
+    fn an_idle_agent_still_has_a_row() {
+        let mut idle = pane("w1:p1", Some("claude"));
+        idle["agent_status"] = json!("idle");
+        let model = model_with(vec![idle]);
+        let rows = agent_row_sources(&model);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state_text, "idle");
+    }
+
+    #[test]
+    fn a_row_carries_its_workspace_and_tab_labels() {
+        let model = model_with(vec![pane("w1:p1", Some("claude"))]);
+        let row = &agent_row_sources(&model)[0];
+        assert_eq!(row.workspace_label, "alpha");
+        assert_eq!(row.tab_label.as_deref(), Some("1"));
+        assert_eq!(row.cwd.as_deref(), Some("/repo"));
+    }
+
+    /// The agent handle drives which row layout the config selects, so an
+    /// unrecognised name must not silently pick the wrong one.
+    #[test]
+    fn an_unknown_agent_name_resolves_to_no_handle() {
+        let model = model_with(vec![pane("w1:p1", Some("not-a-real-agent"))]);
+        let row = &agent_row_sources(&model)[0];
+        assert_eq!(row.agent, None);
+        assert_eq!(
+            row.agent_label.as_deref(),
+            Some("not-a-real-agent"),
+            "the label is still shown even when the handle is unknown"
+        );
+    }
+
+    #[test]
+    fn a_display_agent_overrides_the_detected_one() {
+        let mut renamed = pane("w1:p1", Some("claude"));
+        renamed["display_agent"] = json!("reviewer");
+        let model = model_with(vec![renamed]);
+        assert_eq!(
+            agent_row_sources(&model)[0].agent_label.as_deref(),
+            Some("reviewer")
+        );
+    }
+
+    #[test]
+    fn a_session_with_no_agents_has_no_rows() {
+        let model = model_with(vec![pane("w1:p1", None)]);
+        assert!(agent_row_sources(&model).is_empty());
+    }
+}

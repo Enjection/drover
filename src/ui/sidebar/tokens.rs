@@ -37,56 +37,90 @@ impl ResolvedToken {
     }
 }
 
-pub(super) fn agent_rows(
+/// The values an agent row needs.
+///
+/// Narrowed from `AgentPanelEntry`, which carries server-internal types
+/// (`PaneId`, `AgentState`, `detect::Agent` handles) a client cannot construct.
+/// Mirrors `SpaceTokenContext`, which was already shaped this way — agent rows
+/// were the outlier.
+pub(crate) struct AgentTokenContext<'a> {
+    pub agent: Option<crate::detect::Agent>,
+    pub primary_label: &'a str,
+    pub primary_tab_label: Option<&'a str>,
+    pub pane_label: Option<&'a str>,
+    pub agent_label: Option<&'a str>,
+    pub terminal_title: Option<&'a str>,
+    pub terminal_title_stripped: Option<&'a str>,
+    pub cwd: Option<&'a std::path::Path>,
+    pub tokens: &'a std::collections::HashMap<String, String>,
+}
+
+impl<'a> AgentTokenContext<'a> {
+    pub(crate) fn from_entry(entry: &'a AgentPanelEntry) -> Self {
+        Self {
+            agent: entry.agent,
+            primary_label: &entry.primary_label,
+            primary_tab_label: entry.primary_tab_label.as_deref(),
+            pane_label: entry.pane_label.as_deref(),
+            agent_label: entry.agent_label.as_deref(),
+            terminal_title: entry.terminal_title.as_deref(),
+            terminal_title_stripped: entry.terminal_title_stripped.as_deref(),
+            cwd: Some(entry.cwd.as_path()),
+            tokens: &entry.tokens,
+        }
+    }
+}
+
+pub(crate) fn agent_rows(
     config: &AgentsSidebarConfig,
-    entry: &AgentPanelEntry,
+    entry: &AgentTokenContext<'_>,
     state_text: &str,
 ) -> Vec<Vec<ResolvedToken>> {
     config
         .rows_for_agent(entry.agent)
         .iter()
         .filter_map(|row| {
-            let resolved =
-                row.iter()
-                    .filter_map(|configured| {
-                        let (token, style) = configured.parts();
-                        let kind = match token {
-                            AgentSidebarToken::StateIcon => Some(ResolvedTokenKind::StateIcon),
-                            AgentSidebarToken::StateText => {
-                                Some(ResolvedTokenKind::StateText(state_text.to_string()))
-                            }
-                            AgentSidebarToken::Workspace => {
-                                Some(ResolvedTokenKind::Workspace(entry.primary_label.clone()))
-                            }
-                            AgentSidebarToken::Tab => {
-                                entry.primary_tab_label.clone().map(ResolvedTokenKind::Tab)
-                            }
-                            AgentSidebarToken::Pane => {
-                                entry.pane_label.clone().map(ResolvedTokenKind::Pane)
-                            }
-                            AgentSidebarToken::Agent => {
-                                entry.agent_label.clone().map(ResolvedTokenKind::Agent)
-                            }
-                            AgentSidebarToken::TerminalTitle => entry
-                                .terminal_title
-                                .clone()
-                                .map(ResolvedTokenKind::TerminalTitle),
-                            AgentSidebarToken::TerminalTitleStripped => entry
-                                .terminal_title_stripped
-                                .clone()
-                                .map(ResolvedTokenKind::TerminalTitle),
-                            AgentSidebarToken::Cwd => home_relative_path(&entry.cwd, home_dir())
-                                .map(ResolvedTokenKind::Cwd),
-                            AgentSidebarToken::Custom(name) => entry
-                                .tokens
-                                .get(name)
-                                .cloned()
-                                .map(ResolvedTokenKind::Custom),
-                            AgentSidebarToken::Styled { .. } => None,
-                        }?;
-                        Some(ResolvedToken::new(kind, style))
-                    })
-                    .collect::<Vec<_>>();
+            let resolved = row
+                .iter()
+                .filter_map(|configured| {
+                    let (token, style) = configured.parts();
+                    let kind = match token {
+                        AgentSidebarToken::StateIcon => Some(ResolvedTokenKind::StateIcon),
+                        AgentSidebarToken::StateText => {
+                            Some(ResolvedTokenKind::StateText(state_text.to_string()))
+                        }
+                        AgentSidebarToken::Workspace => {
+                            Some(ResolvedTokenKind::Workspace(entry.primary_label.to_owned()))
+                        }
+                        AgentSidebarToken::Tab => entry
+                            .primary_tab_label
+                            .map(|v| ResolvedTokenKind::Tab(v.to_owned())),
+                        AgentSidebarToken::Pane => entry
+                            .pane_label
+                            .map(|v| ResolvedTokenKind::Pane(v.to_owned())),
+                        AgentSidebarToken::Agent => entry
+                            .agent_label
+                            .map(|v| ResolvedTokenKind::Agent(v.to_owned())),
+                        AgentSidebarToken::TerminalTitle => entry
+                            .terminal_title
+                            .map(|v| ResolvedTokenKind::TerminalTitle(v.to_owned())),
+                        AgentSidebarToken::TerminalTitleStripped => entry
+                            .terminal_title_stripped
+                            .map(|v| ResolvedTokenKind::TerminalTitle(v.to_owned())),
+                        AgentSidebarToken::Cwd => entry
+                            .cwd
+                            .and_then(|cwd| home_relative_path(cwd, home_dir()))
+                            .map(ResolvedTokenKind::Cwd),
+                        AgentSidebarToken::Custom(name) => entry
+                            .tokens
+                            .get(name)
+                            .cloned()
+                            .map(ResolvedTokenKind::Custom),
+                        AgentSidebarToken::Styled { .. } => None,
+                    }?;
+                    Some(ResolvedToken::new(kind, style))
+                })
+                .collect::<Vec<_>>();
             (!resolved.is_empty()).then_some(resolved)
         })
         .collect()
@@ -203,7 +237,7 @@ mod tests {
             ..Default::default()
         };
 
-        let rows = agent_rows(&config, &entry, "working");
+        let rows = agent_rows(&config, &AgentTokenContext::from_entry(&entry), "working");
 
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -233,7 +267,11 @@ mod tests {
         };
 
         assert_eq!(
-            agent_rows(&config, &entry, "deep in the mines"),
+            agent_rows(
+                &config,
+                &AgentTokenContext::from_entry(&entry),
+                "deep in the mines"
+            ),
             vec![vec![
                 ResolvedToken::unstyled(ResolvedTokenKind::StateText("deep in the mines".into())),
                 ResolvedToken::unstyled(ResolvedTokenKind::Custom("reviewing auth".into())),
@@ -259,7 +297,7 @@ mod tests {
         };
 
         assert_eq!(
-            agent_rows(&config, &entry, "working"),
+            agent_rows(&config, &AgentTokenContext::from_entry(&entry), "working"),
             vec![vec![
                 ResolvedToken::unstyled(ResolvedTokenKind::TerminalTitle("⠋ raw title".into())),
                 ResolvedToken::unstyled(ResolvedTokenKind::TerminalTitle("raw title".into())),
@@ -281,7 +319,7 @@ mod tests {
         pi.agent_label = Some("renamed pi".into());
 
         assert_eq!(
-            agent_rows(&config, &pi, "working"),
+            agent_rows(&config, &AgentTokenContext::from_entry(&pi), "working"),
             vec![vec![ResolvedToken::unstyled(ResolvedTokenKind::Agent(
                 "renamed pi".into()
             ))]]
@@ -289,7 +327,7 @@ mod tests {
 
         pi.agent = None;
         assert_eq!(
-            agent_rows(&config, &pi, "working"),
+            agent_rows(&config, &AgentTokenContext::from_entry(&pi), "working"),
             vec![vec![ResolvedToken::unstyled(ResolvedTokenKind::Workspace(
                 "repo".into()
             ))]]

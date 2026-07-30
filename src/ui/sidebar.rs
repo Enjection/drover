@@ -562,7 +562,11 @@ fn resolved_agent_rows(app: &AppState, entry: &AgentPanelEntry) -> Vec<Vec<Resol
         .get(agent_panel_status_key(entry.state, entry.seen))
         .map(String::as_str)
         .unwrap_or_else(|| state_label(entry.state, entry.seen));
-    tokens::agent_rows(&app.sidebar_agents, entry, label)
+    tokens::agent_rows(
+        &app.sidebar_agents,
+        &tokens::AgentTokenContext::from_entry(entry),
+        label,
+    )
 }
 
 pub(crate) fn agent_entry_height_in_body(
