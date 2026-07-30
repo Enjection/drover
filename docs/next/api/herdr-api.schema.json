@@ -1091,6 +1091,13 @@
             "agent_status": {
               "$ref": "#/schemas/event/$defs/AgentStatus"
             },
+            "cwd": {
+              "description": "The workspace's current working directory.\n\nThis is the *live* directory — it follows a shell that has `cd`-ed —\nresolved from the workspace's first tab, not the directory the workspace\nwas created in. Clients cannot derive this reliably themselves: pane\nlistings do not mark which pane is a tab's root.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "focused": {
               "type": "boolean"
             },
@@ -9805,6 +9812,13 @@
             },
             "agent_status": {
               "$ref": "#/schemas/success_response/$defs/AgentStatus"
+            },
+            "cwd": {
+              "description": "The workspace's current working directory.\n\nThis is the *live* directory — it follows a shell that has `cd`-ed —\nresolved from the workspace's first tab, not the directory the workspace\nwas created in. Clients cannot derive this reliably themselves: pane\nlistings do not mark which pane is a tab's root.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "focused": {
               "type": "boolean"

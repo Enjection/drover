@@ -62,6 +62,14 @@ pub struct WorkspaceInfo {
     /// server has not been asked to compute — see `WorkspaceGitInfo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<WorkspaceGitInfo>,
+    /// The workspace's current working directory.
+    ///
+    /// This is the *live* directory — it follows a shell that has `cd`-ed —
+    /// resolved from the workspace's first tab, not the directory the workspace
+    /// was created in. Clients cannot derive this reliably themselves: pane
+    /// listings do not mark which pane is a tab's root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// Git state of a workspace's repository.

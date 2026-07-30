@@ -512,6 +512,9 @@ impl App {
                     is_linked_worktree: space.is_linked_worktree,
                 }),
             git: crate::api::schema::WorkspaceGitInfo::new(ws.branch(), ws.git_ahead_behind()),
+            cwd: ws
+                .resolved_identity_cwd_from(&self.state.terminals, &self.terminal_runtimes)
+                .map(|cwd| cwd.display().to_string()),
         }
     }
 }

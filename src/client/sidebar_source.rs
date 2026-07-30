@@ -8,16 +8,13 @@
 //!
 //! # Known gaps in API coverage
 //!
-//! Two sidebar inputs cannot be reproduced exactly from the API today:
+//! One sidebar input still cannot come from the model: whether to **suppress
+//! git detail on indented rows** is a presentation decision the renderer makes.
 //!
-//! - **Workspace cwd.** The server resolves it as *the first tab's root pane's
-//!   live cwd*, falling back to the workspace's creation-time cwd
-//!   (`Workspace::resolved_identity_cwd_from`). `WorkspaceInfo` carries no cwd
-//!   at all, and `PaneInfo` does not mark which pane is a tab's root, so this
-//!   module approximates with the first listed pane of the first listed tab.
-//!   That matches while list order matches tree order, which is not guaranteed.
-//! - **Suppressing git detail for indented rows** is a presentation decision
-//!   the renderer makes, not something the model can know.
+//! Workspace cwd used to be a gap — it was approximated from the first listed
+//! pane of the first listed tab, which only held while list order matched tree
+//! order. `WorkspaceInfo.cwd` now reports it directly, so the approximation is
+//! gone.
 
 #![allow(dead_code)]
 
@@ -34,7 +31,7 @@ pub struct SpaceRowSource {
     pub state_text: &'static str,
     pub branch: Option<String>,
     pub ahead_behind: Option<(usize, usize)>,
-    /// See the module note: derived, not reported.
+    /// As reported by the server: the live directory, following `cd`.
     pub cwd: Option<String>,
     pub tokens: HashMap<String, String>,
 }
@@ -53,19 +50,6 @@ pub fn state_text(status: AgentStatus) -> &'static str {
     }
 }
 
-/// Approximates `Workspace::resolved_identity_cwd_from` from the API model.
-///
-/// Prefers the live foreground cwd, as the server does, so the row follows a
-/// shell that has `cd`-ed rather than showing where the pane started.
-fn derive_cwd(model: &SessionModel, workspace_id: &str) -> Option<String> {
-    let first_tab = model.tabs_of(workspace_id).next()?;
-    let root_pane = model.panes_of(&first_tab.tab_id).next()?;
-    root_pane
-        .foreground_cwd
-        .clone()
-        .or_else(|| root_pane.cwd.clone())
-}
-
 /// Builds the row source for one workspace, or `None` if the model has never
 /// heard of it.
 pub fn space_row_source(model: &SessionModel, workspace_id: &str) -> Option<SpaceRowSource> {
@@ -79,7 +63,7 @@ pub fn space_row_source(model: &SessionModel, workspace_id: &str) -> Option<Spac
         // Both counts are reported together or not at all; zip rather than
         // defaulting so "not computed" never renders as "in sync".
         ahead_behind: git.and_then(|git| git.ahead.zip(git.behind)),
-        cwd: derive_cwd(model, workspace_id),
+        cwd: workspace.cwd.clone(),
         tokens: workspace.tokens.clone(),
     })
 }
@@ -98,7 +82,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn model_with(git: Option<serde_json::Value>, foreground_cwd: Option<&str>) -> SessionModel {
+    fn model_with(git: Option<serde_json::Value>, cwd: Option<&str>) -> SessionModel {
         let mut workspace = json!({
             "workspace_id": "w1",
             "number": 1,
@@ -112,7 +96,10 @@ mod tests {
         if let Some(git) = git {
             workspace["git"] = git;
         }
-        let mut pane = json!({
+        if let Some(cwd) = cwd {
+            workspace["cwd"] = json!(cwd);
+        }
+        let pane = json!({
             "pane_id": "w1:p1",
             "terminal_id": "term_1",
             "workspace_id": "w1",
@@ -127,9 +114,6 @@ mod tests {
                 "viewport_rows": 24,
             },
         });
-        if let Some(cwd) = foreground_cwd {
-            pane["foreground_cwd"] = json!(cwd);
-        }
         let mut model = SessionModel::new();
         model.reset_to_snapshot(
             vec![serde_json::from_value(workspace).expect("workspace")],
@@ -204,20 +188,20 @@ mod tests {
         );
     }
 
-    /// The row follows a shell that has cd-ed, matching the server, rather than
-    /// pinning to where the pane started.
+    /// The server reports the live directory, so the row follows a shell that
+    /// has cd-ed rather than pinning to where the workspace was created.
     #[test]
-    fn cwd_follows_the_live_foreground_directory() {
+    fn cwd_comes_from_the_server_not_from_pane_guesswork() {
         let model = model_with(None, Some("/where/it/went"));
         let row = space_row_source(&model, "w1").expect("workspace is known");
         assert_eq!(row.cwd.as_deref(), Some("/where/it/went"));
     }
 
     #[test]
-    fn cwd_falls_back_to_the_pane_start_directory() {
+    fn absent_cwd_stays_absent() {
         let model = model_with(None, None);
         let row = space_row_source(&model, "w1").expect("workspace is known");
-        assert_eq!(row.cwd.as_deref(), Some("/where/it/started"));
+        assert_eq!(row.cwd, None);
     }
 
     #[test]
