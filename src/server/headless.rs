@@ -951,7 +951,32 @@ impl HeadlessServer {
             return;
         };
         let (cols, rows) = self.effective_size;
-        let area = Rect::new(0, 0, cols, rows);
+        let reported_pane_area = client.reported_pane_area;
+        let mut area = Rect::new(0, 0, cols, rows);
+
+        // A client that draws its own chrome has told us how much room it left
+        // for pane content, and our idea of chrome no longer matches its. Rather
+        // than guess at the breakdown, lay out once to learn what chrome this
+        // build would take, then add that back so the pane lands on exactly the
+        // reported size. Self-correcting: whatever chrome the server thinks it
+        // has, the pane ends up the size the client actually has room for.
+        if let Some((pane_cols, pane_rows)) = reported_pane_area {
+            crate::ui::compute_view_without_resizing_panes(
+                &mut self.app.state,
+                &self.app.terminal_runtimes,
+                area,
+            );
+            let derived = self.app.state.view.terminal_area;
+            let chrome_cols = cols.saturating_sub(derived.width);
+            let chrome_rows = rows.saturating_sub(derived.height);
+            area = Rect::new(
+                0,
+                0,
+                pane_cols.saturating_add(chrome_cols),
+                pane_rows.saturating_add(chrome_rows),
+            );
+        }
+
         if self.app.state.kitty_graphics_enabled && client.cell_size.is_known() {
             crate::ui::compute_view_with_cell_size(
                 &mut self.app.state,
@@ -5537,6 +5562,101 @@ next_tab = ""
                 .direct_attach_resize_locks
                 .contains(&terminal_id));
         });
+    }
+
+    fn attach_app_client(server: &mut HeadlessServer, client_id: u64, cols: u16, rows: u16) {
+        let (writer, _control_rx, _render_rx) = test_client_writer();
+        // The writer channels are dropped here; these tests only inspect
+        // server-side geometry, never what was sent.
+        assert!(server.handle_server_event(ServerEvent::ClientConnected {
+            client_id,
+            cols,
+            rows,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            render_encoding: RenderEncoding::SemanticFrame,
+            keybindings: None,
+            direct_attach_requested: false,
+            writer,
+        }));
+    }
+
+    /// Without a reported area the server derives pane size from its own
+    /// chrome, exactly as before. This is the baseline the opt-in must not
+    /// disturb.
+    #[test]
+    fn panes_are_derived_from_chrome_when_no_geometry_is_reported() {
+        let mut server = test_headless_server();
+        server
+            .app
+            .state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("test"));
+        attach_app_client(&mut server, 1, 100, 30);
+        server.resize_shared_runtime_to_effective_size();
+
+        let derived = server.app.state.view.terminal_area;
+        assert!(
+            derived.width < 100,
+            "the server's own sidebar should have taken columns: {derived:?}"
+        );
+    }
+
+    /// A client that draws its own chrome reports what it left for panes, and
+    /// the pane must land on exactly that — whatever chrome this build thinks
+    /// it would have drawn.
+    #[test]
+    fn a_reported_pane_area_is_honoured_exactly() {
+        let mut server = test_headless_server();
+        server
+            .app
+            .state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("test"));
+        attach_app_client(&mut server, 1, 100, 30);
+
+        // Chosen so both axes differ from what the server would derive on its
+        // own: a value that coincidentally matched would only half-test this.
+        assert!(
+            !server.handle_server_event(ServerEvent::ClientChromeGeometry {
+                client_id: 1,
+                cols: 61,
+                rows: 27,
+            })
+        );
+        server.resize_shared_runtime_to_effective_size();
+
+        let area = server.app.state.view.terminal_area;
+        assert_eq!(
+            (area.width, area.height),
+            (61, 27),
+            "the pane must be the size the client said it had room for"
+        );
+    }
+
+    /// Reporting from a client that is not in the foreground must not resize
+    /// the shared runtime out from under the one that is.
+    #[test]
+    fn geometry_from_an_unknown_client_is_ignored() {
+        let mut server = test_headless_server();
+        server
+            .app
+            .state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("test"));
+        attach_app_client(&mut server, 1, 100, 30);
+        server.resize_shared_runtime_to_effective_size();
+        let before = server.app.state.view.terminal_area;
+
+        assert!(
+            !server.handle_server_event(ServerEvent::ClientChromeGeometry {
+                client_id: 999,
+                cols: 10,
+                rows: 5,
+            })
+        );
+        server.resize_shared_runtime_to_effective_size();
+        assert_eq!(server.app.state.view.terminal_area, before);
     }
 
     fn app_client_marks_git_refresh_due_on_first_attach(render_encoding: RenderEncoding) {
