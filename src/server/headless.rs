@@ -2921,6 +2921,21 @@ impl HeadlessServer {
                 self.resize_shared_runtime_to_effective_size();
                 true
             }
+            ServerEvent::ClientChromeGeometry {
+                client_id,
+                cols,
+                rows,
+            } => {
+                // Recorded, not yet acted on. Panes are still sized from
+                // server-derived chrome; this is the channel that will replace
+                // that, and landing it separately keeps the wire addition apart
+                // from a change in how panes are sized.
+                if let Some(client) = self.clients.get_mut(&client_id) {
+                    client.reported_pane_area = Some((cols, rows));
+                    debug!(client_id, cols, rows, "client reported pane geometry");
+                }
+                false
+            }
             ServerEvent::ClientDetach { client_id } => {
                 info!(client_id, "client detached");
                 self.send_terminal_stream_detach_shutdown(client_id);

@@ -344,6 +344,13 @@ pub(crate) enum ServerEvent {
         cell_width_px: u32,
         cell_height_px: u32,
     },
+    /// A client that draws its own chrome reported how much room it left for
+    /// pane content.
+    ClientChromeGeometry {
+        client_id: u64,
+        cols: u16,
+        rows: u16,
+    },
     /// A client detached gracefully.
     ClientDetach { client_id: u64 },
     /// A client connection was lost.
@@ -768,6 +775,17 @@ fn client_read_loop(
                         extension,
                         data,
                     }
+                }
+            }
+            ClientMessage::ChromeGeometry { cols, rows } => {
+                // Clamped like a resize: a client-reported pane area is no more
+                // trustworthy than a client-reported terminal size, and an
+                // unclamped zero would size a PTY to nothing.
+                let (clamped_cols, clamped_rows) = clamp_terminal_size(cols, rows);
+                ServerEvent::ClientChromeGeometry {
+                    client_id,
+                    cols: clamped_cols,
+                    rows: clamped_rows,
                 }
             }
             ClientMessage::Resize {

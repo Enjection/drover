@@ -38,6 +38,13 @@ pub(crate) struct ClientConnection {
     pub(crate) keybindings: Option<Box<crate::config::LiveKeybindConfig>>,
     /// The client's terminal size after clamping.
     pub(crate) terminal_size: (u16, u16),
+    /// Pane area a client that draws its own chrome has reported.
+    ///
+    /// `None` for every client that lets the server lay out chrome, which is
+    /// all of them today. Kept separate from `terminal_size` because they mean
+    /// different things: one is the whole terminal, the other is what is left
+    /// after chrome the server did not draw.
+    pub(crate) reported_pane_area: Option<(u16, u16)>,
     /// Pixel size of one client terminal cell.
     pub(crate) cell_size: crate::kitty_graphics::HostCellSize,
     /// Last known host terminal default colors for this client.
@@ -114,6 +121,7 @@ impl ClientConnection {
             pending_terminal_attach,
             keybindings,
             terminal_size,
+            reported_pane_area: None,
             cell_size,
             host_terminal_appearance: host_terminal_theme
                 .background

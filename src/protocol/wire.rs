@@ -405,6 +405,24 @@ pub enum ClientMessage {
         /// Replace an existing writable controller for this terminal.
         takeover: bool,
     },
+
+    /// The client draws its own chrome and is reporting how much room that
+    /// leaves for pane content.
+    ///
+    /// Geometry normally runs the other way: the server lays out chrome and
+    /// derives each pane's size from what is left. A client that owns its
+    /// sidebar width has taken that knowledge away, so it has to hand back the
+    /// answer. Servers that never receive this keep deriving as before, which
+    /// is what makes it safe to add.
+    ///
+    /// Appended rather than inserted: bincode encodes variants positionally, so
+    /// an earlier position would silently reinterpret every message after it.
+    ChromeGeometry {
+        /// Columns available to pane content.
+        cols: u16,
+        /// Rows available to pane content.
+        rows: u16,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1746,6 +1764,58 @@ mod tests {
         let mut chunked = ChunkedReader::new(full_buf, 7);
         let decoded: ClientMessage = read_message(&mut chunked, MAX_FRAME_SIZE).unwrap();
         assert_eq!(msg, decoded);
+    }
+
+    #[test]
+    fn client_chrome_geometry_roundtrip() {
+        let msg = ClientMessage::ChromeGeometry { cols: 74, rows: 30 };
+        let mut buf = Vec::new();
+        write_message(&mut buf, &msg).unwrap();
+        let decoded: ClientMessage = read_message(&mut buf.as_slice(), MAX_FRAME_SIZE).unwrap();
+        assert_eq!(decoded, msg);
+    }
+
+    /// ChromeGeometry was appended, not inserted. bincode encodes variants
+    /// positionally, so an earlier position would silently reinterpret every
+    /// message after it — a `Resize` would decode as something else entirely.
+    /// This pins the variant indices that were already in use.
+    #[test]
+    fn appending_a_variant_did_not_shift_the_existing_ones() {
+        let cases: [(ClientMessage, u8); 4] = [
+            (
+                ClientMessage::Hello {
+                    version: PROTOCOL_VERSION,
+                    cols: 80,
+                    rows: 24,
+                    cell_width_px: 0,
+                    cell_height_px: 0,
+                    requested_encoding: RenderEncoding::SemanticFrame,
+                    keybindings: ClientKeybindings::Server,
+                    launch_mode: ClientLaunchMode::App,
+                },
+                0,
+            ),
+            (ClientMessage::Input { data: vec![1] }, 1),
+            (
+                ClientMessage::Resize {
+                    cols: 80,
+                    rows: 24,
+                    cell_width_px: 0,
+                    cell_height_px: 0,
+                },
+                3,
+            ),
+            (ClientMessage::Detach, 4),
+        ];
+        for (message, expected_index) in cases {
+            let encoded =
+                bincode::serde::encode_to_vec(&message, bincode::config::standard()).unwrap();
+            assert_eq!(
+                encoded.first(),
+                Some(&expected_index),
+                "{message:?} moved to a different variant index"
+            );
+        }
     }
 
     // ---- Undecodable-handshake diagnosis ----
