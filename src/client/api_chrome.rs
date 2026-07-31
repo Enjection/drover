@@ -126,13 +126,35 @@ impl ApiChromeSource {
         serde_json::from_value(result).map_err(std::io::Error::other)
     }
 
+    /// Subscribes to everything chrome needs, degrading if the server is older
+    /// than this client.
+    ///
+    /// Federation makes version skew ordinary: the whole point is joining
+    /// machines, and they will not upgrade in lockstep. A server that does not
+    /// know one of these subscriptions must cost us only that subscription, not
+    /// the whole stream — so the newer ones are retried away rather than
+    /// treated as a dead connection.
     fn subscribe(&mut self) -> std::io::Result<()> {
+        if self.try_subscribe(chrome_subscriptions())? {
+            return Ok(());
+        }
+        tracing::debug!(
+            "server rejected the full chrome subscription; retrying without newer events"
+        );
+        if self.try_subscribe(baseline_chrome_subscriptions())? {
+            return Ok(());
+        }
+        Err(std::io::Error::other(
+            "server rejected even the baseline chrome subscription",
+        ))
+    }
+
+    /// Sends one subscription request. `false` means the server refused it.
+    fn try_subscribe(&mut self, subscriptions: Vec<Subscription>) -> std::io::Result<bool> {
         let id = self.request_id("sub");
         let request = Request {
             id,
-            method: Method::EventsSubscribe(EventsSubscribeParams {
-                subscriptions: chrome_subscriptions(),
-            }),
+            method: Method::EventsSubscribe(EventsSubscribeParams { subscriptions }),
         };
         let line = serde_json::to_string(&request)?;
         let stream = self.events.get_mut();
@@ -140,12 +162,14 @@ impl ApiChromeSource {
         stream.write_all(b"\n")?;
         stream.flush()?;
 
-        // The acknowledgement arrives before any event.
+        // The acknowledgement arrives before any event. It was previously read
+        // and discarded, which meant a refusal looked exactly like success and
+        // left the sidebar frozen at its first snapshot with no clue why.
         let mut ack = String::new();
         if self.events.read_line(&mut ack)? == 0 {
             return Err(std::io::Error::other("server closed before acknowledging"));
         }
-        Ok(())
+        Ok(!acknowledgement_is_error(&ack))
     }
 
     /// Waits up to `timeout` for one event and applies it.
@@ -227,6 +251,25 @@ fn chrome_subscriptions() -> Vec<Subscription> {
         Subscription::PaneExited {},
         Subscription::PaneAgentDetected {},
     ]
+}
+
+/// Whether a reply is an error rather than an acknowledgement.
+fn acknowledgement_is_error(ack: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(ack)
+        .ok()
+        .is_none_or(|value| value.get("error").is_some())
+}
+
+/// The subscriptions every server that can serve chrome has always had.
+///
+/// The fallback when the full set is refused. Losing git updates costs a
+/// sidebar its branch and upstream counts; losing the rest would cost it
+/// everything.
+fn baseline_chrome_subscriptions() -> Vec<Subscription> {
+    chrome_subscriptions()
+        .into_iter()
+        .filter(|subscription| !matches!(subscription, Subscription::WorkspaceGitUpdated {}))
+        .collect()
 }
 
 /// Whether an error is a read timeout rather than a real failure.
