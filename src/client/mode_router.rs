@@ -1,14 +1,18 @@
 //! Which server the current mode is acting on.
 //!
 //! [`super::mode_ownership`] establishes that mode itself is client-global and
-//! that only three modes — `Prefix`, `Copy`, `Terminal` — are held against a
-//! server for their duration. This tracks *which* server that is, and what
+//! that only two modes — `Copy` and `Terminal` — are held against a server for
+//! their duration. This tracks *which* server that is, and what
 //! happens when it goes away.
 //!
 //! The case that matters is a bound server disappearing mid-mode. Leaving the
 //! user in `Terminal` bound to a machine that no longer answers would swallow
-//! every keystroke with no way out, so the router falls back to a mode that
-//! needs no server at all.
+//! every keystroke with no way out, so the router falls back to `Navigate`.
+//!
+//! `Navigate` remains a valid fallback even though it commits to a server:
+//! `CommitsToSelectedServer` binds nothing on entry, so it is enterable with
+//! every server gone. That distinction is the reason the variant exists — see
+//! `mode_ownership::needs_a_server`.
 
 #![allow(dead_code)]
 
@@ -114,7 +118,7 @@ mod tests {
     #[test]
     fn a_bound_mode_cannot_be_entered_without_a_server() {
         let mut router = ModeRouter::new();
-        for mode in [Mode::Terminal, Mode::Copy, Mode::Prefix, Mode::ConfirmClose] {
+        for mode in [Mode::Terminal, Mode::Copy, Mode::ConfirmClose] {
             assert_eq!(
                 router.enter(mode, None),
                 Err(RouteError::NeedsAServer(mode)),
@@ -150,7 +154,7 @@ mod tests {
     /// machine would swallow every keystroke with no way out.
     #[test]
     fn losing_the_bound_server_falls_back_rather_than_trapping() {
-        for mode in [Mode::Terminal, Mode::Copy, Mode::Prefix] {
+        for mode in [Mode::Terminal, Mode::Copy] {
             let mut router = ModeRouter::new();
             router.enter(mode, Some("work")).expect("entered");
 

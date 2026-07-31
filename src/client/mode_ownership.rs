@@ -24,8 +24,17 @@ pub enum ModeOwnership {
     /// nothing a server owns.
     ClientOnly,
     /// Client-side, but committing performs an action on one server — the one
-    /// owning whatever the mode was opened against.
+    /// owning whatever the mode was opened against. Because that target is known
+    /// when the mode opens, entering binds to its server.
     CommitsToOwningServer,
+    /// Commits to a server too, but the target is only known at commit time —
+    /// it comes from wherever the selection happens to be.
+    ///
+    /// Distinct from [`Self::CommitsToOwningServer`] because entering binds
+    /// nothing and needs no server: browsing chrome with nothing attached is
+    /// exactly the state a federated client starts in, and the state it returns
+    /// to when the last server goes away.
+    CommitsToSelectedServer,
     /// Continuously bound to one server while active, not just at commit:
     /// keystrokes or reads flow to it for as long as the mode is held.
     BoundToFocusedServer,
@@ -34,18 +43,24 @@ pub enum ModeOwnership {
 /// Classifies a mode, exhaustively.
 pub fn ownership(mode: Mode) -> ModeOwnership {
     match mode {
-        // Pure client presentation: config, help, chrome navigation. None of
-        // these have a server counterpart at all.
+        // Pure client presentation: config, help, colour. None of these have a
+        // server counterpart at all.
         Mode::Onboarding
         | Mode::ColorPicker
         | Mode::ReleaseNotes
         | Mode::ProductAnnouncement
-        | Mode::Navigate
         | Mode::ContextMenu
         | Mode::Settings
-        | Mode::GlobalMenu
         | Mode::KeybindHelp
         | Mode::Navigator => ModeOwnership::ClientOnly,
+
+        // Chrome navigation: entering needs nothing, but the actions dispatched
+        // from it act on whichever server owns the selection at the time.
+        // `Navigate` issues every `*_via_api` call in
+        // `App::execute_tui_navigate_action`; `GlobalMenu` sets
+        // `request_reload_config` and `request_detach`; `Prefix` captures a key
+        // and then dispatches like `Navigate`.
+        Mode::Navigate | Mode::GlobalMenu | Mode::Prefix => ModeOwnership::CommitsToSelectedServer,
 
         // A dialog the client draws and drives; only the confirmation becomes a
         // request, aimed at whichever server owns the thing being renamed,
@@ -60,9 +75,8 @@ pub fn ownership(mode: Mode) -> ModeOwnership {
         | Mode::ConfirmClose => ModeOwnership::CommitsToOwningServer,
 
         // Held against one server for their whole duration: Terminal forwards
-        // every keystroke to a pane, Copy reads that pane's scrollback, and
-        // Prefix suppresses forwarding while it waits for the next key.
-        Mode::Terminal | Mode::Copy | Mode::Prefix => ModeOwnership::BoundToFocusedServer,
+        // every keystroke to a pane and Copy reads that pane's scrollback.
+        Mode::Terminal | Mode::Copy => ModeOwnership::BoundToFocusedServer,
     }
 }
 
@@ -126,13 +140,17 @@ pub const ALL_MODES: &[Mode] = &[
     Mode::Navigator,
 ];
 
-/// Whether entering this mode requires knowing which server is focused.
+/// Whether *entering* this mode requires knowing which server is focused.
 ///
-/// The federation question in one predicate: modes that answer `false` can be
-/// entered with no server attached at all, which is what makes a `Lost` section
-/// still navigable.
+/// Not the same as "does it ever touch a server":
+/// [`ModeOwnership::CommitsToSelectedServer`] does, but only at commit, so it
+/// answers `false` here. Conflating the two is what made `Navigate` — the mode
+/// that issues every runtime mutation — look purely client-side.
 pub fn needs_a_server(mode: Mode) -> bool {
-    !matches!(ownership(mode), ModeOwnership::ClientOnly)
+    matches!(
+        ownership(mode),
+        ModeOwnership::CommitsToOwningServer | ModeOwnership::BoundToFocusedServer
+    )
 }
 
 #[cfg(test)]
@@ -162,29 +180,73 @@ mod tests {
         assert_eq!(ALL_MODES.len(), HIGHEST_MODE_INDEX + 1);
     }
 
-    /// The finding that shrinks Phase 3: most modes need no server at all.
+    /// Every mode's classification, pinned individually.
+    ///
+    /// Aggregate counts are what let three wrong arms ship: `Navigate` was
+    /// `ClientOnly` while issuing every `*_via_api` call, and a test asserting
+    /// only "how many are client-only" stayed green. Each mode is named here so
+    /// changing one has to be done on purpose.
     #[test]
-    fn most_modes_are_purely_client_side() {
-        let client_only = ALL_MODES
-            .iter()
-            .filter(|mode| ownership(**mode) == ModeOwnership::ClientOnly)
-            .count();
+    fn every_mode_is_classified_deliberately() {
+        use ModeOwnership::*;
+        let expected: &[(Mode, ModeOwnership)] = &[
+            (Mode::Onboarding, ClientOnly),
+            (Mode::ColorPicker, ClientOnly),
+            (Mode::ReleaseNotes, ClientOnly),
+            (Mode::ProductAnnouncement, ClientOnly),
+            (Mode::ContextMenu, ClientOnly),
+            (Mode::Settings, ClientOnly),
+            (Mode::KeybindHelp, ClientOnly),
+            (Mode::Navigator, ClientOnly),
+            (Mode::Navigate, CommitsToSelectedServer),
+            (Mode::GlobalMenu, CommitsToSelectedServer),
+            (Mode::Prefix, CommitsToSelectedServer),
+            (Mode::RenameWorkspace, CommitsToOwningServer),
+            (Mode::RenameTab, CommitsToOwningServer),
+            (Mode::RenamePane, CommitsToOwningServer),
+            (Mode::NewLinkedWorktree, CommitsToOwningServer),
+            (Mode::OpenExistingWorktree, CommitsToOwningServer),
+            (Mode::ConfirmRemoveWorktree, CommitsToOwningServer),
+            (Mode::Resize, CommitsToOwningServer),
+            (Mode::ConfirmClose, CommitsToOwningServer),
+            (Mode::Terminal, BoundToFocusedServer),
+            (Mode::Copy, BoundToFocusedServer),
+        ];
         assert_eq!(
-            client_only, 10,
-            "half the modes are chrome the server never needed to know about"
+            expected.len(),
+            ALL_MODES.len(),
+            "every mode needs a pinned classification"
         );
+        for (mode, want) in expected {
+            assert_eq!(ownership(*mode), *want, "{mode:?} is classified wrongly");
+        }
     }
 
-    /// Only three modes are held against a server for their duration. Those are
-    /// the ones federation has to route continuously; the rest route once.
+    /// Only the two modes that carry a live keystroke or read stream are held
+    /// against a server for their duration. `Prefix` is not one: it *captures*
+    /// the next key rather than forwarding it, and classifying it here made
+    /// `ModeRouter::forwards_input()` return true while it waited.
     #[test]
-    fn only_three_modes_are_continuously_bound_to_a_server() {
+    fn only_terminal_and_copy_are_continuously_bound_to_a_server() {
         let bound: Vec<Mode> = ALL_MODES
             .iter()
             .copied()
             .filter(|mode| ownership(*mode) == ModeOwnership::BoundToFocusedServer)
             .collect();
-        assert_eq!(bound, vec![Mode::Prefix, Mode::Copy, Mode::Terminal]);
+        assert_eq!(bound, vec![Mode::Copy, Mode::Terminal]);
+    }
+
+    /// Committing from chrome navigation still reaches a server — it just does
+    /// not know which one until the user acts.
+    #[test]
+    fn chrome_navigation_commits_without_binding_on_entry() {
+        for mode in [Mode::Navigate, Mode::GlobalMenu, Mode::Prefix] {
+            assert_eq!(ownership(mode), ModeOwnership::CommitsToSelectedServer);
+            assert!(
+                !needs_a_server(mode),
+                "{mode:?} must be enterable with nothing attached"
+            );
+        }
     }
 
     /// A section whose server is gone must still be navigable, or losing one
