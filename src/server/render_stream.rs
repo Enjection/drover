@@ -467,3 +467,128 @@ fn focused_terminal_suppresses_host_cursor(
         .runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id)
         .is_some_and(crate::terminal::TerminalRuntime::synchronized_output_active)
 }
+
+/// Extracts just the pane region from a full-screen render.
+///
+/// A client that draws its own chrome must not receive the server's, or it
+/// would be drawing a sidebar over a sidebar. Rather than a second render path
+/// that omits chrome — which would be a second thing to keep correct — the
+/// server renders as it always has and hands back only the pane rectangle.
+///
+/// The cursor is translated into pane-local coordinates and dropped when it
+/// falls outside, since a cursor sitting in chrome the client never receives
+/// has nowhere to go.
+pub(crate) fn crop_to_pane(
+    buffer: &ratatui::buffer::Buffer,
+    cursor: Option<crate::protocol::CursorState>,
+    pane: ratatui::layout::Rect,
+) -> (
+    ratatui::buffer::Buffer,
+    Option<crate::protocol::CursorState>,
+) {
+    let full = *buffer.area();
+    let pane = pane.intersection(full);
+    if pane.is_empty() {
+        return (ratatui::buffer::Buffer::empty(pane), None);
+    }
+
+    let mut cropped =
+        ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, pane.width, pane.height));
+    for row in 0..pane.height {
+        for column in 0..pane.width {
+            cropped[(column, row)] = buffer[(pane.x + column, pane.y + row)].clone();
+        }
+    }
+
+    let cursor = cursor.and_then(|cursor| {
+        let inside = cursor.x >= pane.x
+            && cursor.y >= pane.y
+            && cursor.x < pane.x.saturating_add(pane.width)
+            && cursor.y < pane.y.saturating_add(pane.height);
+        inside.then(|| crate::protocol::CursorState {
+            x: cursor.x - pane.x,
+            y: cursor.y - pane.y,
+            ..cursor
+        })
+    });
+
+    (cropped, cursor)
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    fn buffer_with_marks() -> ratatui::buffer::Buffer {
+        let mut buffer = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 10, 4));
+        for y in 0..4u16 {
+            for x in 0..10u16 {
+                buffer[(x, y)].set_symbol(if x < 3 { "c" } else { "p" });
+            }
+        }
+        buffer
+    }
+
+    fn row_text(buffer: &ratatui::buffer::Buffer, row: u16) -> String {
+        (0..buffer.area().width)
+            .map(|x| buffer[(x, row)].symbol())
+            .collect()
+    }
+
+    /// The chrome columns must not survive the crop, or the client would draw
+    /// its sidebar on top of the server's.
+    #[test]
+    fn only_the_pane_region_survives() {
+        let buffer = buffer_with_marks();
+        let (cropped, _) = crop_to_pane(&buffer, None, Rect::new(3, 0, 7, 4));
+        assert_eq!(*cropped.area(), Rect::new(0, 0, 7, 4));
+        assert_eq!(row_text(&cropped, 0), "ppppppp");
+    }
+
+    #[test]
+    fn the_cursor_becomes_pane_local() {
+        let buffer = buffer_with_marks();
+        let cursor = Some(crate::protocol::CursorState {
+            x: 5,
+            y: 2,
+            visible: true,
+            shape: Default::default(),
+        });
+        let (_, cursor) = crop_to_pane(&buffer, cursor, Rect::new(3, 1, 7, 3));
+        let cursor = cursor.expect("cursor is inside the pane");
+        assert_eq!((cursor.x, cursor.y), (2, 1));
+        assert!(cursor.visible, "unrelated cursor state is preserved");
+    }
+
+    /// A cursor sitting in chrome the client never receives has nowhere to go.
+    #[test]
+    fn a_cursor_outside_the_pane_is_dropped() {
+        let buffer = buffer_with_marks();
+        let in_chrome = Some(crate::protocol::CursorState {
+            x: 1,
+            y: 0,
+            visible: true,
+            shape: Default::default(),
+        });
+        let (_, cursor) = crop_to_pane(&buffer, in_chrome, Rect::new(3, 0, 7, 4));
+        assert_eq!(cursor, None);
+    }
+
+    /// A pane rect larger than the rendered buffer must clamp rather than
+    /// index out of bounds — the client's idea of size can lag a resize.
+    #[test]
+    fn an_oversized_pane_rect_is_clamped() {
+        let buffer = buffer_with_marks();
+        let (cropped, _) = crop_to_pane(&buffer, None, Rect::new(3, 0, 999, 999));
+        assert_eq!(*cropped.area(), Rect::new(0, 0, 7, 4));
+    }
+
+    #[test]
+    fn an_empty_pane_rect_yields_an_empty_buffer() {
+        let buffer = buffer_with_marks();
+        let (cropped, cursor) = crop_to_pane(&buffer, None, Rect::new(0, 0, 0, 0));
+        assert!(cropped.area().is_empty());
+        assert_eq!(cursor, None);
+    }
+}

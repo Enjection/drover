@@ -952,6 +952,9 @@ impl HeadlessServer {
         };
         let (cols, rows) = self.effective_size;
         let reported_pane_area = client.reported_pane_area;
+        // Copied out so the borrow ends here: recording the corrected area
+        // below needs `self.clients` mutably.
+        let client_cell_size = client.cell_size;
         let mut area = Rect::new(0, 0, cols, rows);
 
         // A client that draws its own chrome has told us how much room it left
@@ -975,14 +978,17 @@ impl HeadlessServer {
                 pane_cols.saturating_add(chrome_cols),
                 pane_rows.saturating_add(chrome_rows),
             );
+            if let Some(client) = self.clients.get_mut(&client_id) {
+                client.chrome_render_area = Some((area.width, area.height));
+            }
         }
 
-        if self.app.state.kitty_graphics_enabled && client.cell_size.is_known() {
+        if self.app.state.kitty_graphics_enabled && client_cell_size.is_known() {
             crate::ui::compute_view_with_cell_size(
                 &mut self.app.state,
                 &self.app.terminal_runtimes,
                 area,
-                client.cell_size,
+                client_cell_size,
             );
         } else {
             crate::ui::compute_view_with_runtime_registry(
@@ -3692,6 +3698,15 @@ impl HeadlessServer {
         let mut broken_clients: Vec<u64> = Vec::new();
         let mut deferred_frame = false;
         for (client_id, (cols, rows), cell_size, is_foreground, mode) in render_targets {
+            // A client drawing its own chrome is laid out at the area that
+            // makes its panes come out the size it reported, not at its whole
+            // terminal — the rest of its terminal is chrome the server is not
+            // drawing.
+            let (cols, rows) = self
+                .clients
+                .get(&client_id)
+                .and_then(|client| client.chrome_render_area)
+                .unwrap_or((cols, rows));
             let area = Rect::new(0, 0, cols, rows);
             let is_app_client = matches!(mode, ClientConnectionMode::App);
             let mut frame = match mode {
@@ -3715,6 +3730,25 @@ impl HeadlessServer {
                         "full_render.render_virtual",
                         render_started,
                     );
+
+                    // A client that reported chrome geometry draws its own
+                    // sidebar, so sending it ours would put one on top of the
+                    // other. Hand back the pane region only. Reporting geometry
+                    // is the signal: a client only knows what room it left
+                    // because it laid the chrome out itself.
+                    let draws_own_chrome = self
+                        .clients
+                        .get(&client_id)
+                        .is_some_and(|client| client.reported_pane_area.is_some());
+                    let (buffer, cursor) = if draws_own_chrome {
+                        crate::server::render_stream::crop_to_pane(
+                            &buffer,
+                            cursor,
+                            self.app.state.view.terminal_area,
+                        )
+                    } else {
+                        (buffer, cursor)
+                    };
                     let hyperlinks_started = crate::render_prof::timer();
                     let hyperlinks = crate::server::render_stream::visible_hyperlinks(
                         &self.app.state,
@@ -5579,6 +5613,69 @@ next_tab = ""
             direct_attach_requested: false,
             writer,
         }));
+    }
+
+    /// The last piece of client-drawn chrome: a client that reports geometry
+    /// must receive pane content only, or it would draw its own sidebar on top
+    /// of the server's.
+    #[test]
+    fn a_client_that_reports_geometry_receives_no_chrome() {
+        let mut server = test_headless_server();
+        server
+            .app
+            .state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("sidebar-label"));
+        server.app.state.active = Some(0);
+
+        let (writer, _control_rx, render_rx) = test_client_writer();
+        assert!(server.handle_server_event(ServerEvent::ClientConnected {
+            client_id: 1,
+            cols: 100,
+            rows: 30,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            render_encoding: RenderEncoding::SemanticFrame,
+            keybindings: None,
+            direct_attach_requested: false,
+            writer,
+        }));
+
+        // Baseline: the server's own chrome is in the frame.
+        server.render_and_stream();
+        let with_chrome = frame_text(&read_server_frame(
+            render_rx.try_recv().expect("a frame is emitted"),
+        ));
+        assert!(
+            with_chrome.contains("sidebar-label"),
+            "the server should be drawing its own sidebar here: {with_chrome}"
+        );
+
+        // Now the client says it draws its own chrome.
+        assert!(
+            !server.handle_server_event(ServerEvent::ClientChromeGeometry {
+                client_id: 1,
+                cols: 61,
+                rows: 27,
+            })
+        );
+        server.resize_shared_runtime_to_effective_size();
+        server.app.full_redraw_pending = true;
+        server.render_and_stream();
+
+        let pane_only = read_server_frame(render_rx.try_recv().expect("a frame is emitted"));
+        assert_eq!(
+            (pane_only.width, pane_only.height),
+            (61, 27),
+            "the frame must be exactly the pane the client made room for"
+        );
+        assert!(
+            !frame_text(&pane_only).contains("sidebar-label"),
+            "the server's sidebar must not appear in a pane-only frame: {}",
+            frame_text(&pane_only)
+        );
+
+        shutdown_test_runtimes(&mut server);
     }
 
     /// Without a reported area the server derives pane size from its own

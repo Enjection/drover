@@ -45,6 +45,13 @@ pub(crate) struct ClientConnection {
     /// different things: one is the whole terminal, the other is what is left
     /// after chrome the server did not draw.
     pub(crate) reported_pane_area: Option<(u16, u16)>,
+    /// Total area to lay out so this client's panes come out the size it
+    /// reported.
+    ///
+    /// Computed once where chrome cost is already known, rather than
+    /// recomputed per frame: the render path would otherwise have to run an
+    /// extra layout pass just to discover what to subtract.
+    pub(crate) chrome_render_area: Option<(u16, u16)>,
     /// Pixel size of one client terminal cell.
     pub(crate) cell_size: crate::kitty_graphics::HostCellSize,
     /// Last known host terminal default colors for this client.
@@ -122,6 +129,7 @@ impl ClientConnection {
             keybindings,
             terminal_size,
             reported_pane_area: None,
+            chrome_render_area: None,
             cell_size,
             host_terminal_appearance: host_terminal_theme
                 .background
