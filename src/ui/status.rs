@@ -193,7 +193,10 @@ pub(super) fn render_config_diagnostic(frame: &mut Frame, area: Rect, message: &
     }
 }
 
-pub(super) fn state_dot(state: AgentState, seen: bool, p: &Palette) -> (&'static str, Style) {
+/// `pub(crate)` so the client's federated tree can pin its own glyph choice
+/// against it: the client holds the wire `AgentStatus` rather than this pair, so
+/// it cannot call this directly, but the two must agree exactly.
+pub(crate) fn state_dot(state: AgentState, seen: bool, p: &Palette) -> (&'static str, Style) {
     match (state, seen) {
         (AgentState::Blocked, _) => ("●", Style::default().fg(p.red)),
         (AgentState::Working, _) => ("●", Style::default().fg(p.yellow)),

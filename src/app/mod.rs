@@ -9,7 +9,7 @@ mod agent_resume;
 pub(crate) mod agent_view;
 mod agents;
 mod api;
-mod api_helpers;
+pub(crate) mod api_helpers;
 mod config_io;
 mod creation;
 mod git_refresh;

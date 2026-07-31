@@ -30,6 +30,8 @@ pub(crate) mod mode_router;
 pub(crate) mod session_model;
 pub(crate) mod sidebar_layout;
 pub(crate) mod sidebar_source;
+pub(crate) mod tree;
+pub(crate) mod tree_render;
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write as _};

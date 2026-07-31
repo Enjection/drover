@@ -254,7 +254,13 @@ fn workspace_entry_gap(
     }
 }
 
-fn workspace_attention_priority(state: AgentState, seen: bool) -> u8 {
+/// How loudly a workspace asks to be looked at, used to summarise a collapsed
+/// group by its most demanding member.
+///
+/// `pub(crate)` because the client's federated tree must order statuses the same
+/// way; it holds the wire `AgentStatus` rather than this pair, so it cannot call
+/// this directly, but `client::tree` pins the two orderings equal.
+pub(crate) fn workspace_attention_priority(state: AgentState, seen: bool) -> u8 {
     match (state, seen) {
         (AgentState::Blocked, _) => 4,
         (AgentState::Idle, false) => 3,
