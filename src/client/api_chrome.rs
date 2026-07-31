@@ -25,12 +25,17 @@ use crate::api::schema::{
 };
 use crate::ipc::LocalStream;
 
-/// A live view of one server's session.
+/// A live feed of one server's session changes.
+///
+/// Deliberately does **not** own the session model. Under federation the models
+/// live together in `FederatedModel`, and a source that kept its own copy would
+/// make the federation's copy a duplicate that has to be synced — one more place
+/// for two views of the same server to disagree. The model is passed in instead,
+/// so there is exactly one.
 pub struct ApiChromeSource {
     /// The subscription connection. Held open: closing it ends the stream.
     events: BufReader<LocalStream>,
     socket: std::path::PathBuf,
-    model: SessionModel,
     next_id: u64,
     /// Bytes of a line that has not arrived in full.
     ///
@@ -42,22 +47,20 @@ pub struct ApiChromeSource {
 
 impl ApiChromeSource {
     /// Snapshots the session, then opens a subscription for changes.
-    pub fn connect(socket: impl Into<std::path::PathBuf>) -> std::io::Result<Self> {
+    pub fn connect(
+        socket: impl Into<std::path::PathBuf>,
+        model: &mut SessionModel,
+    ) -> std::io::Result<Self> {
         let socket = socket.into();
         let mut source = Self {
             events: BufReader::new(crate::ipc::connect_local_stream(&socket)?),
             socket,
-            model: SessionModel::new(),
             next_id: 0,
             pending: String::new(),
         };
-        source.resnapshot()?;
+        source.resnapshot(model)?;
         source.subscribe()?;
         Ok(source)
-    }
-
-    pub fn model(&self) -> &SessionModel {
-        &self.model
     }
 
     fn request_id(&mut self, prefix: &str) -> String {
@@ -69,7 +72,7 @@ impl ApiChromeSource {
     ///
     /// The recovery path for a suspected gap, and the only sound one while
     /// events carry no sequence.
-    pub fn resnapshot(&mut self) -> std::io::Result<()> {
+    pub fn resnapshot(&mut self, model: &mut SessionModel) -> std::io::Result<()> {
         let workspaces = match self.call(Method::WorkspaceList(EmptyParams::default()), "ws")? {
             crate::api::schema::ResponseResult::WorkspaceList { workspaces } => workspaces,
             other => return Err(unexpected("workspace.list", &other)),
@@ -88,7 +91,7 @@ impl ApiChromeSource {
             crate::api::schema::ResponseResult::PaneList { panes } => panes,
             other => return Err(unexpected("pane.list", &other)),
         };
-        self.model.reset_to_snapshot(workspaces, tabs, panes);
+        model.reset_to_snapshot(workspaces, tabs, panes);
         Ok(())
     }
 
@@ -151,7 +154,11 @@ impl ApiChromeSource {
     /// quiet session sends nothing. Blocking without a bound would make any
     /// caller's deadline unreachable, which is exactly how the first version of
     /// this hung.
-    pub fn apply_next(&mut self, timeout: Duration) -> std::io::Result<Option<bool>> {
+    pub fn apply_next(
+        &mut self,
+        model: &mut SessionModel,
+        timeout: Duration,
+    ) -> std::io::Result<Option<bool>> {
         self.events.get_mut().set_recv_timeout(Some(timeout))?;
         match self.events.read_line(&mut self.pending) {
             Ok(0) => Err(std::io::Error::other("event stream closed")),
@@ -161,14 +168,14 @@ impl ApiChromeSource {
             }
             Ok(_) => {
                 let line = std::mem::take(&mut self.pending);
-                Ok(Some(self.apply_line(&line)?))
+                Ok(Some(Self::apply_line(model, &line)?))
             }
             Err(err) if timed_out(&err) => Ok(None),
             Err(err) => Err(err),
         }
     }
 
-    fn apply_line(&mut self, line: &str) -> std::io::Result<bool> {
+    fn apply_line(model: &mut SessionModel, line: &str) -> std::io::Result<bool> {
         let value: serde_json::Value = serde_json::from_str(line)?;
 
         // Events arrive unwrapped — `{"event": ..., "data": ...}` — while
@@ -189,7 +196,7 @@ impl ApiChromeSource {
         let Some(envelope) = envelope else {
             return Ok(false);
         };
-        Ok(self.model.apply(&envelope) == super::session_model::Applied::Changed)
+        Ok(model.apply(&envelope) == super::session_model::Applied::Changed)
     }
 }
 
@@ -300,9 +307,11 @@ mod tests {
         }
 
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut source = ApiChromeSource::connect(&socket).expect("connect and snapshot");
+            let mut model = SessionModel::new();
+            let mut source =
+                ApiChromeSource::connect(&socket, &mut model).expect("connect and snapshot");
             assert!(
-                source.model().workspaces().is_empty(),
+                model.workspaces().is_empty(),
                 "a fresh server has no workspaces"
             );
 
@@ -317,20 +326,15 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
                 let _ = source
-                    .apply_next(std::time::Duration::from_millis(200))
+                    .apply_next(&mut model, std::time::Duration::from_millis(200))
                     .expect("event stream stays open");
-                if source
-                    .model()
-                    .workspaces()
-                    .iter()
-                    .any(|ws| ws.label == "tracked")
-                {
+                if model.workspaces().iter().any(|ws| ws.label == "tracked") {
                     return;
                 }
             }
             panic!(
                 "the created workspace never reached the model: {:?}",
-                source.model().workspaces()
+                model.workspaces()
             );
         }));
 

@@ -208,6 +208,38 @@ pub fn spawn_server_daemon() -> io::Result<u32> {
     Ok(pid)
 }
 
+/// Spawns a server for a *named* session, whatever session this process is in.
+///
+/// A federated sidebar can list a session that has never been started, so
+/// showing it means bringing it up. The name is passed by environment rather
+/// than by mutating this process's own session, which must keep pointing at the
+/// session the user actually attached to.
+pub fn spawn_server_daemon_for_session(session: &str) -> io::Result<u32> {
+    let exe = std::env::current_exe().map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("failed to determine herdr executable path: {err}"),
+        )
+    })?;
+
+    info!(session, exe = %exe.display(), "spawning server daemon for session");
+
+    let mut command = build_server_daemon_command(exe);
+    // Socket overrides would send every session to the same socket, so a named
+    // session must never inherit them.
+    command
+        .env(crate::session::SESSION_ENV_VAR, session)
+        .env_remove(crate::api::SOCKET_PATH_ENV_VAR)
+        .env_remove("HERDR_CLIENT_SOCKET_PATH");
+
+    let child = command.spawn().map_err(|err: io::Error| {
+        io::Error::new(err.kind(), format!("failed to spawn herdr server: {err}"))
+    })?;
+    let pid = child.id();
+    info!(session, pid, "server daemon spawned");
+    Ok(pid)
+}
+
 fn build_server_daemon_command(exe: PathBuf) -> Command {
     let mut command = Command::new(&exe);
     command

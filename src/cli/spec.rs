@@ -12,6 +12,11 @@ pub(super) fn command() -> Command {
         .arg(option("session", "NAME").help("Use or create a named persistent session"))
         .arg(option("remote", "TARGET").help("Attach through SSH to a remote Herdr server"))
         .arg(
+            option("federate", "TARGET")
+                .action(ArgAction::Append)
+                .help("Show a session in the sidebar; the first also provides the panes"),
+        )
+        .arg(
             option("remote-keybindings", "MODE")
                 .value_parser(["local", "server"])
                 .help("Choose local or server keybindings for remote attach"),

@@ -27,6 +27,15 @@ use crate::ui::status::fold_glyph;
 /// Columns of indent per level of nesting.
 const INDENT: usize = 2;
 
+/// Columns the closing rule after an origin costs: a space and one rule glyph.
+const ORIGIN_TAIL_WIDTH: usize = 2;
+
+/// Shortest rule left between the handle and the right-aligned items.
+///
+/// Without it the handle would run straight into them and the header would read
+/// as one long word.
+const MIN_RULE_BEFORE_RIGHT: usize = 2;
+
 /// The status glyph for a wire status, matching the server's own choice.
 ///
 /// The client used to hardcode `●`, which made a client-drawn row read
@@ -64,6 +73,11 @@ pub struct TreeStyles<'a> {
     pub spaces: &'a crate::config::SpacesSidebarConfig,
     pub header: HeaderStyle,
     pub fold_glyphs: FoldGlyphsConfig,
+    /// Whether each section says where its server is.
+    ///
+    /// Off for a lone server: there is nothing to tell it apart from, and a
+    /// line reading `local` under every session would be pure noise.
+    pub show_origin: bool,
 }
 
 /// Renders the whole tree to styled lines.
@@ -80,12 +94,14 @@ pub fn render_tree_lines(
             TreeRow::Server {
                 handle,
                 health,
+                origin,
                 workspace_count,
                 folded,
                 folded_attention,
             } => lines.push(server_header(
                 handle,
                 health,
+                styles.show_origin.then(|| origin.labels(handle)),
                 *workspace_count,
                 *folded,
                 *folded_attention,
@@ -140,6 +156,9 @@ pub fn render_tree_text(
 fn server_header(
     handle: &str,
     health: &ServerHealth,
+    // Ways to name where this server is, longest first, or `None` to say
+    // nothing — a lone server has nothing to be distinguished from.
+    origin_labels: Option<Vec<String>>,
     workspace_count: usize,
     folded: bool,
     folded_attention: Option<AgentStatus>,
@@ -151,35 +170,21 @@ fn server_header(
 
     let palette = styles.palette;
     let lost = matches!(health, ServerHealth::Lost { .. });
-
-    // A section that has lost its server says so on the header. Its rows stay,
-    // because the workspaces still exist — they are unreachable, not gone — so
-    // without this the section would look ordinary and its rows merely dead.
-    let summary = if lost {
-        "unreachable".to_string()
-    } else if folded {
-        format!(
-            "{workspace_count} space{}",
-            if workspace_count == 1 { "" } else { "s" }
-        )
-    } else {
-        String::new()
-    };
     let dot = folded_attention.map(|status| status_dot(status, palette));
 
-    // Three things compete for the same columns, and they are not equally
-    // worth keeping:
+    // Everything after the handle is right-aligned, and at a usual sidebar
+    // width they do not all fit. They give way in this order, least useful
+    // first:
     //
-    // - the attention dot, reserved first. "Something in here is blocked" is
-    //   the fact a folded section exists to carry; losing it makes folding
-    //   unsafe rather than merely terse.
-    // - the handle, which names the section. Truncating it to make room for a
-    //   count would trade the identity for the trivia.
-    // - the count, last, because it is only ever nice to know.
+    //   attention dot  "something in here is blocked" is the fact a folded
+    //                  section exists to carry; losing it makes folding unsafe.
+    //   handle         names the section.
+    //   unreachable    the difference between a quiet server and a dead one.
+    //   origin         which machine this is.
+    //   count          only ever nice to know.
     let chevron_width = 2;
     let dot_width = dot.map_or(0, |(glyph, _)| display_width(glyph));
     let budget = width.saturating_sub(chevron_width);
-    // A reserved column of gap so nothing abuts the dot.
     let reserved = if dot_width > 0 { dot_width + 1 } else { 0 };
 
     let label = match styles.header {
@@ -188,12 +193,46 @@ fn server_header(
     };
     let label = truncate_end(&label, budget.saturating_sub(reserved));
 
-    let summary_width = display_width(&summary);
-    let leftover = budget.saturating_sub(reserved + display_width(&label));
-    // Strictly less: the count needs a column of gap after the handle, so
-    // filling `leftover` exactly is already one column too many.
-    let show_summary = summary_width > 0 && summary_width < leftover;
-    let right_width = reserved + if show_summary { summary_width } else { 0 };
+    // Each item costs its own width plus the space before it, and is taken only
+    // if what is left still leaves a rule. `spent` is threaded rather than
+    // captured so several of these can run in sequence.
+    let mut spent = display_width(&label) + reserved;
+    let take = |spent: &mut usize, candidate: &str, extra: usize| {
+        let cost = display_width(candidate) + 1 + extra;
+        if *spent + cost + MIN_RULE_BEFORE_RIGHT <= budget {
+            *spent += cost;
+            true
+        } else {
+            false
+        }
+    };
+
+    let unreachable =
+        (lost && take(&mut spent, "unreachable", 0)).then(|| "unreachable".to_string());
+    // The longest form of the origin that still fits: it gives up whole pieces
+    // rather than being cut, because a truncated host makes two machines look
+    // like one.
+    let origin = origin_labels
+        .unwrap_or_default()
+        .into_iter()
+        .find(|candidate| take(&mut spent, candidate, 0));
+
+    // A closing rule segment after the origin, so the line ends in the rule
+    // rather than running out of text — but only with room to spare. It is
+    // decoration and the origin is information, so charging the origin for it
+    // would drop the host at exactly the widths where it is worth most.
+    let origin_tail = origin.is_some()
+        && matches!(styles.header, HeaderStyle::Rule)
+        && take(&mut spent, "", ORIGIN_TAIL_WIDTH - 1);
+    let count = (!lost && folded)
+        .then(|| {
+            let text = format!(
+                "{workspace_count} space{}",
+                if workspace_count == 1 { "" } else { "s" }
+            );
+            take(&mut spent, &text, 0).then_some(text)
+        })
+        .flatten();
 
     let mut spans = vec![
         Span::styled(
@@ -213,30 +252,38 @@ fn server_header(
         ),
     ];
 
-    let gap = budget.saturating_sub(display_width(&label) + right_width);
-    if gap > 0 {
+    // The rule takes whatever is left, pushing the rest to the right edge.
+    let rule = budget.saturating_sub(spent);
+    if rule > 0 {
         spans.push(match styles.header {
-            // The rule keeps a blank column at each end so it reads as a
-            // separator rather than as text running into the handle.
-            HeaderStyle::Rule if gap > 2 => Span::styled(
-                format!(" {} ", "─".repeat(gap - 2)),
+            // A leading blank only: every right-hand item brings its own
+            // leading space, so a trailing one here would double up.
+            HeaderStyle::Rule if rule > 1 => Span::styled(
+                format!(" {}", "─".repeat(rule - 1)),
                 Style::default().fg(palette.surface1),
             ),
-            _ => Span::raw(" ".repeat(gap)),
+            _ => Span::raw(" ".repeat(rule)),
         });
     }
 
-    if show_summary {
-        spans.push(Span::styled(
-            summary,
-            Style::default()
-                .fg(if lost { palette.red } else { palette.overlay0 })
-                .add_modifier(Modifier::DIM),
-        ));
+    let dim = |colour| Style::default().fg(colour).add_modifier(Modifier::DIM);
+    if let Some(origin) = origin {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(origin, dim(palette.overlay0)));
+        if origin_tail {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled("─", Style::default().fg(palette.surface1)));
+        }
+    }
+    if let Some(unreachable) = unreachable {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(unreachable, dim(palette.red)));
+    }
+    if let Some(count) = count {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(count, dim(palette.overlay0)));
     }
     if let Some((glyph, style)) = dot {
-        // The column reserved above, spent here whether or not a summary was
-        // drawn, so the dot always lands on the right edge.
         spans.push(Span::raw(" "));
         spans.push(Span::styled(glyph, style));
     }
@@ -395,6 +442,7 @@ mod tests {
             spaces,
             header,
             fold_glyphs: FoldGlyphsConfig::default(),
+            show_origin: false,
         }
     }
 
@@ -669,6 +717,132 @@ mod tests {
             "the handle and the dot survive; the count is what gives way"
         );
         assert_eq!(crate::ui::text::display_width(&narrow[0]), 14);
+    }
+
+    fn origin_styles<'a>(palette: &'a Palette, spaces: &'a SpacesSidebarConfig) -> TreeStyles<'a> {
+        TreeStyles {
+            palette,
+            spaces,
+            header: HeaderStyle::Rule,
+            fold_glyphs: FoldGlyphsConfig::default(),
+            show_origin: true,
+        }
+    }
+
+    fn federation_with_origins() -> FederatedModel {
+        use crate::client::federation::ServerOrigin;
+        let mut model = FederatedModel::new();
+        model
+            .add_server_from("work", ServerOrigin::local(Some("work".into())))
+            .expect("handle");
+        model
+            .add_server_from("hetzner", ServerOrigin::ssh("root@157.180.99.53", None))
+            .expect("handle");
+        for handle in ["work", "hetzner"] {
+            model
+                .server_mut(handle)
+                .expect("just added")
+                .model
+                .reset_to_snapshot(
+                    vec![workspace("w1", "alpha", "idle", None)],
+                    Vec::new(),
+                    Vec::new(),
+                );
+        }
+        model
+    }
+
+    /// Regression. The origin is set into the header rule, and the padding
+    /// reserved when deciding whether it fits must equal the padding actually
+    /// drawn. Counting two while drawing four overran every header by two
+    /// columns, which the earlier width test missed because it never turned
+    /// origins on.
+    #[test]
+    fn a_header_carrying_an_origin_still_fits_its_width() {
+        let palette = Palette::catppuccin();
+        let spaces = config();
+        let model = federation_with_origins();
+        for width in [12usize, 16, 18, 22, 26, 30, 40, 60] {
+            for line in render_tree_text(
+                &model,
+                &TreeState::new(),
+                &origin_styles(&palette, &spaces),
+                width,
+            ) {
+                assert!(
+                    crate::ui::text::display_width(&line) <= width,
+                    "width {width}: {line:?} is {} columns",
+                    crate::ui::text::display_width(&line)
+                );
+            }
+        }
+    }
+
+    /// As space runs out the origin gives up whole pieces rather than being
+    /// truncated: the scheme first, then the user, leaving the host. A cut host
+    /// is what would make two machines look like one.
+    #[test]
+    fn a_narrow_header_keeps_the_host_and_drops_the_rest() {
+        let palette = Palette::catppuccin();
+        let spaces = config();
+        let model = federation_with_origins();
+        let render = |width| {
+            render_tree_text(
+                &model,
+                &TreeState::new(),
+                &origin_styles(&palette, &spaces),
+                width,
+            )
+            .into_iter()
+            .find(|line| line.contains("hetzner"))
+            .expect("the hetzner header")
+        };
+
+        assert!(render(44).contains("ssh://root@157.180.99.53"));
+        let no_scheme = render(34);
+        assert!(
+            no_scheme.contains("root@157.180.99.53") && !no_scheme.contains("ssh://"),
+            "the scheme goes first: {no_scheme:?}"
+        );
+        let host_only = render(28);
+        assert!(
+            host_only.contains("157.180.99.53") && !host_only.contains("root@"),
+            "the user goes next, the host stays: {host_only:?}"
+        );
+        assert!(
+            !render(24).contains("157.180"),
+            "when even the host will not fit, the rule runs unbroken rather than \
+             showing a cut address"
+        );
+    }
+
+    /// A single server has nothing to be told apart from, so saying "local"
+    /// under it would be pure noise — and it draws no header at all.
+    #[test]
+    fn origins_are_not_shown_for_a_lone_server() {
+        use crate::client::federation::ServerOrigin;
+        let palette = Palette::catppuccin();
+        let spaces = config();
+        let mut model = FederatedModel::new();
+        model
+            .add_server_from("solo", ServerOrigin::local(None))
+            .expect("handle");
+        model
+            .server_mut("solo")
+            .expect("just added")
+            .model
+            .reset_to_snapshot(
+                vec![workspace("w1", "alpha", "idle", None)],
+                Vec::new(),
+                Vec::new(),
+            );
+        let text = render_tree_text(
+            &model,
+            &TreeState::new(),
+            &styles(&palette, &spaces, HeaderStyle::Rule),
+            40,
+        );
+        assert_eq!(text, vec!["  ○ alpha"]);
     }
 
     #[test]

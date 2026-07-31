@@ -930,6 +930,22 @@ pub struct ExperimentalConfig {
     ///
     /// Default: false. Off, the client behaves exactly as before.
     pub client_chrome: bool,
+    /// Extra servers whose workspaces this client's sidebar should also show.
+    ///
+    /// Purely client-side: no server is told it appears in someone else's
+    /// sidebar, so two clients attached to the same server can federate
+    /// differently, or not at all. Requires `client_chrome`.
+    ///
+    /// Each entry is `handle = target`, where the handle names the section and
+    /// must not contain `/`, which separates a handle from a server-local id.
+    /// A target is either a path to a server's API socket or an SSH
+    /// destination, in which case the socket is forwarded over SSH.
+    ///
+    /// ```toml
+    /// [experimental.federate]
+    /// box3 = "root@157.180.99.53"
+    /// ```
+    pub federate: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for KeysConfig {

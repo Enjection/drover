@@ -42,12 +42,123 @@ impl ServerHealth {
     }
 }
 
+/// How a federated server is reached.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ServerLocation {
+    /// A server on this machine.
+    #[default]
+    Local,
+    /// A socket the user pointed at directly, already listening.
+    Socket(String),
+    /// Reached over SSH, carrying the destination as the user wrote it.
+    Ssh(String),
+}
+
+/// Where a federated server is and which session it runs.
+///
+/// Carried so the sidebar can say it. A section headed only by a handle looks
+/// identical whether it is this laptop or a machine three timezones away, and
+/// the whole point of federating is that those are different.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerOrigin {
+    /// The session's name, or `None` for the default session.
+    pub session: Option<String>,
+    pub location: ServerLocation,
+}
+
+impl ServerOrigin {
+    pub fn local(session: Option<String>) -> Self {
+        Self {
+            session,
+            location: ServerLocation::Local,
+        }
+    }
+
+    pub fn ssh(target: impl Into<String>, session: Option<String>) -> Self {
+        Self {
+            session,
+            location: ServerLocation::Ssh(target.into()),
+        }
+    }
+
+    pub fn socket(path: impl Into<String>) -> Self {
+        Self {
+            session: None,
+            location: ServerLocation::Socket(path.into()),
+        }
+    }
+
+    /// How the location reads in a sidebar.
+    ///
+    /// `ssh://` rather than the bare destination so it cannot be mistaken for a
+    /// local session name — `root@box` and `box` are very different places to
+    /// be running a command.
+    pub fn location_label(&self) -> String {
+        self.location_labels()
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+    }
+
+    /// Ways to say the location, longest first, for a renderer to pick from.
+    ///
+    /// A sidebar is narrow and `ssh://user@host` rarely fits beside a name, so
+    /// rather than truncating — which would cut the host, the one part that
+    /// says *which machine* — the label gives up whole pieces in order of how
+    /// little they identify: the scheme first, then the user, leaving the host.
+    pub fn location_labels(&self) -> Vec<String> {
+        match &self.location {
+            ServerLocation::Local => vec!["local".to_string()],
+            ServerLocation::Socket(path) => {
+                let mut labels = vec![path.clone()];
+                if let Some(name) = std::path::Path::new(path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                {
+                    labels.push(name.to_string());
+                }
+                labels
+            }
+            ServerLocation::Ssh(target) => {
+                let mut labels = vec![format!("ssh://{target}"), target.clone()];
+                if let Some((_, host)) = target.split_once('@') {
+                    labels.push(host.to_string());
+                }
+                labels
+            }
+        }
+    }
+
+    /// The full description, naming the session only when the handle does not
+    /// already say it — repeating it would spend scarce sidebar width on
+    /// nothing.
+    pub fn label(&self, handle: &str) -> String {
+        self.labels(handle).into_iter().next().unwrap_or_default()
+    }
+
+    /// Every way to describe this origin, longest first.
+    pub fn labels(&self, handle: &str) -> Vec<String> {
+        let named = match self.session.as_deref() {
+            Some(session) if session != handle => Some(session.to_string()),
+            _ => None,
+        };
+        self.location_labels()
+            .into_iter()
+            .flat_map(|location| match &named {
+                Some(session) => vec![format!("{session} · {location}"), location],
+                None => vec![location],
+            })
+            .collect()
+    }
+}
+
 /// One server's place in the federation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FederatedServer {
     pub handle: String,
     pub model: SessionModel,
     pub health: ServerHealth,
+    pub origin: ServerOrigin,
 }
 
 /// Every server a client is federating, in the order they are drawn.
@@ -73,6 +184,15 @@ impl FederatedModel {
     /// Adds a server. Handles must be unique and free of the separator, or
     /// qualified ids could not be split back apart reliably.
     pub fn add_server(&mut self, handle: impl Into<String>) -> Result<(), HandleError> {
+        self.add_server_from(handle, ServerOrigin::default())
+    }
+
+    /// Adds a server, recording where it is.
+    pub fn add_server_from(
+        &mut self,
+        handle: impl Into<String>,
+        origin: ServerOrigin,
+    ) -> Result<(), HandleError> {
         let handle = handle.into();
         if handle.is_empty() {
             return Err(HandleError::Empty);
@@ -87,6 +207,7 @@ impl FederatedModel {
             handle,
             model: SessionModel::new(),
             health: ServerHealth::Connected,
+            origin,
         });
         Ok(())
     }

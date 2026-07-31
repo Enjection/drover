@@ -36,7 +36,7 @@
 
 use std::collections::BTreeSet;
 
-use super::federation::{FederatedModel, ServerHealth};
+use super::federation::{FederatedModel, ServerHealth, ServerOrigin};
 use crate::api::schema::AgentStatus;
 use crate::ui::sidebar::grouping::{group_entries, GroupMember, GroupedEntry};
 
@@ -98,6 +98,8 @@ pub enum TreeRow {
     Server {
         handle: String,
         health: ServerHealth,
+        /// Where this server is, so the section can say so.
+        origin: ServerOrigin,
         workspace_count: usize,
         folded: bool,
         /// The most demanding status in the section while it is folded.
@@ -314,6 +316,7 @@ pub fn tree_rows(model: &FederatedModel, state: &TreeState) -> Vec<TreeRow> {
             rows.push(TreeRow::Server {
                 handle: handle.to_string(),
                 health: server.health.clone(),
+                origin: server.origin.clone(),
                 workspace_count: workspaces.len(),
                 folded: server_folded,
                 folded_attention: server_folded

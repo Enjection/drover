@@ -92,8 +92,152 @@ struct ClientLoopConfig {
 struct ChromeAppearance {
     palette: crate::app::state::Palette,
     spaces: crate::config::SpacesSidebarConfig,
+    fold_glyphs: crate::config::FoldGlyphsConfig,
     sidebar_width: u16,
+    /// Every server the sidebar should show, this one first.
+    ///
+    /// Client-side by construction: no server is told it appears in someone's
+    /// sidebar, so two clients on the same server can federate differently.
+    peers: Vec<client_chrome::PeerSpec>,
 }
+
+/// Every server this client's sidebar should show, starting with its own.
+///
+/// Resolution is deliberately client-side and inert: it reads configuration and
+/// checks paths, and never asks any server whether it minds being federated,
+/// because none of them are told. Two clients on the same server can therefore
+/// list different peers, or none.
+///
+/// A peer that cannot be resolved is dropped with a warning rather than failing
+/// the client. An experimental sidebar setting must not be able to stop herdr
+/// starting.
+fn chrome_peers(config: &crate::config::Config) -> Vec<client_chrome::PeerSpec> {
+    let mut peers = vec![client_chrome::PeerSpec {
+        handle: crate::session::active_name()
+            .unwrap_or_else(|| crate::session::DEFAULT_SESSION_NAME.to_string()),
+        api_socket: crate::api::socket_path(),
+        origin: client_chrome::ServerOrigin::local(crate::session::active_name()),
+    }];
+
+    // `--federate` wins outright when given. Merging it with configuration
+    // would make a one-off invocation carry along servers the user did not ask
+    // for on this run, and there would be no way to ask for fewer.
+    let cli = crate::session::federated_targets();
+    let targets: Vec<(String, String)> = if cli.is_empty() {
+        config
+            .experimental
+            .federate
+            .iter()
+            .map(|(handle, target)| (handle.clone(), target.clone()))
+            .collect()
+    } else {
+        cli.iter().map(|target| split_peer_target(target)).collect()
+    };
+
+    for (handle, target) in targets {
+        // The first `--federate` is also the session this client attached to,
+        // so it is already in the list; adding it again would draw it twice.
+        if peers.iter().any(|peer| peer.handle == handle) {
+            continue;
+        }
+        match resolve_peer_socket(&target) {
+            Ok((api_socket, origin)) => peers.push(client_chrome::PeerSpec {
+                handle,
+                api_socket,
+                origin,
+            }),
+            Err(reason) => {
+                warn!(%handle, %target, %reason, "ignoring a federated server");
+            }
+        }
+    }
+    peers
+}
+
+/// Splits `handle=target` into its parts, defaulting the handle to the target.
+///
+/// The default keeps the common case free of ceremony: `--federate box3` needs
+/// no name because the target already is one.
+fn split_peer_target(spec: &str) -> (String, String) {
+    match spec.split_once('=') {
+        Some((handle, target)) if !handle.is_empty() && !target.is_empty() => {
+            (handle.to_string(), target.to_string())
+        }
+        _ => (spec.to_string(), spec.to_string()),
+    }
+}
+
+/// Turns a configured target into an API socket on this machine, and a
+/// description of where that server really is.
+///
+/// Two forms for now, because a federated sidebar wants both: a session that
+/// already exists, and one brought up to watch.
+///
+///  - `/path/to.sock`      a server already listening
+///  - `name`               a local session, started if not running
+///
+/// An SSH destination is refused rather than half-handled: forwarding its
+/// socket means owning a child process for the client's lifetime, and a
+/// silently absent section would be worse than a message saying how to do it.
+fn resolve_peer_socket(
+    target: &str,
+) -> Result<(std::path::PathBuf, client_chrome::ServerOrigin), String> {
+    let path = std::path::PathBuf::from(target);
+    if path.is_absolute() || target.starts_with('.') {
+        return path
+            .exists()
+            .then(|| {
+                (
+                    path.clone(),
+                    client_chrome::ServerOrigin::socket(target.to_string()),
+                )
+            })
+            .ok_or_else(|| format!("no socket at {target}"));
+    }
+    if target.contains('@') || target.contains("://") {
+        return Err(format!(
+            "{target} is a remote destination; forward its socket first \
+             (ssh -N -L /tmp/<name>.sock:<remote-api-socket> <destination>) \
+             and federate /tmp/<name>.sock"
+        ));
+    }
+    session_peer_socket(target)
+}
+
+/// The API socket of a local session, starting its server if needed.
+///
+/// Waiting for the socket rather than returning immediately matters: the caller
+/// connects straight afterwards, and a server that is still binding would look
+/// exactly like one that is not there.
+fn session_peer_socket(
+    session: &str,
+) -> Result<(std::path::PathBuf, client_chrome::ServerOrigin), String> {
+    crate::session::validate_name(session).map_err(|err| err.to_string())?;
+    let socket = crate::session::api_socket_path_for(Some(session));
+    let origin = client_chrome::ServerOrigin::local(Some(session.to_string()));
+    if socket.exists() {
+        return Ok((socket, origin));
+    }
+
+    info!(session, "federated session is not running; starting it");
+    crate::server::autodetect::spawn_server_daemon_for_session(session)
+        .map_err(|err| format!("could not start session {session}: {err}"))?;
+
+    let deadline = std::time::Instant::now() + SESSION_START_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if socket.exists() {
+            return Ok((socket, origin));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    Err(format!(
+        "session {session} did not start listening within {}s",
+        SESSION_START_TIMEOUT.as_secs()
+    ))
+}
+
+/// How long to wait for a freshly started session to bind its socket.
+const SESSION_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// State tracking for the thin client.
 struct ClientState {
@@ -1190,6 +1334,8 @@ fn run_client_with_mode(
     let remote_image_paste_key = client_remote_image_paste_key(&loaded_config.config);
     let kitty_graphics_enabled =
         loaded_config.config.experimental.kitty_graphics && !direct_attach_requested;
+    // Resolved before the config is partially moved into the struct below.
+    let chrome_peer_specs = chrome_peers(&loaded_config.config);
     let loop_config = ClientLoopConfig {
         sound_config: loaded_config.config.ui.sound,
         mouse_scroll_lines,
@@ -1204,10 +1350,12 @@ fn run_client_with_mode(
             Box::new(ChromeAppearance {
                 palette: crate::app::state::Palette::catppuccin(),
                 spaces: loaded_config.config.ui.sidebar.spaces.clone(),
+                fold_glyphs: loaded_config.config.ui.sidebar.fold_glyphs,
                 sidebar_width: loaded_config.config.ui.sidebar_width.clamp(
                     loaded_config.config.ui.sidebar_min_width,
                     loaded_config.config.ui.sidebar_max_width,
                 ),
+                peers: chrome_peer_specs,
             })
         }),
     };
@@ -1386,9 +1534,10 @@ async fn run_client_loop(
     if config.client_chrome {
         if let Some(appearance) = config.chrome_appearance {
             match client_chrome::ClientChrome::connect(
-                crate::api::socket_path(),
+                &appearance.peers,
                 appearance.palette,
                 appearance.spaces,
+                appearance.fold_glyphs,
                 appearance.sidebar_width,
                 (cols, rows),
             ) {

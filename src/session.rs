@@ -52,6 +52,7 @@ pub fn configure_from_args(args: &[String]) -> Result<Vec<String>, String> {
     }
 
     let mut requested_session = None;
+    let mut federated: Vec<String> = Vec::new();
     let mut index = 1;
     while index < args.len() {
         let arg = &args[index];
@@ -72,10 +73,36 @@ pub fn configure_from_args(args: &[String]) -> Result<Vec<String>, String> {
             index += 1;
             continue;
         }
+        if arg == "--federate" {
+            let Some(value) = args.get(index + 1) else {
+                return Err("missing value for --federate".to_string());
+            };
+            federated.push(value.clone());
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--federate=") {
+            federated.push(value.to_string());
+            index += 1;
+            continue;
+        }
 
         cleaned.push(arg.clone());
         index += 1;
     }
+
+    // The first federated target is the one whose panes this client drives;
+    // the rest only appear in its sidebar. Uniform to type and unambiguous to
+    // read, and `herdr --federate x` on its own means exactly what
+    // `herdr --session x` has always meant.
+    if requested_session.is_none() {
+        if let Some(first) = federated.first() {
+            if let Some(session) = primary_session_of(first) {
+                requested_session = Some(session);
+            }
+        }
+    }
+    set_federated_targets(federated);
 
     if let Some(session) = requested_session {
         apply_explicit_name(&session)?;
@@ -91,6 +118,42 @@ pub fn configure_from_args(args: &[String]) -> Result<Vec<String>, String> {
     }
 
     Ok(cleaned)
+}
+
+/// The session part of a federated target, when it names a local one.
+///
+/// A target carrying a host belongs to another machine, so it cannot decide
+/// which local session this client drives.
+fn primary_session_of(target: &str) -> Option<String> {
+    let target = target.split_once('=').map_or(target, |(_, rest)| rest);
+    if target.contains('@') || target.starts_with('/') || target.starts_with('.') {
+        return None;
+    }
+    (!target.is_empty()).then(|| target.to_string())
+}
+
+static FEDERATED_TARGETS: std::sync::OnceLock<std::sync::RwLock<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+fn federated_targets_cell() -> &'static std::sync::RwLock<Vec<String>> {
+    FEDERATED_TARGETS.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+fn set_federated_targets(targets: Vec<String>) {
+    if let Ok(mut slot) = federated_targets_cell().write() {
+        *slot = targets;
+    }
+}
+
+/// Every `--federate` target, in the order given.
+///
+/// Empty unless the flag was used, in which case configuration supplies the
+/// list instead.
+pub fn federated_targets() -> Vec<String> {
+    federated_targets_cell()
+        .read()
+        .map(|slot| slot.clone())
+        .unwrap_or_default()
 }
 
 pub fn active_name() -> Option<String> {
