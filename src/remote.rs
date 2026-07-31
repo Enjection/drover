@@ -1,3 +1,5 @@
+pub(crate) mod forward;
+pub(crate) use forward::forward_api_socket;
 #[cfg(unix)]
 mod unix;
 

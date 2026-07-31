@@ -170,15 +170,13 @@ fn split_peer_target(spec: &str) -> (String, String) {
 /// Turns a configured target into an API socket on this machine, and a
 /// description of where that server really is.
 ///
-/// Two forms for now, because a federated sidebar wants both: a session that
-/// already exists, and one brought up to watch.
+/// Three forms, because a federated sidebar wants all of them: a session that
+/// already exists, one brought up to watch, and a machine that is not this one.
 ///
 ///  - `/path/to.sock`      a server already listening
 ///  - `name`               a local session, started if not running
-///
-/// An SSH destination is refused rather than half-handled: forwarding its
-/// socket means owning a child process for the client's lifetime, and a
-/// silently absent section would be worse than a message saying how to do it.
+///  - `ssh://user@host`    a remote session, its socket forwarded over SSH
+///  - `ssh://user@host/s`  a named session on that host
 fn resolve_peer_socket(
     target: &str,
 ) -> Result<(std::path::PathBuf, client_chrome::ServerOrigin), String> {
@@ -194,11 +192,12 @@ fn resolve_peer_socket(
             })
             .ok_or_else(|| format!("no socket at {target}"));
     }
-    if target.contains('@') || target.contains("://") {
+    if let Some(rest) = target.strip_prefix("ssh://") {
+        return remote_peer_socket(rest);
+    }
+    if target.contains('@') {
         return Err(format!(
-            "{target} is a remote destination; forward its socket first \
-             (ssh -N -L /tmp/<name>.sock:<remote-api-socket> <destination>) \
-             and federate /tmp/<name>.sock"
+            "{target} looks like an SSH destination; write it as ssh://{target}"
         ));
     }
     session_peer_socket(target)
@@ -234,6 +233,24 @@ fn session_peer_socket(
         "session {session} did not start listening within {}s",
         SESSION_START_TIMEOUT.as_secs()
     ))
+}
+
+/// A remote session's socket, forwarded to this machine over SSH.
+fn remote_peer_socket(
+    spec: &str,
+) -> Result<(std::path::PathBuf, client_chrome::ServerOrigin), String> {
+    let (destination, session) = match spec.split_once('/') {
+        Some((destination, session)) if !session.is_empty() => (destination, Some(session)),
+        Some((destination, _)) => (destination, None),
+        None => (spec, None),
+    };
+    if destination.is_empty() {
+        return Err("ssh:// needs a destination".to_string());
+    }
+    let forward = crate::remote::forward_api_socket(destination, session)?;
+    let origin =
+        client_chrome::ServerOrigin::ssh(destination.to_string(), session.map(str::to_string));
+    Ok((forward, origin))
 }
 
 /// How long to wait for a freshly started session to bind its socket.
