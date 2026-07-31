@@ -435,10 +435,35 @@ impl Default for SpacesSidebarConfig {
     }
 }
 
+/// Which pair of glyphs marks a foldable row.
+///
+/// Presentation preference rather than behaviour: every option is one column
+/// wide, so the choice cannot change any layout. Applies everywhere herdr draws
+/// a fold — worktree groups, the navigator, and the federated tree — so the app
+/// does not mark the same idea three different ways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FoldGlyphsConfig {
+    /// `+ -` — the oldest tree convention there is, and the only one with no
+    /// font risk at all.
+    #[default]
+    PlusMinus,
+    /// `\u{25b8} \u{25be}` — solid triangles.
+    Chevron,
+    /// `\u{229e} \u{229f}` — plus and minus in a box, a bigger mouse target.
+    Boxed,
+    /// `\u{203a} \u{2304}` — a lighter caret that recedes next to the status dots.
+    Caret,
+    /// `\u{25aa} \u{25ab}` — filled when folded, hollow when open: weight rather than
+    /// direction.
+    Square,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SidebarConfig {
     pub agents: AgentsSidebarConfig,
+    pub fold_glyphs: FoldGlyphsConfig,
     pub spaces: SpacesSidebarConfig,
 }
 

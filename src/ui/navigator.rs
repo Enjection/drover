@@ -215,7 +215,7 @@ fn render_row(
         status_style.bg(p.panel_bg)
     };
 
-    let prefix = tree_prefix(rows, idx);
+    let prefix = tree_prefix(rows, idx, app.sidebar_fold_glyphs);
     let current = if row.is_current { "◆" } else { " " };
     let gutter = format!(" {current} ");
     let gutter_style = if selected {
@@ -279,10 +279,14 @@ fn render_row(
 /// Tree prefix for a navigator row: expand caret for workspaces, connected
 /// branch glyphs for children (`├──`, `└──` for the last sibling, with `│`
 /// continuation lines under ancestors that have more siblings below).
-fn tree_prefix(rows: &[NavigatorRow], idx: usize) -> String {
+fn tree_prefix(
+    rows: &[NavigatorRow],
+    idx: usize,
+    glyphs: crate::config::FoldGlyphsConfig,
+) -> String {
     let row = &rows[idx];
     if row.is_workspace {
-        return if row.expanded { "▾" } else { "▸" }.to_string();
+        return crate::ui::status::fold_glyph(glyphs, Some(!row.expanded)).to_string();
     }
     if row.depth == 0 {
         return "  ".to_string();
@@ -610,31 +614,31 @@ mod tests {
     #[test]
     fn workspace_rows_use_expand_caret() {
         let rows = multi_tab_rows();
-        assert_eq!(tree_prefix(&rows, 0), "▾");
+        assert_eq!(tree_prefix(&rows, 0, Default::default()), "-");
         let mut collapsed = rows.clone();
         collapsed[0].expanded = false;
-        assert_eq!(tree_prefix(&collapsed, 0), "▸");
+        assert_eq!(tree_prefix(&collapsed, 0, Default::default()), "+");
     }
 
     #[test]
     fn middle_children_get_branch_glyph() {
         let rows = multi_tab_rows();
-        assert_eq!(tree_prefix(&rows, 1), "├──");
-        assert_eq!(tree_prefix(&rows, 2), "│  ├──");
+        assert_eq!(tree_prefix(&rows, 1, Default::default()), "├──");
+        assert_eq!(tree_prefix(&rows, 2, Default::default()), "│  ├──");
     }
 
     #[test]
     fn last_children_get_terminator_glyph() {
         let rows = multi_tab_rows();
-        assert_eq!(tree_prefix(&rows, 3), "│  └──");
-        assert_eq!(tree_prefix(&rows, 4), "└──");
-        assert_eq!(tree_prefix(&rows, 7), "└──");
+        assert_eq!(tree_prefix(&rows, 3, Default::default()), "│  └──");
+        assert_eq!(tree_prefix(&rows, 4, Default::default()), "└──");
+        assert_eq!(tree_prefix(&rows, 7, Default::default()), "└──");
     }
 
     #[test]
     fn spine_stops_after_last_ancestor_sibling() {
         let rows = multi_tab_rows();
-        assert_eq!(tree_prefix(&rows, 5), "   └──");
+        assert_eq!(tree_prefix(&rows, 5, Default::default()), "   └──");
     }
 
     #[test]

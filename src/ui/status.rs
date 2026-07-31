@@ -10,7 +10,7 @@ use super::text::display_width_u16;
 use super::widgets::panel_contrast_fg;
 use crate::{
     app::state::{CopyFeedback, Palette, ToastKind, ToastNotification},
-    config::{ToastClipboardPosition, ToastHerdrPosition},
+    config::{FoldGlyphsConfig, ToastClipboardPosition, ToastHerdrPosition},
     detect::AgentState,
 };
 
@@ -237,6 +237,75 @@ pub(super) fn state_label_color(state: AgentState, seen: bool, p: &Palette) -> C
         (AgentState::Idle, false) => p.teal,
         (AgentState::Idle, true) => p.green,
         (AgentState::Unknown, _) => p.overlay0,
+    }
+}
+
+/// The glyph marking a fold in each state, or a blank of the same width for a
+/// row that folds nothing.
+///
+/// Leaves reserve the column rather than closing it up: a tree whose rows shift
+/// sideways as their neighbours fold is much harder to read down.
+///
+/// Every option is one column wide, so the choice cannot change any layout —
+/// only how the fold reads.
+pub(crate) fn fold_glyph(glyphs: FoldGlyphsConfig, foldable: Option<bool>) -> &'static str {
+    let (folded, open) = match glyphs {
+        FoldGlyphsConfig::PlusMinus => ("+", "-"),
+        FoldGlyphsConfig::Chevron => ("\u{25b8}", "\u{25be}"),
+        FoldGlyphsConfig::Boxed => ("\u{229e}", "\u{229f}"),
+        FoldGlyphsConfig::Caret => ("\u{203a}", "\u{2304}"),
+        FoldGlyphsConfig::Square => ("\u{25aa}", "\u{25ab}"),
+    };
+    match foldable {
+        Some(true) => folded,
+        Some(false) => open,
+        None => " ",
+    }
+}
+
+#[cfg(test)]
+mod fold_glyph_tests {
+    use super::*;
+
+    /// Folded and open must never render the same glyph, or the marker stops
+    /// carrying any information at all.
+    #[test]
+    fn every_style_distinguishes_folded_from_open() {
+        for glyphs in [
+            FoldGlyphsConfig::PlusMinus,
+            FoldGlyphsConfig::Chevron,
+            FoldGlyphsConfig::Boxed,
+            FoldGlyphsConfig::Caret,
+            FoldGlyphsConfig::Square,
+        ] {
+            assert_ne!(
+                fold_glyph(glyphs, Some(true)),
+                fold_glyph(glyphs, Some(false)),
+                "{glyphs:?} marks both states the same"
+            );
+        }
+    }
+
+    /// One column each, including the blank a leaf reserves. A wider glyph
+    /// would shift every row beside it and break the alignment that makes a
+    /// tree readable down the page.
+    #[test]
+    fn every_glyph_is_exactly_one_column() {
+        for glyphs in [
+            FoldGlyphsConfig::PlusMinus,
+            FoldGlyphsConfig::Chevron,
+            FoldGlyphsConfig::Boxed,
+            FoldGlyphsConfig::Caret,
+            FoldGlyphsConfig::Square,
+        ] {
+            for state in [Some(true), Some(false), None] {
+                assert_eq!(
+                    crate::ui::text::display_width(fold_glyph(glyphs, state)),
+                    1,
+                    "{glyphs:?} at {state:?} is not one column"
+                );
+            }
+        }
     }
 }
 

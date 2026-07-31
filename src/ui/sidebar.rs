@@ -15,7 +15,7 @@ use ratatui::{
 use self::grouping::{group_entries, GroupMember, GroupedEntry};
 use self::tokens::{ResolvedToken, ResolvedTokenKind, SpaceTokenContext};
 use super::scrollbar::{render_scrollbar, should_show_scrollbar};
-use super::status::{agent_icon, state_dot, state_label, state_label_color};
+use super::status::{agent_icon, fold_glyph, state_dot, state_label, state_label_color};
 use super::text::{display_width, display_width_u16, truncate_end};
 use crate::app::state::{AgentPanelSort, Palette};
 use crate::app::{AppState, Mode};
@@ -1178,7 +1178,7 @@ fn render_workspace_list(
                     spans.extend(stripe("  "));
                 } else if let Some((_, collapsed)) = parent_group.as_ref() {
                     spans.push(Span::styled(
-                        if *collapsed { "\u{25b8}" } else { "\u{25be}" },
+                        fold_glyph(app.sidebar_fold_glyphs, Some(*collapsed)),
                         Style::default().fg(color_picker.unwrap_or(p.accent)),
                     ));
                     spans.push(Span::raw(" "));
