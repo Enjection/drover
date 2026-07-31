@@ -1,6 +1,7 @@
 // pub(crate) so the row-equivalence test can resolve the same tokens from
 // server state and from API-derived state and compare them. Phase 2 of the
 // federation plan calls this out as the visibility refactor it needs.
+pub(crate) mod grouping;
 pub(crate) mod tokens;
 
 use ratatui::{
@@ -11,6 +12,7 @@ use ratatui::{
     Frame,
 };
 
+use self::grouping::{group_entries, GroupMember, GroupedEntry};
 use self::tokens::{ResolvedToken, ResolvedTokenKind, SpaceTokenContext};
 use super::scrollbar::{render_scrollbar, should_show_scrollbar};
 use super::status::{agent_icon, state_dot, state_label, state_label_color};
@@ -350,84 +352,57 @@ pub(crate) fn workspace_list_entries_expanded(app: &AppState) -> Vec<WorkspaceLi
 }
 
 fn workspace_list_entries_inner(app: &AppState, force_expanded: bool) -> Vec<WorkspaceListEntry> {
-    let mut members_by_key = std::collections::HashMap::<String, Vec<usize>>::new();
-    for (ws_idx, ws) in app.workspaces.iter().enumerate() {
-        if let Some(space) = ws.worktree_space() {
-            members_by_key
-                .entry(space.key.clone())
-                .or_default()
-                .push(ws_idx);
-        }
-    }
-    let grouped_keys = members_by_key
+    // Which workspaces nest under which is shared policy — the client's
+    // federated tree must answer it identically, or the same session would
+    // group differently depending on who drew the sidebar.
+    let members: Vec<GroupMember<'_>> = app
+        .workspaces
         .iter()
-        .filter(|(_, members)| {
-            members.len() >= 2
-                && members.iter().any(|idx| {
-                    app.workspaces
-                        .get(*idx)
-                        .and_then(|ws| ws.worktree_space())
-                        .is_some_and(|space| !space.is_linked_worktree)
-                })
+        .map(|ws| {
+            let space = ws.worktree_space();
+            GroupMember {
+                repo_key: space.map(|space| space.key.as_str()),
+                is_linked_worktree: space.is_some_and(|space| space.is_linked_worktree),
+            }
         })
-        .map(|(key, _)| key.clone())
-        .collect::<std::collections::HashSet<_>>();
+        .collect();
 
     let visible_group_idx = if matches!(app.mode, Mode::Navigate) {
         Some(app.selected)
     } else {
         app.active
     };
-    let active_group = visible_group_idx.and_then(|idx| {
-        app.workspaces
-            .get(idx)
-            .and_then(|ws| ws.worktree_space())
-            .map(|space| space.key.clone())
-    });
 
-    let mut emitted_groups = std::collections::HashSet::<String>::new();
     let mut entries = Vec::new();
-    for (ws_idx, ws) in app.workspaces.iter().enumerate() {
-        let Some(space) = ws
-            .worktree_space()
-            .filter(|space| grouped_keys.contains(&space.key))
-        else {
-            entries.push(WorkspaceListEntry::Workspace {
-                ws_idx,
-                indented: false,
-            });
-            continue;
+    for entry in group_entries(&members) {
+        let (parent_idx, children) = match entry {
+            GroupedEntry::Flat(ws_idx) => {
+                entries.push(WorkspaceListEntry::Workspace {
+                    ws_idx,
+                    indented: false,
+                });
+                continue;
+            }
+            GroupedEntry::Group { parent, children } => (parent, children),
         };
 
-        if !emitted_groups.insert(space.key.clone()) {
-            continue;
-        }
-
-        let Some(members) = members_by_key.get(&space.key) else {
-            continue;
-        };
-        let Some(parent_idx) = members.iter().copied().find(|idx| {
-            app.workspaces
-                .get(*idx)
-                .and_then(|member| member.worktree_space())
-                .is_some_and(|member_space| !member_space.is_linked_worktree)
-        }) else {
-            entries.push(WorkspaceListEntry::Workspace {
-                ws_idx,
-                indented: false,
-            });
-            continue;
-        };
-        let collapsed = !force_expanded && app.collapsed_space_keys.contains(&space.key);
         entries.push(WorkspaceListEntry::Workspace {
             ws_idx: parent_idx,
             indented: false,
         });
 
+        let collapsed = !force_expanded
+            && members
+                .get(parent_idx)
+                .and_then(|member| member.repo_key)
+                .is_some_and(|key| app.collapsed_space_keys.contains(key));
+
         if collapsed {
-            if let Some(active_idx) = visible_group_idx
-                .filter(|idx| *idx != parent_idx)
-                .filter(|_| active_group.as_deref() == Some(space.key.as_str()))
+            // A collapsed group still shows where the user is. Hiding the row
+            // they are standing on would make the selection invisible rather
+            // than merely nested.
+            if let Some(active_idx) =
+                visible_group_idx.filter(|idx| children.contains(idx) && *idx != parent_idx)
             {
                 entries.push(WorkspaceListEntry::Workspace {
                     ws_idx: active_idx,
@@ -435,12 +410,9 @@ fn workspace_list_entries_inner(app: &AppState, force_expanded: bool) -> Vec<Wor
                 });
             }
         } else {
-            for member_idx in members {
-                if *member_idx == parent_idx {
-                    continue;
-                }
+            for member_idx in children {
                 entries.push(WorkspaceListEntry::Workspace {
-                    ws_idx: *member_idx,
+                    ws_idx: member_idx,
                     indented: true,
                 });
             }
@@ -1206,7 +1178,7 @@ fn render_workspace_list(
                     spans.extend(stripe("  "));
                 } else if let Some((_, collapsed)) = parent_group.as_ref() {
                     spans.push(Span::styled(
-                        if *collapsed { "▸" } else { "▾" },
+                        if *collapsed { "\u{25b8}" } else { "\u{25be}" },
                         Style::default().fg(color_picker.unwrap_or(p.accent)),
                     ));
                     spans.push(Span::raw(" "));
