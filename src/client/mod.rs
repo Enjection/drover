@@ -1794,6 +1794,23 @@ async fn run_client_loop(
                 if let Err(e) = write_to_server(&mut write_stream, &msg) {
                     return Err(ClientError::ConnectionLost(e));
                 }
+                // Self-drawn chrome owns the sidebar's width, so the server
+                // cannot work out the new pane area on its own — it only ever
+                // hears the whole terminal. Without this the client composes
+                // against the old size while the server keeps sizing panes to
+                // the pane area reported at startup, and every resize leaves
+                // the two disagreeing.
+                if let Some(chrome) = state.chrome.as_mut() {
+                    chrome.resize(new_cols, new_rows);
+                    let pane = chrome.pane_area();
+                    let geometry = ClientMessage::ChromeGeometry {
+                        cols: pane.width,
+                        rows: pane.height,
+                    };
+                    if let Err(e) = write_to_server(&mut write_stream, &geometry) {
+                        return Err(ClientError::ConnectionLost(e));
+                    }
+                }
             }
             ClientLoopEvent::ServerMessage(msg) => match msg {
                 // The thin client lets the server resolve the cursor for it, so

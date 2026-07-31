@@ -63,6 +63,12 @@ pub struct ClientChrome {
     palette: crate::app::state::Palette,
     spaces: crate::config::SpacesSidebarConfig,
     fold_glyphs: crate::config::FoldGlyphsConfig,
+    /// The width from configuration, kept apart from the width in use.
+    ///
+    /// Clamping in place would make narrowing permanent: the sidebar would
+    /// shrink to fit a small terminal and never grow back when it was widened
+    /// again, because there would be nothing left saying how wide it should be.
+    configured_width: u16,
     sidebar_width: u16,
     terminal: (u16, u16),
 }
@@ -129,6 +135,7 @@ impl ClientChrome {
             palette,
             spaces,
             fold_glyphs,
+            configured_width: sidebar_width,
             sidebar_width: sidebar_width.min(terminal.0),
             terminal,
         })
@@ -142,7 +149,7 @@ impl ClientChrome {
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.terminal = (cols, rows);
-        self.sidebar_width = self.sidebar_width.min(cols);
+        self.sidebar_width = self.configured_width.min(cols);
     }
 
     pub fn rows(&self) -> Vec<TreeRow> {
@@ -277,6 +284,54 @@ mod tests {
         let sidebar = 40u16.min(cols);
         assert_eq!(sidebar, 10);
         assert_eq!(cols.saturating_sub(sidebar), 0);
+    }
+
+    fn chrome_for_resize() -> ClientChrome {
+        ClientChrome::connect(
+            &[PeerSpec {
+                handle: "local".into(),
+                api_socket: "/nonexistent/a.sock".into(),
+                origin: ServerOrigin::local(None),
+            }],
+            crate::app::state::Palette::catppuccin(),
+            crate::config::SpacesSidebarConfig::default(),
+            crate::config::FoldGlyphsConfig::default(),
+            26,
+            (100, 30),
+        )
+        .expect("connect")
+    }
+
+    /// Regression. Narrowing clamped the sidebar in place, so widening again
+    /// left it stuck at whatever the smallest terminal had been — the
+    /// configured width was gone and nothing could restore it.
+    #[test]
+    fn a_sidebar_narrowed_by_a_small_terminal_grows_back() {
+        let mut chrome = chrome_for_resize();
+        assert_eq!(chrome.pane_area().x, 26);
+
+        chrome.resize(20, 30);
+        assert_eq!(chrome.pane_area().x, 20, "clamped to the narrow terminal");
+
+        chrome.resize(100, 30);
+        assert_eq!(
+            chrome.pane_area().x,
+            26,
+            "the configured width comes back once there is room"
+        );
+    }
+
+    /// Whatever the size, the sidebar and pane exactly cover the terminal —
+    /// a lost column shows as a permanent blank stripe.
+    #[test]
+    fn every_resize_leaves_the_sidebar_and_pane_covering_the_terminal() {
+        let mut chrome = chrome_for_resize();
+        for (cols, rows) in [(100u16, 30u16), (20, 10), (80, 24), (10, 5), (120, 40)] {
+            chrome.resize(cols, rows);
+            let pane = chrome.pane_area();
+            assert_eq!(pane.x + pane.width, cols, "columns lost at {cols}x{rows}");
+            assert_eq!(pane.height, rows);
+        }
     }
 
     /// A peer that cannot be reached must not stop the sidebar existing. One
