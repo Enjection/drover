@@ -921,6 +921,15 @@ pub struct ExperimentalConfig {
     /// source when prefix mode exits. macOS only; a no-op elsewhere and a
     /// best-effort no-op if the switch fails. Default: false.
     pub switch_ascii_input_source_in_prefix: bool,
+    /// Draw the sidebar in the client instead of receiving it from the server.
+    ///
+    /// The client tracks the session over the JSON API, renders its own chrome,
+    /// tells the server how much room that leaves, and composes the pane
+    /// content the server sends back. Sidebar navigation then costs no round
+    /// trip, which is what makes `--remote` chrome feel local.
+    ///
+    /// Default: false. Off, the client behaves exactly as before.
+    pub client_chrome: bool,
 }
 
 impl Default for KeysConfig {

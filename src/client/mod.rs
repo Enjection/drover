@@ -14,6 +14,7 @@
 
 pub(crate) mod api_chrome;
 pub(crate) mod arbitration;
+pub(crate) mod client_chrome;
 pub(crate) mod compositor;
 pub(crate) mod cursor;
 pub(crate) mod drag;
@@ -77,6 +78,19 @@ struct ClientLoopConfig {
     mouse_capture_active: bool,
     #[cfg(unix)]
     remote_image_paste_key: Option<(crossterm::event::KeyCode, crossterm::event::KeyModifiers)>,
+    /// Draw the sidebar here rather than receiving it from the server.
+    /// `experimental.client_chrome`, off by default.
+    client_chrome: bool,
+    /// Palette and token config the client draws its own chrome with. Only
+    /// read when `client_chrome` is on.
+    chrome_appearance: Option<Box<ChromeAppearance>>,
+}
+
+/// Client-side presentation inputs for self-drawn chrome.
+struct ChromeAppearance {
+    palette: crate::app::state::Palette,
+    spaces: crate::config::SpacesSidebarConfig,
+    sidebar_width: u16,
 }
 
 /// State tracking for the thin client.
@@ -107,6 +121,9 @@ struct ClientState {
     repaint_pending: bool,
     /// Whether this client draws the cursor into frame cells instead of using the host cursor.
     draw_host_cursor: bool,
+    /// Self-drawn chrome, when `experimental.client_chrome` is on and the API
+    /// socket was reachable. `None` means the server draws chrome as always.
+    chrome: Option<Box<client_chrome::ClientChrome>>,
 }
 
 #[derive(Debug, Default)]
@@ -1180,6 +1197,17 @@ fn run_client_with_mode(
         mouse_capture_active: mouse_capture,
         #[cfg(unix)]
         remote_image_paste_key,
+        client_chrome: loaded_config.config.experimental.client_chrome && !direct_attach_requested,
+        chrome_appearance: loaded_config.config.experimental.client_chrome.then(|| {
+            Box::new(ChromeAppearance {
+                palette: crate::app::state::Palette::catppuccin(),
+                spaces: loaded_config.config.ui.sidebar.spaces.clone(),
+                sidebar_width: loaded_config.config.ui.sidebar_width.clamp(
+                    loaded_config.config.ui.sidebar_min_width,
+                    loaded_config.config.ui.sidebar_max_width,
+                ),
+            })
+        }),
     };
 
     let socket_path = client_socket_path();
@@ -1347,7 +1375,28 @@ async fn run_client_loop(
         redraw_on_focus_gained: config.redraw_on_focus_gained,
         repaint_pending: false,
         draw_host_cursor,
+        chrome: None,
     };
+
+    // Self-drawn chrome is best-effort: if the API socket is unreachable the
+    // client falls back to server-drawn chrome rather than refusing to start.
+    // An experimental flag should not be able to make herdr unusable.
+    if config.client_chrome {
+        if let Some(appearance) = config.chrome_appearance {
+            match client_chrome::ClientChrome::connect(
+                crate::api::socket_path(),
+                appearance.palette,
+                appearance.spaces,
+                appearance.sidebar_width,
+                (cols, rows),
+            ) {
+                Ok(chrome) => state.chrome = Some(Box::new(chrome)),
+                Err(err) => {
+                    warn!(err = %err, "client chrome unavailable; using server chrome");
+                }
+            }
+        }
+    }
     debug!(?negotiated_encoding, "client render encoding active");
     let host_mouse_capture_active = Arc::new(AtomicBool::new(state.mouse_capture_active));
 
@@ -1406,6 +1455,32 @@ async fn run_client_loop(
     write_stream
         .set_nonblocking(false)
         .map_err(ClientError::ConnectionFailed)?;
+
+    // Tell the server how much room self-drawn chrome leaves, which is also how
+    // it learns to stop sending its own. Failing here drops back to
+    // server-drawn chrome rather than leaving the two disagreeing about who
+    // draws what.
+    if let Some(chrome) = state.chrome.as_ref() {
+        let pane = chrome.pane_area();
+        match write_to_server(
+            &mut write_stream,
+            &ClientMessage::ChromeGeometry {
+                cols: pane.width,
+                rows: pane.height,
+            },
+        ) {
+            Ok(()) => info!(
+                sidebar = pane.x,
+                pane_cols = pane.width,
+                pane_rows = pane.height,
+                "drawing chrome client-side"
+            ),
+            Err(err) => {
+                warn!(err = %err, "could not report chrome geometry; using server chrome");
+                state.chrome = None;
+            }
+        }
+    }
 
     // This (foreground) client owns the prefix ASCII input-source switch; a no-op on non-macOS.
     use crate::platform::PrefixInputSource;
@@ -1559,6 +1634,17 @@ async fn run_client_loop(
                 // client asked, and this one simply did not.
                 ServerMessage::PaneCursor { .. } => {}
                 ServerMessage::Frame(frame_data) => {
+                    // With self-drawn chrome the server sends pane content
+                    // only, so the sidebar is drawn here and the pane laid over
+                    // it before anything reaches the blit encoder — which still
+                    // sees one full-terminal frame, exactly as before.
+                    let frame_data = match state.chrome.as_mut() {
+                        Some(chrome) => {
+                            let _ = chrome.poll(Duration::from_millis(2));
+                            chrome.compose_frame(&frame_data)
+                        }
+                        None => frame_data,
+                    };
                     let frame_data = if state.draw_host_cursor {
                         render_ansi::frame_with_drawn_cursor(frame_data)
                     } else {

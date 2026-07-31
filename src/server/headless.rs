@@ -2957,15 +2957,22 @@ impl HeadlessServer {
                 cols,
                 rows,
             } => {
-                // Recorded, not yet acted on. Panes are still sized from
-                // server-derived chrome; this is the channel that will replace
-                // that, and landing it separately keeps the wire addition apart
-                // from a change in how panes are sized.
+                let known = self.clients.contains_key(&client_id);
                 if let Some(client) = self.clients.get_mut(&client_id) {
                     client.reported_pane_area = Some((cols, rows));
                     debug!(client_id, cols, rows, "client reported pane geometry");
                 }
-                false
+                if !known {
+                    return false;
+                }
+                // Resize now rather than waiting for the next natural resize:
+                // until this runs, panes are still sized from server-derived
+                // chrome and frames still carry it, so the client would draw
+                // its sidebar over ours. Returning true pushes a fresh frame so
+                // the switch is visible immediately instead of at the next
+                // keystroke.
+                self.resize_shared_runtime_to_effective_size();
+                true
             }
             ServerEvent::ClientDetach { client_id } => {
                 info!(client_id, "client detached");
@@ -5653,7 +5660,7 @@ next_tab = ""
 
         // Now the client says it draws its own chrome.
         assert!(
-            !server.handle_server_event(ServerEvent::ClientChromeGeometry {
+            server.handle_server_event(ServerEvent::ClientChromeGeometry {
                 client_id: 1,
                 cols: 61,
                 rows: 27,
@@ -5715,7 +5722,7 @@ next_tab = ""
         // Chosen so both axes differ from what the server would derive on its
         // own: a value that coincidentally matched would only half-test this.
         assert!(
-            !server.handle_server_event(ServerEvent::ClientChromeGeometry {
+            server.handle_server_event(ServerEvent::ClientChromeGeometry {
                 client_id: 1,
                 cols: 61,
                 rows: 27,
