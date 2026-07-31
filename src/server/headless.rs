@@ -929,6 +929,23 @@ impl HeadlessServer {
         stamp
     }
 
+    /// The pane area every self-drawing client can display.
+    ///
+    /// The smallest reported area rather than the foreground client's, which is
+    /// tmux's rule and for the same reason: a pane sized to the largest client
+    /// is one every smaller client can only see part of. Sizing to the smallest
+    /// costs the roomy clients some blank margin, which is recoverable; the
+    /// other way round loses content, which is not.
+    ///
+    /// `None` when no client draws its own chrome, leaving the existing
+    /// most-recently-active policy to size panes as before.
+    fn smallest_reported_pane_area(&self) -> Option<(u16, u16)> {
+        self.clients
+            .values()
+            .filter_map(|client| client.reported_pane_area)
+            .reduce(|(a_cols, a_rows), (b_cols, b_rows)| (a_cols.min(b_cols), a_rows.min(b_rows)))
+    }
+
     fn resize_shared_runtime_to_effective_size(&mut self) {
         self.resize_shared_runtime_to_effective_size_with_pending_agent_resumes(true);
     }
@@ -951,7 +968,7 @@ impl HeadlessServer {
             return;
         };
         let (cols, rows) = self.effective_size;
-        let reported_pane_area = client.reported_pane_area;
+        let reported_pane_area = self.smallest_reported_pane_area();
         // Copied out so the borrow ends here: recording the corrected area
         // below needs `self.clients` mutably.
         let client_cell_size = client.cell_size;
@@ -5735,6 +5752,91 @@ next_tab = ""
             (area.width, area.height),
             (61, 27),
             "the pane must be the size the client said it had room for"
+        );
+    }
+
+    /// With several self-drawing clients attached, panes are sized to the
+    /// smallest, the way tmux does it: a pane sized to the largest is one the
+    /// smaller clients can only see part of. Blank margin is recoverable, lost
+    /// content is not.
+    #[test]
+    fn panes_are_sized_to_the_smallest_self_drawing_client() {
+        let mut server = test_headless_server();
+        server
+            .app
+            .state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("test"));
+        attach_app_client(&mut server, 1, 120, 40);
+        attach_app_client(&mut server, 2, 120, 40);
+
+        // Neither client is smaller on both axes, so a policy that just picked
+        // one of them would fail this rather than pass by luck.
+        assert!(
+            server.handle_server_event(ServerEvent::ClientChromeGeometry {
+                client_id: 1,
+                cols: 80,
+                rows: 20,
+            })
+        );
+        assert!(
+            server.handle_server_event(ServerEvent::ClientChromeGeometry {
+                client_id: 2,
+                cols: 60,
+                rows: 35,
+            })
+        );
+        server.resize_shared_runtime_to_effective_size();
+
+        let area = server.app.state.view.terminal_area;
+        assert_eq!(
+            (area.width, area.height),
+            (60, 20),
+            "each axis takes the smaller of the two, not one client's pair"
+        );
+    }
+
+    /// A client that goes away stops constraining the others, or closing a
+    /// small window would leave every remaining client cramped forever.
+    #[test]
+    fn a_departed_client_no_longer_holds_the_panes_small() {
+        let mut server = test_headless_server();
+        server
+            .app
+            .state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("test"));
+        attach_app_client(&mut server, 1, 120, 40);
+        attach_app_client(&mut server, 2, 120, 40);
+        server.handle_server_event(ServerEvent::ClientChromeGeometry {
+            client_id: 1,
+            cols: 80,
+            rows: 30,
+        });
+        server.handle_server_event(ServerEvent::ClientChromeGeometry {
+            client_id: 2,
+            cols: 40,
+            rows: 10,
+        });
+        server.resize_shared_runtime_to_effective_size();
+        assert_eq!(
+            (
+                server.app.state.view.terminal_area.width,
+                server.app.state.view.terminal_area.height
+            ),
+            (40, 10)
+        );
+
+        // Through the real disconnect path: removing the entry by hand leaves
+        // `foreground_client_id` pointing at a client that is gone, and the
+        // resize then returns early rather than doing anything.
+        server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 2 });
+        server.resize_shared_runtime_to_effective_size();
+        let area = server.app.state.view.terminal_area;
+        assert_eq!(
+            (area.width, area.height),
+            (80, 30),
+            "the remaining client gets its own size back"
         );
     }
 
