@@ -739,6 +739,7 @@ fn worktree_request_and_response_round_trip() {
                 tokens: HashMap::new(),
                 agent_session: None,
                 scroll: None,
+                state_change_seq: None,
                 revision: 0,
             },
             worktree: WorktreeInfo {
@@ -1156,6 +1157,7 @@ fn create_response_round_trips_with_root_pane() {
                 tokens: HashMap::new(),
                 agent_session: None,
                 scroll: None,
+                state_change_seq: Some(7),
                 revision: 0,
             },
         },
@@ -1163,6 +1165,7 @@ fn create_response_round_trips_with_root_pane() {
 
     let json = serde_json::to_string(&response).unwrap();
     assert!(json.contains("\"type\":\"tab_created\""));
+    assert!(json.contains("\"state_change_seq\":7"));
     assert!(json.contains("\"root_pane\""));
     let restored: SuccessResponse = serde_json::from_str(&json).unwrap();
     assert_eq!(restored, response);

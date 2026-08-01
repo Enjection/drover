@@ -880,6 +880,7 @@ mod tests {
             tokens: HashMap::new(),
             agent_session: None,
             scroll: None,
+            state_change_seq: None,
             revision: 0,
         }
     }

@@ -278,6 +278,7 @@ fn projected_terminal(id: TerminalId, pane: &PaneInfo) -> TerminalState {
         AgentStatus::Unknown => AgentState::Unknown,
     };
     terminal.terminal_title = pane.terminal_title.clone();
+    terminal.last_agent_state_change_seq = pane.state_change_seq;
     terminal.revision = pane.revision;
     terminal.metadata_tokens.patch(
         pane.tokens
@@ -351,6 +352,7 @@ mod tests {
             "terminal_title_stripped": "cargo test",
             "display_agent": "Codex",
             "agent_status": "working",
+            "state_change_seq": 17,
             "state_labels": {"working": "coding"},
             "tokens": {"model": "gpt"},
             "revision": 9
@@ -400,6 +402,7 @@ mod tests {
         assert_eq!(terminal.cwd, std::path::PathBuf::from("/repo/projected"));
         assert_eq!(terminal.manual_label.as_deref(), Some("compiler"));
         assert_eq!(terminal.terminal_title.as_deref(), Some("cargo test"));
+        assert_eq!(terminal.last_agent_state_change_seq, Some(17));
         assert_eq!(terminal.revision, 9);
         assert_eq!(
             terminal.effective_presentation().title.as_deref(),

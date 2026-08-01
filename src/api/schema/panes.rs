@@ -424,6 +424,12 @@ pub struct PaneInfo {
     pub agent_session: Option<AgentSessionInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll: Option<PaneScrollInfo>,
+    /// Monotonic sequence of the last observed agent-state transition.
+    ///
+    /// Absent means no transition has been observed; it is distinct from
+    /// sequence zero and must remain so in projected clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_change_seq: Option<u64>,
     pub revision: u64,
 }
 
