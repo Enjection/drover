@@ -14,7 +14,16 @@ pub(crate) enum ClientRenderState {
     /// Semantic clients compare full frame data and skip identical frames.
     Semantic { last_frame: Option<FrameData> },
     /// Delta clients keep the same baseline but are sent only what changed.
-    SemanticDelta { last_frame: Option<FrameData> },
+    SemanticDelta {
+        last_frame: Option<FrameData>,
+        /// Input arrived and has not been answered yet.
+        ///
+        /// Kept apart from the baseline on purpose. A semantic client has only
+        /// one lever — forget the last frame — so "answer this keypress" and
+        /// "send the whole grid" are the same action for it. Here they are not,
+        /// and conflating them makes a held key repaint the screen per repeat.
+        owed_after_input: bool,
+    },
     /// Terminal-ANSI clients keep a terminal diff encoder and sequence number.
     TerminalAnsi {
         blit_encoder: BlitEncoder,
@@ -27,7 +36,10 @@ impl ClientRenderState {
     pub(crate) fn new(render_encoding: RenderEncoding) -> Self {
         match render_encoding {
             RenderEncoding::SemanticFrame => Self::Semantic { last_frame: None },
-            RenderEncoding::SemanticDelta => Self::SemanticDelta { last_frame: None },
+            RenderEncoding::SemanticDelta => Self::SemanticDelta {
+                last_frame: None,
+                owed_after_input: false,
+            },
             RenderEncoding::TerminalAnsi => Self::TerminalAnsi {
                 blit_encoder: BlitEncoder::new(),
                 seq: 0,
@@ -38,8 +50,13 @@ impl ClientRenderState {
 
     pub(crate) fn reset_baseline(&mut self) {
         match self {
-            Self::Semantic { last_frame } | Self::SemanticDelta { last_frame } => {
-                *last_frame = None
+            Self::Semantic { last_frame } => *last_frame = None,
+            Self::SemanticDelta {
+                last_frame,
+                owed_after_input,
+            } => {
+                *last_frame = None;
+                *owed_after_input = false;
             }
             Self::TerminalAnsi {
                 blit_encoder,
@@ -54,7 +71,7 @@ impl ClientRenderState {
 
     pub(crate) fn request_repaint(&mut self) {
         match self {
-            Self::Semantic { last_frame } | Self::SemanticDelta { last_frame } => {
+            Self::Semantic { last_frame } | Self::SemanticDelta { last_frame, .. } => {
                 *last_frame = None
             }
             Self::TerminalAnsi {
@@ -65,9 +82,12 @@ impl ClientRenderState {
 
     pub(crate) fn reset_semantic_input_baseline(&mut self) {
         match self {
-            Self::Semantic { last_frame } | Self::SemanticDelta { last_frame } => {
-                *last_frame = None
-            }
+            Self::Semantic { last_frame } => *last_frame = None,
+            // The baseline stays. Only the obligation to answer is recorded,
+            // so the answer costs a delta rather than a redraw.
+            Self::SemanticDelta {
+                owed_after_input, ..
+            } => *owed_after_input = true,
             Self::TerminalAnsi { .. } => {}
         }
     }
@@ -84,8 +104,11 @@ impl ClientRenderState {
                     message: ServerMessage::Frame(frame),
                 })
             }
-            Self::SemanticDelta { last_frame } => {
-                if last_frame.as_ref() == Some(&frame) {
+            Self::SemanticDelta {
+                last_frame,
+                owed_after_input,
+            } => {
+                if !*owed_after_input && last_frame.as_ref() == Some(&frame) {
                     crate::render_prof::event("prepare_frame.delta.skip_current");
                     return None;
                 }
@@ -155,7 +178,7 @@ impl ClientRenderState {
 
     pub(crate) fn last_frame(&self) -> Option<&FrameData> {
         match self {
-            Self::Semantic { last_frame } | Self::SemanticDelta { last_frame } => {
+            Self::Semantic { last_frame } | Self::SemanticDelta { last_frame, .. } => {
                 last_frame.as_ref()
             }
             Self::TerminalAnsi { blit_encoder, .. } => blit_encoder.last_frame(),
@@ -165,13 +188,25 @@ impl ClientRenderState {
     pub(crate) fn commit_sent_frame(&mut self, prepared: PreparedRender) {
         match (self, prepared) {
             (
-                Self::Semantic { last_frame } | Self::SemanticDelta { last_frame },
+                Self::Semantic { last_frame },
                 PreparedRender::Semantic {
                     message: ServerMessage::Frame(frame),
                 },
             ) => *last_frame = Some(frame),
-            (Self::SemanticDelta { last_frame }, PreparedRender::SemanticDelta { frame, .. }) => {
-                *last_frame = Some(frame)
+            // Either shape discharges the obligation: what input is owed is an
+            // answer, not a particular encoding of one.
+            (
+                Self::SemanticDelta {
+                    last_frame,
+                    owed_after_input,
+                },
+                PreparedRender::Semantic {
+                    message: ServerMessage::Frame(frame),
+                }
+                | PreparedRender::SemanticDelta { frame, .. },
+            ) => {
+                *last_frame = Some(frame);
+                *owed_after_input = false;
             }
             (
                 Self::TerminalAnsi {
@@ -722,6 +757,74 @@ mod delta_stream_tests {
             crate::protocol::frame_delta::apply(&base, delta),
             Some(arrived),
             "the delta must describe the frame the client actually has"
+        );
+    }
+
+    /// Input must not cost a whole frame.
+    ///
+    /// Semantic clients have their baseline cleared after input so one frame
+    /// goes out even when it compares equal. Doing that to a delta client
+    /// throws away the very thing that makes it cheap, and on the one path
+    /// where cheapness is felt most: a held key repeats, every repeat sends
+    /// the whole grid, the render slot fills, and the screen stops moving
+    /// until the key comes up. The ANSI encoder learned this already.
+    #[test]
+    fn input_does_not_force_a_whole_frame() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticDelta);
+        let base = frame(200, 50, "a");
+        let prepared = state.prepare_frame(base.clone()).expect("first frame");
+        state.commit_sent_frame(prepared);
+
+        state.reset_semantic_input_baseline();
+
+        let mut next = base.clone();
+        next.cells[7] = cell("Z");
+        let prepared = state.prepare_frame(next).expect("a frame after input");
+        assert!(
+            matches!(prepared.message(), ServerMessage::FrameDelta(_)),
+            "a keypress must still cost a delta, not a redraw"
+        );
+    }
+
+    /// The reason that reset exists: the client has to hear something back
+    /// after input even when the screen did not change, or a keystroke that
+    /// changes nothing looks like a keystroke that was dropped.
+    #[test]
+    fn input_still_sends_a_frame_that_compares_equal() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticDelta);
+        let base = frame(20, 6, "a");
+        let prepared = state.prepare_frame(base.clone()).expect("first frame");
+        state.commit_sent_frame(prepared);
+
+        assert!(
+            state.prepare_frame(base.clone()).is_none(),
+            "an unchanged frame is skipped when no input is waiting on it"
+        );
+
+        state.reset_semantic_input_baseline();
+        assert!(
+            state.prepare_frame(base).is_some(),
+            "after input, an unchanged frame must still be answered"
+        );
+    }
+
+    /// A render can be dropped before it is sent, and the answer input is
+    /// waiting on must not be dropped with it.
+    #[test]
+    fn a_dropped_post_input_render_is_retried() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticDelta);
+        let base = frame(20, 6, "a");
+        let prepared = state.prepare_frame(base.clone()).expect("first frame");
+        state.commit_sent_frame(prepared);
+
+        state.reset_semantic_input_baseline();
+        let _dropped = state
+            .prepare_frame(base.clone())
+            .expect("a frame after input");
+
+        assert!(
+            state.prepare_frame(base).is_some(),
+            "the post-input frame was never sent, so it is still owed"
         );
     }
 
