@@ -264,6 +264,25 @@ impl ClientChrome {
             })
     }
 
+    /// Whether this chunk is the prefix key, which chrome always owns.
+    ///
+    /// Keys carry no coordinates, so the position rule that keeps pointer input
+    /// on client-drawn chrome cannot help them. In `Terminal` mode every byte
+    /// goes to the focused pane's server, so the prefix never reached the
+    /// client at all: keyboard chrome navigation was unavailable, and on a
+    /// remote the prefix drove *that* server's own hidden sidebar — which is
+    /// why focus could go out to a remote and not come back.
+    ///
+    /// Only a chunk that is exactly the prefix qualifies. A pane receiving a
+    /// burst that happens to contain the byte keeps it.
+    #[cfg(unix)]
+    fn is_chrome_prefix(&self, events: &[crate::raw_input::RawInputEvent]) -> bool {
+        let [crate::raw_input::RawInputEvent::Key(key)] = events else {
+            return false;
+        };
+        self.state().is_prefix_key(*key)
+    }
+
     #[cfg(unix)]
     pub(crate) fn route_host_input(&mut self, data: Vec<u8>) -> super::input_routing::RoutedInput {
         let mode = self.state().mode;
@@ -273,7 +292,7 @@ impl ClientChrome {
         // mode. Checked before the mode router so entering a chrome mode is
         // never a precondition for the chrome responding to the mouse.
         let events = crate::raw_input::parse_raw_input_bytes_sync(&data);
-        if self.all_events_land_on_chrome(&events) {
+        if self.all_events_land_on_chrome(&events) || self.is_chrome_prefix(&events) {
             return super::input_routing::RoutedInput::Client(events);
         }
 
@@ -1002,6 +1021,240 @@ mod tests {
 
     /// Two unreachable peers still produce two sections, each named — the
     /// federated shape does not depend on anything being up.
+    /// The prefix key belongs to whoever draws the chrome.
+    ///
+    /// Keys have no coordinates, so the position rule that keeps pointer input
+    /// on client chrome cannot cover them. In `Terminal` mode every byte went
+    /// to the focused pane's server, so the client never saw the prefix:
+    /// keyboard navigation of its own sidebar was impossible, and on a remote
+    /// the prefix drove that server's hidden sidebar instead — focus could go
+    /// out to a remote and never come back.
+    #[cfg(unix)]
+    #[test]
+    fn the_prefix_key_reaches_the_client_even_while_a_pane_is_focused() {
+        use super::super::input_routing::RoutedInput;
+
+        let mut chrome = chrome_with_state(interaction_state(), (120, 40));
+        chrome.state_mut().mode = crate::app::Mode::Terminal;
+        chrome.compute_view();
+
+        // The default prefix is ctrl-b, which arrives as 0x02.
+        assert_eq!(
+            chrome.state().prefix_code,
+            crossterm::event::KeyCode::Char('b')
+        );
+        assert!(
+            matches!(chrome.route_host_input(vec![0x02]), RoutedInput::Client(_)),
+            "the prefix must be handled by the client that draws the chrome"
+        );
+
+        // An ordinary keystroke still belongs to the focused pane.
+        let ordinary = chrome.route_host_input(b"x".to_vec());
+        assert!(
+            matches!(
+                ordinary,
+                RoutedInput::Forward { .. } | RoutedInput::Refused { .. }
+            ),
+            "a plain key must still reach the pane"
+        );
+    }
+
+    /// A left click on a space must work on its own.
+    ///
+    /// Reported as "broken in a strange way — if I right click first it works".
+    /// Driven through `connect_interactive`, which is what production uses:
+    /// the other constructor leaves `input_app` unset and drops every
+    /// `MouseAction` on the floor, so a test built on it proves nothing about
+    /// what a real client does.
+    #[cfg(unix)]
+    #[test]
+    fn a_left_click_selects_a_space_without_a_right_click_first() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut chrome = ClientChrome::connect_interactive(
+            &[PeerSpec {
+                handle: "home".into(),
+                api_socket: "/nonexistent/a.sock".into(),
+                origin: ServerOrigin::local(None),
+            }],
+            Box::new(app),
+            (120, 40),
+        )
+        .expect("an unreachable peer is not an error");
+
+        // The projection owns the workspace list, so seed the server's model
+        // rather than the state: `rebuild_projection` clears whatever is there.
+        let model = &mut chrome.federation.server_mut("home").unwrap().model;
+        let ws = |id: &str| {
+            serde_json::json!({
+                "workspace_id": id, "number": 1, "label": id, "focused": id == "one",
+                "pane_count": 1, "tab_count": 1, "active_tab_id": format!("{id}:t"),
+                "agent_status": "unknown"
+            })
+        };
+        let tab = |id: &str| {
+            serde_json::json!({
+                "tab_id": format!("{id}:t"), "workspace_id": id, "number": 1,
+                "label": "1", "focused": true, "pane_count": 1, "agent_status": "unknown"
+            })
+        };
+        let pane = |id: &str| {
+            serde_json::json!({
+                "pane_id": format!("{id}-p"), "terminal_id": format!("{id}-t"),
+                "workspace_id": id, "tab_id": format!("{id}:t"), "focused": true,
+                "agent_status": "unknown", "revision": 0
+            })
+        };
+        model.reset_to_snapshot(
+            vec![
+                serde_json::from_value(ws("one")).unwrap(),
+                serde_json::from_value(ws("two")).unwrap(),
+            ],
+            vec![
+                serde_json::from_value(tab("one")).unwrap(),
+                serde_json::from_value(tab("two")).unwrap(),
+            ],
+            vec![
+                serde_json::from_value(pane("one")).unwrap(),
+                serde_json::from_value(pane("two")).unwrap(),
+            ],
+        );
+        chrome.rebuild_projection();
+        chrome.state_mut().mode = crate::app::Mode::Terminal;
+        chrome.compute_view();
+
+        let target = chrome
+            .state()
+            .view
+            .workspace_card_areas
+            .iter()
+            .find(|card| Some(card.ws_idx) != chrome.state().active)
+            .map(|card| (card.ws_idx, card.rect))
+            .expect("a second space to click");
+        let (want_idx, rect) = target;
+        let (col, row) = (rect.x + 1, rect.y);
+
+        fn click(chrome: &mut ClientChrome, col: u16, row: u16, release: bool) -> bool {
+            let seq = format!(
+                "\x1b[<0;{};{}{}",
+                col + 1,
+                row + 1,
+                if release { "m" } else { "M" }
+            );
+            if let crate::client::input_routing::RoutedInput::Client(events) =
+                chrome.route_host_input(seq.into_bytes())
+            {
+                chrome.apply_client_input(events);
+                true
+            } else {
+                false
+            }
+        }
+
+        assert!(
+            click(&mut chrome, col, row, false),
+            "the press must reach the client"
+        );
+
+        // The release is what commits a click, and it must ask to focus the
+        // space under the cursor. Selection itself only moves once the owning
+        // server answers, so asserting on `selected` here would be asserting
+        // that a socket replied — a different thing entirely.
+        let action = chrome.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            column: col,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(
+            matches!(action, Some(crate::app::MouseAction::FocusWorkspace { ws_idx }) if ws_idx == want_idx),
+            "a left click alone must ask to focus the space under the cursor"
+        );
+    }
+
+    /// Focus must be able to come back from a remote, not only go out to one.
+    #[test]
+    fn focus_returns_to_the_local_server_after_visiting_a_remote() {
+        fn seed(model: &mut crate::client::session_model::SessionModel, ws: &str) {
+            let workspace = serde_json::from_value(serde_json::json!({
+                "workspace_id": ws, "number": 1, "label": ws, "focused": true,
+                "pane_count": 1, "tab_count": 1, "active_tab_id": format!("{ws}:t"),
+                "agent_status": "unknown"
+            }))
+            .expect("workspace fixture");
+            let tab = serde_json::from_value(serde_json::json!({
+                "tab_id": format!("{ws}:t"), "workspace_id": ws, "number": 1,
+                "label": "1", "focused": true, "pane_count": 1, "agent_status": "unknown"
+            }))
+            .expect("tab fixture");
+            let pane = serde_json::from_value(serde_json::json!({
+                "pane_id": "1", "terminal_id": format!("{ws}-term"), "workspace_id": ws,
+                "tab_id": format!("{ws}:t"), "focused": true, "agent_status": "unknown",
+                "revision": 0
+            }))
+            .expect("pane fixture");
+            model.reset_to_snapshot(vec![workspace], vec![tab], vec![pane]);
+        }
+
+        let mut chrome = ClientChrome::connect(
+            &[
+                PeerSpec {
+                    handle: "home".into(),
+                    api_socket: "/nonexistent/a.sock".into(),
+                    origin: ServerOrigin::local(None),
+                },
+                PeerSpec {
+                    handle: "box3".into(),
+                    api_socket: "/nonexistent/b.sock".into(),
+                    origin: ServerOrigin::local(None),
+                },
+            ],
+            crate::app::AppState::projected(),
+            (120, 40),
+        )
+        .expect("unreachable peers are not an error");
+
+        seed(
+            &mut chrome.federation.server_mut("home").unwrap().model,
+            "home-ws",
+        );
+        seed(
+            &mut chrome.federation.server_mut("box3").unwrap().model,
+            "box3-ws",
+        );
+        chrome.rebuild_projection();
+        chrome.compute_view();
+        chrome.state_mut().mode = crate::app::Mode::Terminal;
+
+        let index_of = |chrome: &ClientChrome, handle: &str| {
+            chrome.state().workspaces.iter().position(|ws| {
+                crate::client::federation::split(&ws.id).map(|(h, _)| h) == Some(handle)
+            })
+        };
+        let box3 = index_of(&chrome, "box3").expect("box3 workspace projected");
+
+        // Out to the remote.
+        chrome.state_mut().selected = box3;
+        chrome.apply_client_input(Vec::new());
+        assert_eq!(chrome.focused_handle(), "box3", "focus must follow out");
+
+        // And back again — this is the direction that was reported broken.
+        let home_again = index_of(&chrome, "home").expect("home workspace still projected");
+        chrome.state_mut().selected = home_again;
+        chrome.apply_client_input(Vec::new());
+        assert_eq!(
+            chrome.focused_handle(),
+            "home",
+            "focus must come back to the local server"
+        );
+    }
+
     #[test]
     fn several_peers_each_get_a_section_even_when_none_are_reachable() {
         let chrome = ClientChrome::connect(
