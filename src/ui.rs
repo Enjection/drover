@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
@@ -112,6 +114,21 @@ const SPINNERS: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 /// We want ~8 updates/sec so divide by 8.
 pub(super) fn spinner_frame(tick: u32) -> &'static str {
     SPINNERS[(tick as usize / 8) % SPINNERS.len()]
+}
+
+/// How long one spinner frame is held.
+const SPINNER_FRAME_INTERVAL: Duration = Duration::from_millis(125);
+
+/// The tick a spinner should be showing after running for `elapsed`.
+///
+/// A server counts ticks because it renders on a timer anyway. A client that
+/// draws its own chrome has no such timer — it draws when something arrives —
+/// so it derives the tick from the clock instead. Same animation, without
+/// needing to be woken a fixed number of times to get there.
+pub(crate) fn spinner_tick_for(elapsed: Duration) -> u32 {
+    let frames = elapsed.as_millis() / SPINNER_FRAME_INTERVAL.as_millis();
+    // `spinner_frame` divides by 8, so a frame is eight ticks.
+    ((frames as u64).wrapping_mul(8) % u64::from(u32::MAX)) as u32
 }
 
 /// Compute view geometry and reconcile pane sizes.
@@ -701,6 +718,44 @@ fn _build_hints(items: &[(&str, &str)], key_style: Style, dim_style: Style) -> V
 
 #[cfg(test)]
 mod tests {
+    /// A spinner is only a spinner if it moves, and a client that draws its own
+    /// chrome has no render timer to count ticks with.
+    #[test]
+    fn a_spinner_tick_follows_the_clock() {
+        use super::{spinner_frame, spinner_tick_for};
+        use std::time::Duration;
+
+        let first = spinner_frame(spinner_tick_for(Duration::ZERO));
+        assert_eq!(
+            spinner_frame(spinner_tick_for(Duration::from_millis(124))),
+            first,
+            "a frame is held for its whole interval"
+        );
+        assert_ne!(
+            spinner_frame(spinner_tick_for(Duration::from_millis(125))),
+            first,
+            "and moves on at the end of it"
+        );
+
+        // Ten frames in the cycle, so it comes back around.
+        assert_eq!(
+            spinner_frame(spinner_tick_for(Duration::from_millis(125 * 10))),
+            first
+        );
+        assert_ne!(
+            spinner_frame(spinner_tick_for(Duration::from_millis(125 * 4))),
+            spinner_frame(spinner_tick_for(Duration::from_millis(125 * 7))),
+            "distinct points in the cycle look different"
+        );
+
+        // An hour in, it is still animating rather than stuck on one frame.
+        let hour = Duration::from_secs(3600);
+        assert_ne!(
+            spinner_frame(spinner_tick_for(hour)),
+            spinner_frame(spinner_tick_for(hour + Duration::from_millis(125)))
+        );
+    }
+
     use super::keybind_help::keybind_help_groups;
     use super::scrollbar::scrollbar_thumb;
     use super::*;

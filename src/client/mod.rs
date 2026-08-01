@@ -2327,10 +2327,19 @@ async fn run_client_loop(
                 }
             }
             ClientLoopEvent::Timer => {
-                let changed = state
+                let polled = state
                     .chrome
                     .as_mut()
                     .is_some_and(|chrome| chrome.poll(Duration::from_millis(2)).unwrap_or(false));
+                // A spinner has to keep moving while nothing else is happening,
+                // and nothing else is happening is exactly when this timer
+                // fires. Without it the animation stops the moment the pane
+                // goes quiet, which is most of the time an agent is working.
+                let animating = state
+                    .chrome
+                    .as_ref()
+                    .is_some_and(|chrome| chrome.has_working_agent());
+                let changed = polled || animating;
                 if changed {
                     if let Some(frame) = state
                         .chrome

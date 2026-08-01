@@ -70,6 +70,9 @@ pub struct ClientChrome {
     focused_handle: String,
     server_diagnostics: super::per_server::ServerScoped<String>,
     terminal: (u16, u16),
+    /// When this chrome started drawing, so spinner animation can be derived
+    /// from the clock rather than from a tick count nobody here increments.
+    started: std::time::Instant,
 }
 
 impl ClientChrome {
@@ -148,6 +151,7 @@ impl ClientChrome {
             focused_handle,
             server_diagnostics: crate::client::per_server::ServerScoped::default(),
             terminal,
+            started: std::time::Instant::now(),
         };
         chrome.rebuild_projection();
         if chrome.state().active.is_some() {
@@ -528,6 +532,10 @@ impl ClientChrome {
     /// The pane is handed to the renderer rather than painted over its result,
     /// so overlays and dimming — which draw after panes — survive.
     pub fn compose_frame(&mut self, pane: &FrameData) -> FrameData {
+        // Every frame this client draws goes through here, so deriving the
+        // spinner once at this point covers all of them — whatever prompted
+        // the draw.
+        self.advance_spinner(self.started.elapsed());
         let area = Rect::new(0, 0, self.terminal.0, self.terminal.1);
         let buffer = super::render::render_client_frame_over(
             self.state_mut(),
@@ -543,6 +551,22 @@ impl ClientChrome {
             None => ComposedCursor::None,
         };
         finish_frame(&buffer, pane, self.pane_area(), cursor)
+    }
+
+    /// Sets the spinner to where it should be after running this long.
+    pub(crate) fn advance_spinner(&mut self, elapsed: std::time::Duration) {
+        self.state_mut().spinner_tick = crate::ui::spinner_tick_for(elapsed);
+    }
+
+    /// Whether anything on screen is mid-animation.
+    ///
+    /// A working agent's spinner is the only thing that has to keep moving
+    /// while nothing else is happening, and nothing else will ask for the
+    /// repaint that moves it.
+    pub(crate) fn has_working_agent(&self) -> bool {
+        // `state()`, not `render_state`: an interactive chrome keeps the live
+        // state inside its input app and leaves this field a placeholder.
+        any_agent_working(self.state())
     }
 
     fn rebuild_projection(&mut self) {
@@ -570,6 +594,18 @@ impl ClientChrome {
             area,
         );
     }
+}
+
+/// Whether any terminal in this state has an agent mid-work.
+///
+/// Reads the terminals rather than the assembled sidebar rows: those are
+/// filtered for display, and a spinner still has to turn for a working agent
+/// the current filter happens to be hiding.
+fn any_agent_working(state: &crate::app::AppState) -> bool {
+    state
+        .terminals
+        .values()
+        .any(|terminal| terminal.state == crate::detect::AgentState::Working)
 }
 
 #[cfg(test)]
@@ -614,6 +650,7 @@ mod tests {
             focused_handle: String::new(),
             server_diagnostics: crate::client::per_server::ServerScoped::default(),
             terminal,
+            started: std::time::Instant::now(),
         };
         chrome.compute_view();
         chrome
@@ -1176,6 +1213,86 @@ mod tests {
         assert!(
             matches!(action, Some(crate::app::MouseAction::FocusWorkspace { ws_idx }) if ws_idx == want_idx),
             "a left click alone must ask to focus the space under the cursor"
+        );
+    }
+
+    /// A working agent's spinner has to move.
+    ///
+    /// A server counts spinner ticks on its own render timer. A client drawing
+    /// its own chrome has no such timer and nothing was advancing the count, so
+    /// the sidebar showed a working agent frozen on one frame of the animation.
+    #[test]
+    fn a_working_agents_spinner_moves_with_the_clock() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut chrome = ClientChrome::connect_interactive(
+            &[PeerSpec {
+                handle: "home".into(),
+                api_socket: "/nonexistent/a.sock".into(),
+                origin: ServerOrigin::local(None),
+            }],
+            Box::new(app),
+            (120, 40),
+        )
+        .expect("an unreachable peer is not an error");
+
+        let seen = |chrome: &mut ClientChrome, elapsed_ms: u64| -> u32 {
+            chrome.advance_spinner(std::time::Duration::from_millis(elapsed_ms));
+            chrome.state().spinner_tick
+        };
+
+        let start = seen(&mut chrome, 0);
+        assert_eq!(
+            seen(&mut chrome, 124),
+            start,
+            "a frame is held for its whole interval"
+        );
+        assert_ne!(
+            seen(&mut chrome, 125),
+            start,
+            "and then the animation moves on"
+        );
+        assert_ne!(
+            seen(&mut chrome, 125 * 3),
+            seen(&mut chrome, 125 * 6),
+            "it keeps moving rather than settling"
+        );
+    }
+
+    /// Moving the spinner is only half of it; something has to ask for the
+    /// repaint that shows it. Nothing else will, because a working agent whose
+    /// pane is quiet produces no frames at all.
+    #[test]
+    fn a_working_agent_is_what_asks_for_the_repaints() {
+        use crate::detect::AgentState;
+
+        let mut state = crate::app::AppState::projected();
+        assert!(
+            !super::any_agent_working(&state),
+            "an idle sidebar must not repaint forever for nothing"
+        );
+
+        let id = crate::terminal::TerminalId::alloc();
+        let mut terminal = crate::terminal::TerminalState::new(id.clone(), "/".into());
+        terminal.state = AgentState::Idle;
+        state.terminals.insert(id.clone(), terminal);
+        assert!(
+            !super::any_agent_working(&state),
+            "an idle agent is not an animation"
+        );
+
+        if let Some(terminal) = state.terminals.get_mut(&id) {
+            terminal.state = AgentState::Working;
+        }
+        assert!(
+            super::any_agent_working(&state),
+            "a working agent must keep the client repainting"
         );
     }
 
