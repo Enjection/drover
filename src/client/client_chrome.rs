@@ -31,6 +31,7 @@ use ratatui::layout::Rect;
 use super::api_chrome::ApiChromeSource;
 use super::compositor::{finish_frame, ComposedCursor};
 pub use super::federation::ServerOrigin;
+pub use super::federation::HANDLE_SEPARATOR;
 use super::federation::{FederatedModel, ServerHealth};
 use super::projection::{merge_sessions_with_state, project_session, ProjectionIds};
 #[cfg(test)]
@@ -85,10 +86,15 @@ impl ClientChrome {
         let mut federation = FederatedModel::new();
         let mut connected = Vec::new();
         for peer in peers {
-            if federation
-                .add_server_from(peer.handle.clone(), peer.origin.clone())
-                .is_err()
-            {
+            if let Err(err) = federation.add_server_from(peer.handle.clone(), peer.origin.clone()) {
+                // Skipping in silence is how `--federate ssh://host` looked
+                // like it did nothing: the handle held a separator, the server
+                // was dropped here, and no log line said so anywhere.
+                tracing::warn!(
+                    handle = %peer.handle,
+                    ?err,
+                    "ignoring a federated server with an unusable handle"
+                );
                 continue;
             }
             let Some(server) = federation.server_mut(&peer.handle) else {

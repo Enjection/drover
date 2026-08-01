@@ -172,8 +172,39 @@ fn split_peer_target(spec: &str) -> (String, String) {
         Some((handle, target)) if !handle.is_empty() && !target.is_empty() => {
             (handle.to_string(), target.to_string())
         }
-        _ => (spec.to_string(), spec.to_string()),
+        _ => (default_handle_for(spec), spec.to_string()),
     }
+}
+
+/// A handle for a target the user did not name.
+///
+/// Handles cannot contain [`client_chrome::HANDLE_SEPARATOR`], which is how a
+/// federated id is split back into server and local id. Using the raw spec
+/// meant every `ssh://user@host` handle held three of them and was rejected —
+/// silently, since the caller only skips the peer. `--federate ssh://host`
+/// could not work at all in the form the help text documents.
+///
+/// So: name a remote by its destination, a socket by its file name, and
+/// anything else by itself.
+fn default_handle_for(spec: &str) -> String {
+    let stripped = spec.strip_prefix("ssh://").unwrap_or(spec);
+    let candidate = if spec.starts_with("ssh://") {
+        // `user@host` for `ssh://user@host/session` — the session is part of
+        // where it points, not of what to call it.
+        stripped.split('/').next().unwrap_or(stripped)
+    } else if spec.starts_with('/') || spec.starts_with('.') {
+        std::path::Path::new(spec)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(spec)
+    } else {
+        spec
+    };
+    let candidate = candidate.trim();
+    if candidate.is_empty() {
+        return spec.replace(client_chrome::HANDLE_SEPARATOR, "-");
+    }
+    candidate.replace(client_chrome::HANDLE_SEPARATOR, "-")
 }
 
 /// Turns a configured target into an API socket on this machine, and a
@@ -2846,6 +2877,44 @@ fn init_logging() {
 
 #[cfg(test)]
 mod tests {
+
+    /// An `ssh://` peer must get a handle a federation will accept.
+    ///
+    /// Handles cannot contain the separator that splits a federated id back
+    /// into server and local id. The raw spec was used as the handle, so every
+    /// `ssh://user@host` held three of them and `add_server_from` rejected it —
+    /// and the caller skipped the peer without a word. `--federate ssh://host`
+    /// spawned its forward, drew nothing, and logged nothing.
+    #[test]
+    fn an_ssh_target_gets_a_handle_without_the_separator() {
+        let (handle, target) = super::split_peer_target("ssh://root@10.0.0.1");
+        assert_eq!(target, "ssh://root@10.0.0.1", "the target is unchanged");
+        assert_eq!(handle, "root@10.0.0.1");
+        assert!(!handle.contains(crate::client::client_chrome::HANDLE_SEPARATOR));
+
+        // A named session on that host names the host, not the session.
+        let (handle, _) = super::split_peer_target("ssh://root@10.0.0.1/work");
+        assert_eq!(handle, "root@10.0.0.1");
+        assert!(!handle.contains(crate::client::client_chrome::HANDLE_SEPARATOR));
+
+        // A socket path is named by its file, not its directory.
+        let (handle, _) = super::split_peer_target("/run/user/1000/herdr.sock");
+        assert!(
+            !handle.contains(crate::client::client_chrome::HANDLE_SEPARATOR),
+            "{handle}"
+        );
+
+        // An explicit name still wins outright.
+        let (handle, target) = super::split_peer_target("box3=ssh://root@10.0.0.1");
+        assert_eq!(handle, "box3");
+        assert_eq!(target, "ssh://root@10.0.0.1");
+
+        // And a plain session name is untouched.
+        assert_eq!(
+            super::split_peer_target("work"),
+            ("work".into(), "work".into())
+        );
+    }
     use super::*;
     use std::ffi::OsString;
     use std::sync::{Mutex, OnceLock};
