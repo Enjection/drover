@@ -39,6 +39,7 @@ pub struct AgentResumePolicy {
 }
 
 impl AgentResumePolicy {
+    #[cfg(any(test, unix))]
     pub fn enabled(enabled: bool) -> Self {
         Self {
             enabled,
