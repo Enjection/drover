@@ -65,9 +65,18 @@ impl SessionModel {
         tabs: Vec<TabInfo>,
         panes: Vec<PaneInfo>,
     ) {
-        self.workspaces = workspaces;
-        self.tabs = tabs;
-        self.panes = panes;
+        self.workspaces = workspaces
+            .into_iter()
+            .map(super::trust::sanitize_schema)
+            .collect();
+        self.tabs = tabs
+            .into_iter()
+            .map(super::trust::sanitize_schema)
+            .collect();
+        self.panes = panes
+            .into_iter()
+            .map(super::trust::sanitize_schema)
+            .collect();
     }
 
     pub fn workspaces(&self) -> &[WorkspaceInfo] {
@@ -106,6 +115,7 @@ impl SessionModel {
 
     /// Applies one event, returning whether it changed anything.
     pub fn apply(&mut self, envelope: &EventEnvelope) -> Applied {
+        let envelope = super::trust::sanitize_schema(envelope.clone());
         match &envelope.data {
             EventData::WorkspaceCreated { workspace }
             | EventData::WorkspaceUpdated { workspace }
@@ -621,6 +631,35 @@ mod tests {
             model.focused_workspace().map(|ws| ws.label.as_str()),
             Some("alpha")
         );
+    }
+
+    #[test]
+    fn remote_snapshot_and_event_text_is_sanitized_on_ingest() {
+        let malicious = format!("label\x1b[2J\r\n{}", "x".repeat(10_000));
+        let mut initial = workspace("w1", &malicious, true);
+        initial.cwd = Some(malicious.clone());
+        let mut model = SessionModel::new();
+        model.reset_to_snapshot(vec![initial], Vec::new(), Vec::new());
+
+        let stored = model.workspace("w1").expect("workspace");
+        assert!(!stored.label.contains('\x1b'));
+        assert!(!stored.cwd.as_deref().unwrap_or_default().contains('\n'));
+        assert_eq!(stored.label.chars().count(), 512);
+
+        let updated = workspace(
+            "w1",
+            &format!("next\x1b]0;owned\x07{}", "y".repeat(10_000)),
+            true,
+        );
+        assert_eq!(
+            model.apply(&envelope(EventData::WorkspaceUpdated {
+                workspace: updated
+            })),
+            Applied::Changed
+        );
+        let stored = model.workspace("w1").expect("updated workspace");
+        assert!(!stored.label.contains('\x1b'));
+        assert_eq!(stored.label.chars().count(), 512);
     }
 
     #[test]

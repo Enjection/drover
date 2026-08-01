@@ -105,6 +105,7 @@ impl FederatedClient {
     /// Unknown handles are dropped rather than trusted: a connection the client
     /// does not know about has no business affecting its state.
     pub fn deliver(&mut self, handle: &str, message: ServerMessage) -> bool {
+        let message = super::trust::sanitize_server_message(message);
         match self.inboxes.get_mut(handle) {
             Some(inbox) => {
                 inbox.accept(message);

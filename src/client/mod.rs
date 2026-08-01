@@ -36,6 +36,7 @@ pub(crate) mod sidebar_layout;
 pub(crate) mod sidebar_source;
 pub(crate) mod tree;
 pub(crate) mod tree_render;
+pub(crate) mod trust;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Write as _};
