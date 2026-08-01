@@ -148,6 +148,17 @@ impl ClientChrome {
         self.compute_view();
     }
 
+    /// Applies one host mouse event to the same pure state path the server TUI
+    /// uses. Projected clients have no pane runtimes, so this covers chrome
+    /// hit-testing and returns any semantic action for per-server dispatch.
+    pub(crate) fn handle_mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+    ) -> Option<crate::app::MouseAction> {
+        self.render_state
+            .handle_mouse(&mut crate::terminal::TerminalRuntimeRegistry::new(), mouse)
+    }
+
     pub fn rows(&self) -> Vec<TreeRow> {
         tree_rows(&self.federation, &self.tree)
     }
@@ -270,6 +281,173 @@ impl ClientChrome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    fn mouse_at(column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn interaction_state() -> crate::app::AppState {
+        let mut state = crate::app::AppState::test_new();
+        let mut workspace = crate::workspace::Workspace::test_new("one");
+        workspace.test_split(ratatui::layout::Direction::Horizontal);
+        for index in 1..18 {
+            workspace.test_add_tab(Some(&format!("tab-{index}")));
+        }
+        state.workspaces.push(workspace);
+        state.active = Some(0);
+        state.selected = 0;
+        state.mode = crate::app::Mode::Terminal;
+        state.ensure_test_terminals();
+        state
+    }
+
+    fn chrome_with_state(render_state: crate::app::AppState, terminal: (u16, u16)) -> ClientChrome {
+        let mut chrome = ClientChrome {
+            federation: FederatedModel::new(),
+            peers: Vec::new(),
+            tree: TreeState::new(),
+            projection_ids: ProjectionIds::default(),
+            render_state,
+            terminal,
+        };
+        chrome.compute_view();
+        chrome
+    }
+
+    fn action_discriminant(
+        action: &Option<crate::app::MouseAction>,
+    ) -> Option<std::mem::Discriminant<crate::app::MouseAction>> {
+        action.as_ref().map(std::mem::discriminant)
+    }
+
+    fn rect_point(rect: Rect) -> (u16, u16) {
+        (rect.x, rect.y)
+    }
+
+    /// Phase 3's mouse seam stays tied to the complete `ViewState` population.
+    /// The exhaustive destructure fails to compile when a new field is added,
+    /// and every current field contributes one concrete client/server probe.
+    #[test]
+    fn client_mouse_actions_match_server_state_for_every_view_field() {
+        let desktop_template = chrome_with_state(interaction_state(), (90, 30));
+        let view = &desktop_template.render_state.view;
+        let crate::app::ViewState {
+            layout,
+            sidebar_rect,
+            workspace_card_areas,
+            tab_bar_rect,
+            tab_hit_areas,
+            tab_scroll_left_hit_area,
+            tab_scroll_right_hit_area,
+            new_tab_hit_area,
+            session_close_hit_area,
+            terminal_area,
+            mobile_header_rect: _mobile_header_rect,
+            mobile_menu_hit_area: _mobile_menu_hit_area,
+            toast_hit_area,
+            pane_infos,
+            split_borders,
+        } = view;
+        assert_eq!(*layout, crate::app::state::ViewLayout::Desktop);
+
+        let workspace_card = workspace_card_areas
+            .first()
+            .map(|area| rect_point(area.rect))
+            .unwrap_or_else(|| rect_point(*sidebar_rect));
+        let tab = tab_hit_areas
+            .first()
+            .copied()
+            .map(rect_point)
+            .unwrap_or_else(|| rect_point(*tab_bar_rect));
+        let pane = pane_infos
+            .first()
+            .map(|info| rect_point(info.inner_rect))
+            .unwrap_or_else(|| rect_point(*terminal_area));
+        let split = split_borders
+            .first()
+            .map(|border| match border.direction {
+                ratatui::layout::Direction::Horizontal => (border.pos, border.area.y),
+                ratatui::layout::Direction::Vertical => (border.area.x, border.pos),
+            })
+            .unwrap_or_else(|| rect_point(*terminal_area));
+
+        let mobile_template = chrome_with_state(interaction_state(), (40, 24));
+        let mobile_view = mobile_template.render_state.view.clone();
+        let probes = [
+            ("layout", rect_point(mobile_view.mobile_menu_hit_area), true),
+            ("sidebar_rect", rect_point(*sidebar_rect), false),
+            ("workspace_card_areas", workspace_card, false),
+            ("tab_bar_rect", rect_point(*tab_bar_rect), false),
+            ("tab_hit_areas", tab, false),
+            (
+                "tab_scroll_left_hit_area",
+                rect_point(*tab_scroll_left_hit_area),
+                false,
+            ),
+            (
+                "tab_scroll_right_hit_area",
+                rect_point(*tab_scroll_right_hit_area),
+                false,
+            ),
+            ("new_tab_hit_area", rect_point(*new_tab_hit_area), false),
+            (
+                "session_close_hit_area",
+                rect_point(*session_close_hit_area),
+                false,
+            ),
+            ("terminal_area", rect_point(*terminal_area), false),
+            (
+                "mobile_header_rect",
+                rect_point(mobile_view.mobile_header_rect),
+                true,
+            ),
+            (
+                "mobile_menu_hit_area",
+                rect_point(mobile_view.mobile_menu_hit_area),
+                true,
+            ),
+            ("toast_hit_area", rect_point(*toast_hit_area), false),
+            ("pane_infos", pane, false),
+            ("split_borders", split, false),
+        ];
+
+        let mut actionable = 0;
+        for (field, point, mobile) in probes {
+            let terminal = if mobile { (40, 24) } else { (90, 30) };
+            let mut client = chrome_with_state(interaction_state(), terminal);
+            let mut server = interaction_state();
+            crate::ui::compute_view_without_resizing_panes(
+                &mut server,
+                &crate::terminal::TerminalRuntimeRegistry::new(),
+                Rect::new(0, 0, terminal.0, terminal.1),
+            );
+            let event = mouse_at(point.0, point.1);
+            let client_action = client.handle_mouse(event);
+            let server_action =
+                server.handle_mouse(&mut crate::terminal::TerminalRuntimeRegistry::new(), event);
+            assert_eq!(
+                action_discriminant(&client_action),
+                action_discriminant(&server_action),
+                "ViewState::{field} routed differently"
+            );
+            actionable += usize::from(client_action.is_some());
+        }
+        assert!(actionable >= 2, "the action comparison must be non-vacuous");
+
+        // Keep the mutable template alive until after its fields supplied the
+        // mobile probes, preventing this contract from degenerating into a
+        // table of invented coordinates.
+        assert_eq!(
+            mobile_template.render_state.view.layout,
+            crate::app::state::ViewLayout::Mobile
+        );
+    }
 
     /// Sidebar width comes out of the pane's share, and the two exactly cover
     /// the terminal — a lost column would show as a permanent blank stripe.
