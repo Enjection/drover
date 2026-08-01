@@ -12,8 +12,11 @@ impl App {
             .find_map(|(ws_idx, ws)| ws.pane_state(pane_id).map(|pane| (ws_idx, pane)))
     }
 
-    pub(super) fn public_workspace_id(&self, ws_idx: usize) -> String {
-        self.state.workspaces[ws_idx].id.clone()
+    pub(super) fn public_workspace_id(&self, ws_idx: usize) -> Option<String> {
+        self.state
+            .workspaces
+            .get(ws_idx)
+            .map(|workspace| workspace.id.clone())
     }
 
     pub(super) fn public_tab_id(&self, ws_idx: usize, tab_idx: usize) -> Option<String> {
@@ -43,7 +46,7 @@ impl App {
         pane_id: crate::layout::PaneId,
         extra_env: Vec<(String, String)>,
     ) -> Option<crate::pane::PaneLaunchEnv> {
-        let workspace_id = self.public_workspace_id(ws_idx);
+        let workspace_id = self.public_workspace_id(ws_idx)?;
         let ws = self.state.workspaces.get(ws_idx)?;
         let tab_idx = ws.find_tab_index_for_pane(pane_id)?;
         let tab_id = self.public_tab_id(ws_idx, tab_idx)?;
@@ -148,5 +151,43 @@ impl App {
     ) -> Option<(usize, crate::layout::PaneId)> {
         let (ws_idx, pane_id) = self.parse_pane_id(id)?;
         (self.public_pane_id(ws_idx, pane_id).as_deref() == Some(id)).then_some((ws_idx, pane_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with_workspace() -> App {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("stable"));
+        app
+    }
+
+    #[test]
+    fn public_workspace_id_preserves_a_valid_stable_id() {
+        let app = app_with_workspace();
+        let expected = app.state.workspaces[0].id.clone();
+
+        assert_eq!(
+            app.public_workspace_id(0).as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn public_workspace_id_rejects_an_out_of_bounds_index() {
+        let app = app_with_workspace();
+
+        assert_eq!(app.public_workspace_id(usize::MAX), None);
     }
 }

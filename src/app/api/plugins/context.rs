@@ -193,7 +193,9 @@ impl App {
             .workspaces
             .iter()
             .enumerate()
-            .find_map(|(idx, _)| (self.public_workspace_id(idx) == workspace_id).then_some(idx))?;
+            .find_map(|(idx, _)| {
+                (self.public_workspace_id(idx).as_deref() == Some(workspace_id)).then_some(idx)
+            })?;
         Some(self.plugin_context_for_workspace(ws_idx, correlation_id))
     }
 

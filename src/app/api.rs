@@ -347,12 +347,15 @@ impl App {
 
         if let AppEvent::PaneDied { pane_id } = &ev {
             if let Some((ws_idx, _)) = self.find_pane(*pane_id) {
-                if let Some(public_pane_id) = self.public_pane_id(ws_idx, *pane_id) {
+                if let (Some(public_pane_id), Some(workspace_id)) = (
+                    self.public_pane_id(ws_idx, *pane_id),
+                    self.public_workspace_id(ws_idx),
+                ) {
                     self.emit_event(crate::api::schema::EventEnvelope {
                         event: crate::api::schema::EventKind::PaneExited,
                         data: crate::api::schema::EventData::PaneExited {
                             pane_id: public_pane_id,
-                            workspace_id: self.public_workspace_id(ws_idx),
+                            workspace_id,
                         },
                     });
                 }
@@ -698,7 +701,9 @@ impl App {
         let Some(pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) else {
             return;
         };
-        let workspace_id = self.public_workspace_id(update.ws_idx);
+        let Some(workspace_id) = self.public_workspace_id(update.ws_idx) else {
+            return;
+        };
 
         if update.agent_name_changed {
             self.emit_pane_updated(update.ws_idx, update.pane_id);
@@ -961,10 +966,14 @@ impl App {
                 }
             });
             self.send_pane_focus_event(ws_idx, pane_id, event);
+            let Some(workspace_id) = self.public_workspace_id(ws_idx) else {
+                self.last_focus = current_focus;
+                return;
+            };
             self.emit_event(crate::api::schema::EventEnvelope {
                 event: crate::api::schema::EventKind::WorkspaceFocused,
                 data: crate::api::schema::EventData::WorkspaceFocused {
-                    workspace_id: self.public_workspace_id(ws_idx),
+                    workspace_id: workspace_id.clone(),
                 },
             });
             if let Some(tab_id) =
@@ -974,7 +983,7 @@ impl App {
                     event: crate::api::schema::EventKind::TabFocused,
                     data: crate::api::schema::EventData::TabFocused {
                         tab_id,
-                        workspace_id: self.public_workspace_id(ws_idx),
+                        workspace_id: workspace_id.clone(),
                     },
                 });
             }
@@ -983,7 +992,7 @@ impl App {
                     event: crate::api::schema::EventKind::PaneFocused,
                     data: crate::api::schema::EventData::PaneFocused {
                         pane_id: public_pane_id,
-                        workspace_id: self.public_workspace_id(ws_idx),
+                        workspace_id,
                     },
                 });
             }

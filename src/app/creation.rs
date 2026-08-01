@@ -331,7 +331,7 @@ impl App {
             .unwrap_or((crate::detect::AgentState::Unknown, true));
         Some(crate::api::schema::TabInfo {
             tab_id: self.public_tab_id(ws_idx, tab_idx)?,
-            workspace_id: self.public_workspace_id(ws_idx),
+            workspace_id: self.public_workspace_id(ws_idx)?,
             number: tab.number,
             label: ws.tab_display_name(tab_idx)?,
             focused: self.state.active == Some(ws_idx) && ws.active_tab == tab_idx,
@@ -443,7 +443,7 @@ impl App {
         Some(crate::api::schema::PaneInfo {
             pane_id: self.public_pane_id(ws_idx, pane_id)?,
             terminal_id: terminal.id.to_string(),
-            workspace_id: self.public_workspace_id(ws_idx),
+            workspace_id: self.public_workspace_id(ws_idx)?,
             tab_id: self.public_tab_id(ws_idx, tab_idx)?,
             focused,
             cwd: ws.tabs[tab_idx]
@@ -475,7 +475,7 @@ impl App {
         let runtime =
             self.state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)?;
-        Some((runtime, self.public_workspace_id(ws_idx)))
+        Some((runtime, self.public_workspace_id(ws_idx)?))
     }
 
     pub(super) fn lookup_runtime_sender(
@@ -491,7 +491,7 @@ impl App {
         let ws = &self.state.workspaces[index];
         let (agg_state, seen) = ws.aggregate_state(&self.state.terminals);
         crate::api::schema::WorkspaceInfo {
-            workspace_id: self.public_workspace_id(index),
+            workspace_id: ws.id.clone(),
             number: index + 1,
             label: ws.display_name_from(&self.state.terminals, &self.terminal_runtimes),
             focused: self.state.active == Some(index),

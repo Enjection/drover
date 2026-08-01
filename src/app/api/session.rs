@@ -17,7 +17,7 @@ impl App {
         let focused_workspace_id = self
             .state
             .active
-            .map(|ws_idx| self.public_workspace_id(ws_idx));
+            .and_then(|ws_idx| self.public_workspace_id(ws_idx));
         let focused_tab_id = self.state.active.and_then(|ws_idx| {
             let ws = self.state.workspaces.get(ws_idx)?;
             self.public_tab_id(ws_idx, ws.active_tab)

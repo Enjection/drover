@@ -167,7 +167,7 @@ impl App {
             event: EventKind::TabRenamed,
             data: EventData::TabRenamed {
                 tab_id: self.public_tab_id(ws_idx, tab_idx).unwrap(),
-                workspace_id: self.public_workspace_id(ws_idx),
+                workspace_id,
                 label: params.label,
             },
         });
@@ -211,7 +211,7 @@ impl App {
         let tab_id = self
             .public_tab_id(ws_idx, tab_idx)
             .unwrap_or_else(|| crate::workspace::public_tab_id_for_number(&ws.id, tab_idx + 1));
-        let workspace_id = self.public_workspace_id(ws_idx);
+        let workspace_id = ws.id.clone();
         let insert_index = params.insert_index;
         let moved = self
             .state
@@ -280,7 +280,7 @@ impl App {
         };
         let landed = dest.attach_tab(tab, params.insert_index);
 
-        let workspace_id = self.public_workspace_id(dest_idx);
+        let workspace_id = dest.id.clone();
         let tab_id = self
             .public_tab_id(dest_idx, landed)
             .unwrap_or_else(|| params.tab_id.clone());
@@ -309,7 +309,9 @@ impl App {
         let Some(tab_id) = self.public_tab_id(ws_idx, tab_idx) else {
             return tab_not_found(id, &target.tab_id);
         };
-        let workspace_id = self.public_workspace_id(ws_idx);
+        let Some(workspace_id) = self.public_workspace_id(ws_idx) else {
+            return tab_not_found(id, &target.tab_id);
+        };
         let terminal_ids = self.state.terminal_ids_for_tab(ws_idx, tab_idx);
         let pane_ids = self
             .state
@@ -424,7 +426,7 @@ mod tests {
                     insert_index: 3,
                     tabs,
                 } if tab_id == &moved_id
-                    && workspace_id == &app.public_workspace_id(0)
+                    && Some(workspace_id.as_str()) == app.public_workspace_id(0).as_deref()
                     && tabs[2].tab_id == moved_id
             )
         }));

@@ -1132,7 +1132,10 @@ impl App {
                         },
                     );
                 } else if !self.state.workspaces.is_empty() && !new_name.is_empty() {
-                    let workspace_id = self.public_workspace_id(self.state.selected);
+                    let Some(workspace_id) = self.public_workspace_id(self.state.selected) else {
+                        cancel_rename_modal(&mut self.state);
+                        return;
+                    };
                     self.runtime_workspace_rename(
                         "tui.workspace.rename",
                         crate::api::schema::WorkspaceRenameParams {

@@ -148,11 +148,14 @@ impl App {
         }
 
         if let Some((target_ws_idx, target_tab_idx)) = replace_target {
+            let Some(target_workspace_id) = self.public_workspace_id(target_ws_idx) else {
+                return encode_error(id, "workspace_not_found", "workspace not found");
+            };
             let closed_tab_id = self
                 .public_tab_id(target_ws_idx, target_tab_idx)
                 .unwrap_or_else(|| {
                     crate::workspace::public_tab_id_for_number(
-                        &self.public_workspace_id(target_ws_idx),
+                        &target_workspace_id,
                         target_tab_idx + 1,
                     )
                 });
@@ -171,7 +174,7 @@ impl App {
                     event: EventKind::TabClosed,
                     data: EventData::TabClosed {
                         tab_id: closed_tab_id,
-                        workspace_id: self.public_workspace_id(target_ws_idx),
+                        workspace_id: target_workspace_id,
                     },
                 });
             }
@@ -273,7 +276,7 @@ impl App {
         let ws = self.state.workspaces.get(ws_idx)?;
         let tab = ws.tabs.get(tab_idx)?;
         Some(LayoutDescription {
-            workspace_id: self.public_workspace_id(ws_idx),
+            workspace_id: self.public_workspace_id(ws_idx)?,
             tab_id: self.public_tab_id(ws_idx, tab_idx)?,
             zoomed: tab.zoomed,
             focused_pane_id: self.public_pane_id(ws_idx, tab.layout.focused())?,
@@ -648,7 +651,10 @@ mod tests {
         let ResponseResult::LayoutExport { layout } = success.result else {
             panic!("expected layout export response");
         };
-        assert_eq!(layout.workspace_id, app.public_workspace_id(0));
+        assert_eq!(
+            layout.workspace_id,
+            app.public_workspace_id(0).expect("fixture workspace")
+        );
         assert_eq!(layout.focused_pane_id, app.public_pane_id(0, root).unwrap());
         let LayoutNode::Split {
             direction,
@@ -873,7 +879,7 @@ mod tests {
         let response = app.handle_layout_apply(
             "req".into(),
             LayoutApplyParams {
-                workspace_id: Some(app.public_workspace_id(0)),
+                workspace_id: Some(app.public_workspace_id(0).expect("fixture workspace")),
                 tab_id: None,
                 tab_label: Some("bad".into()),
                 focus: false,

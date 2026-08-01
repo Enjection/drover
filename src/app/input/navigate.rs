@@ -414,12 +414,16 @@ impl App {
     }
 
     pub(crate) fn focus_workspace_idx_via_api(&mut self, ws_idx: usize) {
-        let workspace_id = self.public_workspace_id(ws_idx);
+        let Some(workspace_id) = self.public_workspace_id(ws_idx) else {
+            return;
+        };
         self.runtime_workspace_focus("tui.workspace.focus", workspace_id);
     }
 
     pub(crate) fn close_workspace_idx_via_api(&mut self, ws_idx: usize) {
-        let workspace_id = self.public_workspace_id(ws_idx);
+        let Some(workspace_id) = self.public_workspace_id(ws_idx) else {
+            return;
+        };
         self.runtime_workspace_close("tui.workspace.close", workspace_id);
     }
 
@@ -463,7 +467,9 @@ impl App {
     }
 
     pub(crate) fn move_workspace_via_api(&mut self, source_ws_idx: usize, insert_idx: usize) {
-        let workspace_id = self.public_workspace_id(source_ws_idx);
+        let Some(workspace_id) = self.public_workspace_id(source_ws_idx) else {
+            return;
+        };
         self.runtime_workspace_move(
             "tui.workspace.move",
             crate::api::schema::WorkspaceMoveParams {
@@ -541,7 +547,9 @@ impl App {
         };
         // Land it at the end, where a newly created tab would go.
         let insert_index = dest.tabs.len();
-        let workspace_id = self.public_workspace_id(dest_ws_idx);
+        let Some(workspace_id) = self.public_workspace_id(dest_ws_idx) else {
+            return;
+        };
         self.runtime_tab_move(
             "tui.tab.move_to_workspace",
             crate::api::schema::TabMoveParams {
@@ -884,10 +892,9 @@ impl App {
 
         let mut cwd = None;
         if let Some(ws_idx) = self.state.active {
-            env.push((
-                "HERDR_ACTIVE_WORKSPACE_ID".to_string(),
-                self.public_workspace_id(ws_idx),
-            ));
+            if let Some(workspace_id) = self.public_workspace_id(ws_idx) {
+                env.push(("HERDR_ACTIVE_WORKSPACE_ID".to_string(), workspace_id));
+            }
             if let Some(workspace) = self.state.workspaces.get(ws_idx) {
                 let tab_idx = workspace.active_tab_index();
                 if let Some(tab_id) = self.public_tab_id(ws_idx, tab_idx) {

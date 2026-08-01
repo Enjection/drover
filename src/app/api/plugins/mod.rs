@@ -1994,7 +1994,7 @@ command = ["sh", "-c", "printf %s ${{HERDR_PANE_ID-unset}} > '{}'; sleep 1"]
         let pane_list = app.handle_api_request(Request {
             id: "pane-list-popup".into(),
             method: Method::PaneList(PaneListParams {
-                workspace_id: Some(app.public_workspace_id(0)),
+                workspace_id: Some(app.public_workspace_id(0).expect("fixture workspace")),
             }),
         });
         let ResponseResult::PaneList { panes } = response_result(&pane_list) else {
@@ -2486,7 +2486,7 @@ command = ["sh", "-c", "printf '%s:%s' \"$HERDR_PLUGIN_ID\" \"$HERDR_PLUGIN_EVEN
         app.state.ensure_test_terminals();
         app.state.active = Some(0);
         app.state.selected = 0;
-        let active_workspace_id = app.public_workspace_id(0);
+        let active_workspace_id = app.public_workspace_id(0).expect("active workspace");
         let target_workspace = app.workspace_info(1);
 
         let root = unique_temp_path("plugin-event-context");
@@ -2585,7 +2585,7 @@ command = ["sh", "-c", "printf '%s' \"$HERDR_PLUGIN_CONTEXT_JSON\" > {}"]
         app.state.selected = 0;
         let active_pane_id = app.state.workspaces[0].tabs[0].root_pane;
         let active_public_pane_id = app.public_pane_id(0, active_pane_id).unwrap();
-        let workspace_id = app.public_workspace_id(0);
+        let workspace_id = app.public_workspace_id(0).expect("fixture workspace");
         let closed_tab_id = format!("{workspace_id}:t99");
         let closed_pane_id = format!("{workspace_id}:p99");
 
@@ -2923,7 +2923,7 @@ action = "missing"
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;
         let pane_public = app.public_pane_id(0, pane_id).unwrap();
         let tab_public = app.public_tab_id(0, 0).unwrap();
-        let workspace_public = app.public_workspace_id(0);
+        let workspace_public = app.public_workspace_id(0).expect("fixture workspace");
         let _ = app.handle_pane_report_agent(
             "report".into(),
             crate::api::schema::PaneReportAgentParams {

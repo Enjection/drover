@@ -540,7 +540,9 @@ impl App {
                         space.is_linked_worktree && space.checkout_path == result.path
                     });
             if current_matches {
-                workspace_id = self.public_workspace_id(ws_idx);
+                if let Some(current_workspace_id) = self.public_workspace_id(ws_idx) {
+                    workspace_id = current_workspace_id;
+                }
                 workspace_snapshot.get_or_insert_with(|| self.workspace_info(ws_idx));
                 if worktree.is_none() {
                     worktree = self.state.workspaces[ws_idx]

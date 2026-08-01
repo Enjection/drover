@@ -628,7 +628,9 @@ impl App {
         let previous_pane_id = self
             .public_pane_id(source_ws_idx, source_pane_id)
             .unwrap_or_else(|| pane_id.clone());
-        let previous_workspace_id = self.public_workspace_id(source_ws_idx);
+        let Some(previous_workspace_id) = self.public_workspace_id(source_ws_idx) else {
+            return encode_error(id, "workspace_not_found", "source workspace not found");
+        };
         let Some(previous_tab_id) = self.public_tab_id(source_ws_idx, source_tab_idx) else {
             return encode_error(id, "tab_not_found", "source tab not found");
         };
@@ -785,7 +787,10 @@ impl App {
                             format!("workspace {workspace_id} not found"),
                         );
                     };
-                    self.public_workspace_id(ws_idx)
+                    let Some(workspace_id) = self.public_workspace_id(ws_idx) else {
+                        return encode_error(id, "workspace_not_found", "workspace not found");
+                    };
+                    workspace_id
                 } else {
                     previous_workspace_id.clone()
                 };
@@ -1532,7 +1537,9 @@ impl App {
         let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
             return Err(pane_not_found(id, &target.pane_id));
         };
-        let workspace_id = self.public_workspace_id(ws_idx);
+        let Some(workspace_id) = self.public_workspace_id(ws_idx) else {
+            return Err(pane_not_found(id, &target.pane_id));
+        };
         let layout_update_target = self.layout_update_target_after_pane_removal(ws_idx, pane_id);
         if self.state.close_pane_would_close_workspace(ws_idx, pane_id)
             && self.state.confirm_implicit_worktree_group_close(ws_idx)
@@ -1720,7 +1727,7 @@ impl App {
             .collect();
 
         Some(PaneLayoutSnapshot {
-            workspace_id: self.public_workspace_id(ws_idx),
+            workspace_id: self.public_workspace_id(ws_idx)?,
             tab_id: self.public_tab_id(ws_idx, tab_idx)?,
             zoomed: tab.zoomed,
             area: area.into(),
@@ -2508,7 +2515,10 @@ mod tests {
         assert_eq!(swap.reason, Some(PaneSwapReason::CrossTab));
         assert_eq!(swap.source_pane_id, source_public);
         assert_eq!(swap.target_pane_id, Some(target_public));
-        assert_eq!(swap.layout.workspace_id, app.public_workspace_id(0));
+        assert_eq!(
+            swap.layout.workspace_id,
+            app.public_workspace_id(0).expect("fixture workspace")
+        );
     }
 
     #[test]
@@ -2697,8 +2707,8 @@ mod tests {
             .unwrap()
             .set_detected_state(Some(Agent::Pi), AgentState::Idle);
         let previous_pane_id = app.public_pane_id(0, source).unwrap();
-        let previous_workspace_id = app.public_workspace_id(0);
-        let target_workspace_id = app.public_workspace_id(1);
+        let previous_workspace_id = app.public_workspace_id(0).expect("source workspace");
+        let target_workspace_id = app.public_workspace_id(1).expect("target workspace");
         let target_tab_id = app.public_tab_id(1, 0).unwrap();
         let target_pane_id = app.public_pane_id(1, target).unwrap();
 
@@ -2756,8 +2766,8 @@ mod tests {
             .clone();
         let target = app.state.workspaces[1].tabs[0].root_pane;
         seed_terminal_states(&mut app);
-        let source_workspace_id = app.public_workspace_id(0);
-        let target_workspace_id = app.public_workspace_id(1);
+        let source_workspace_id = app.public_workspace_id(0).expect("source workspace");
+        let target_workspace_id = app.public_workspace_id(1).expect("target workspace");
         let target_tab_id = app.public_tab_id(1, 0).unwrap();
         let source_public = app.public_pane_id(0, source).unwrap();
         let target_public = app.public_pane_id(1, target).unwrap();
@@ -2915,7 +2925,7 @@ mod tests {
             .clone();
         seed_terminal_states(&mut app);
         let source_public = app.public_pane_id(0, source).unwrap();
-        let source_workspace = app.public_workspace_id(0);
+        let source_workspace = app.public_workspace_id(0).expect("source workspace");
 
         let response = app.handle_pane_move(
             "req".into(),
@@ -3121,7 +3131,7 @@ mod tests {
             .terminal_id(source)
             .unwrap()
             .clone();
-        let previous_workspace_id = app.public_workspace_id(0);
+        let previous_workspace_id = app.public_workspace_id(0).expect("fixture workspace");
         let context = PaneMoveRecoveryContext {
             source_ws_idx: 0,
             previous_workspace_id: previous_workspace_id.clone(),

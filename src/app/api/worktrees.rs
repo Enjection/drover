@@ -132,7 +132,9 @@ impl App {
             !created_workspace,
         );
         if let Some(label) = params.label {
-            let workspace_id = self.public_workspace_id(ws_idx);
+            let Some(workspace_id) = self.public_workspace_id(ws_idx) else {
+                return encode_error(id, "workspace_not_found", "workspace not found");
+            };
             if let Some(ws) = self.state.workspaces.get_mut(ws_idx) {
                 ws.set_custom_name(label.clone());
                 crate::logging::workspace_renamed(&ws.id);
@@ -522,7 +524,7 @@ impl App {
             source_checkout_path: source.source_checkout_path.display().to_string(),
             source_workspace_id: source
                 .workspace_idx
-                .map(|idx| self.public_workspace_id(idx)),
+                .and_then(|idx| self.public_workspace_id(idx)),
         }
     }
 
@@ -542,7 +544,7 @@ impl App {
             is_linked_worktree: canonical_path != repo_root,
             open_workspace_id: self
                 .open_workspace_idx_for_checkout(&canonical_path)
-                .map(|idx| self.public_workspace_id(idx)),
+                .and_then(|idx| self.public_workspace_id(idx)),
             label: source.repo_name.clone(),
         }
     }
@@ -598,7 +600,7 @@ impl App {
 
     pub(crate) fn worktree_info_for_workspace(&self, ws_idx: usize) -> Option<WorktreeInfo> {
         let membership = self.state.workspaces.get(ws_idx)?.worktree_space()?;
-        Some(self.worktree_info_for_membership(membership, Some(self.public_workspace_id(ws_idx))))
+        Some(self.worktree_info_for_membership(membership, Some(self.public_workspace_id(ws_idx)?)))
     }
 
     pub(crate) fn emit_worktree_created_event(&mut self, ws_idx: usize, worktree: WorktreeInfo) {
