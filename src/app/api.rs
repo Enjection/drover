@@ -747,6 +747,13 @@ impl App {
                     state_labels: presentation.state_labels,
                 },
             });
+            // `pane.agent_status_changed` is subscribed per pane, so a consumer
+            // watching the whole session — a client drawing its own chrome —
+            // cannot receive it. `agent_status` is a field of `PaneInfo`, so
+            // the change also belongs on the channel that says a pane changed.
+            // Without this the agents panel is frozen at whatever it read when
+            // the client attached, and nothing ever shows as working.
+            self.emit_pane_updated(update.ws_idx, update.pane_id);
         }
     }
 
