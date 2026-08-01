@@ -26,6 +26,7 @@ pub(crate) mod federation;
 pub(crate) mod graphics_ids;
 pub(crate) mod inbox;
 mod input;
+pub(crate) mod input_routing;
 pub(crate) mod mode_ownership;
 pub(crate) mod mode_router;
 pub(crate) mod projection;
