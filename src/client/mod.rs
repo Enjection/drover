@@ -441,6 +441,29 @@ impl ClientState {
     }
 }
 
+/// Queues a redraw for a change only the client knows about.
+///
+/// Resizing the sidebar, folding a row, collapsing, hovering and scrolling
+/// change nothing any server is aware of, so no frame arrives to draw them.
+/// `request_repaint` decides only *how* the next frame is blitted, not that
+/// there is one — so without this, client-owned chrome updates its state and
+/// then sits there looking frozen until the server happens to send output.
+///
+/// Replaying the focused server's last pane frame gives `compose_frame`
+/// something to lay the chrome under. The server-lost, diagnostic and timer
+/// paths already do exactly this; local input was the one that did not.
+fn queue_chrome_repaint(
+    state: &ClientState,
+    pending: &mut std::collections::VecDeque<ClientLoopEvent>,
+    focused: &str,
+) {
+    if let Some(frame) = state.pane_frames.get(focused).cloned() {
+        pending.push_back(ClientLoopEvent::FederatedMessage(ServerMessage::Frame(
+            frame,
+        )));
+    }
+}
+
 fn sync_federated_focus(state: &mut ClientState) {
     let focused = state
         .chrome
@@ -1934,6 +1957,7 @@ async fn run_client_loop(
                                 runner.client_mut().focus(&focused);
                             }
                             state.request_repaint();
+                            queue_chrome_repaint(&state, &mut pending_events, &focused);
                             continue;
                         }
                         input_routing::RoutedInput::Forward { handle, data }
@@ -1994,6 +2018,7 @@ async fn run_client_loop(
                                 runner.client_mut().focus(&focused);
                             }
                             state.request_repaint();
+                            queue_chrome_repaint(&state, &mut pending_events, &focused);
                             continue;
                         }
                         input_routing::InputDestination::Forward(handle)

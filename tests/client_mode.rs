@@ -1162,3 +1162,147 @@ fn client_receives_notify_on_agent_state_change() {
 
     cleanup_spawned_herdr(spawned, base);
 }
+
+/// Longest run of the sidebar's horizontal rule, which spans its inner width.
+///
+/// A direct measure of how wide the sidebar is drawn, unlike label text whose
+/// visibility also depends on truncation budgets.
+fn longest_rule_run(text: &str) -> usize {
+    let mut best = 0;
+    let mut run = 0;
+    for ch in text.chars() {
+        if ch == '\u{2500}' {
+            run += 1;
+            best = best.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    best
+}
+
+/// Dragging the sidebar divider must repaint.
+///
+/// Client-owned chrome interactions change nothing any server knows about, so
+/// no frame arrives to draw them. The client used to call `request_repaint`,
+/// which only decides *how* the next frame is blitted, and then `continue` —
+/// so the sidebar width changed in state and the screen never moved. Resizing
+/// the sidebar simply appeared not to work.
+///
+/// Asserting "some output arrived" is not enough: timers and git polling
+/// repaint anyway, and that weaker version passed with the fix removed. This
+/// measures the drawn sidebar itself.
+#[test]
+fn client_owned_sidebar_drag_repaints_without_a_server_frame() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("api.sock");
+    // The server derives this from the API socket path, it is not passed in.
+    let client_socket = runtime_dir.join("api-client.sock");
+
+    let server = spawn_server(&config_home, &runtime_dir, &api_socket, &client_socket);
+    wait_for_socket(&api_socket, Duration::from_secs(10));
+    wait_for_socket(&client_socket, Duration::from_secs(10));
+
+    let created = send_json_request(
+        &api_socket,
+        r#"{"id":"ws","method":"workspace.create","params":{"label":"drag-gate"}}"#,
+    );
+    assert!(created.get("result").is_some(), "{created}");
+
+    let client_config = base.join("client-config");
+    fs::create_dir_all(client_config.join(app_dir_name())).unwrap();
+    fs::write(
+        client_config.join(app_dir_name()).join("config.toml"),
+        "onboarding = false\n[experimental]\nclient_chrome = true\n",
+    )
+    .unwrap();
+
+    let mut client = spawn_client_process_with_args(&client_config, &runtime_dir, &api_socket, &[]);
+    let master = client._master.as_ref().expect("client master");
+    let fd = master.as_raw_fd().expect("client master fd");
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(flags >= 0, "read client PTY flags");
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0,
+        "make client PTY nonblocking"
+    );
+    let mut reader = master.try_clone_reader().expect("clone client PTY reader");
+    let mut writer = master.take_writer().expect("client PTY writer");
+    let mut buf = [0u8; 8192];
+
+    // Wait until the client has drawn its own sidebar at least once.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut before = Vec::new();
+    loop {
+        if longest_rule_run(&visible_pty_text(&before)) > 0 || Instant::now() >= deadline {
+            break;
+        }
+        match reader.read(&mut buf) {
+            Ok(n) if n > 0 => before.extend_from_slice(&buf[..n]),
+            Ok(_) | Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let start_width = longest_rule_run(&visible_pty_text(&before));
+    assert!(
+        start_width > 0,
+        "client never drew its sidebar: {:?}",
+        visible_pty_text(&before)
+    );
+
+    // Enter the focused workspace so a pane holds focus. This is the state a
+    // user is actually in, and the one where routing by mode alone sends every
+    // mouse event to the server instead of to the chrome the client drew.
+    writer.write_all(b"\r").expect("enter workspace");
+    writer.flush().expect("flush enter");
+    thread::sleep(Duration::from_millis(500));
+    while let Ok(n) = reader.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+    }
+
+    // The divider sits at `sidebar.x + sidebar.width - 1`; the default width is
+    // 26, so column 25 zero-based and 26 in SGR's one-based coordinates.
+    // Button 32 is "button 1 held, with motion" — a drag, not a move. The width
+    // is clamped to `sidebar_max_width`, 36 by default.
+    writer.write_all(b"\x1b[<0;26;11M").expect("press divider");
+    writer.flush().expect("flush press");
+    thread::sleep(Duration::from_millis(150));
+    writer.write_all(b"\x1b[<32;36;11M").expect("drag divider");
+    writer.flush().expect("flush drag");
+    thread::sleep(Duration::from_millis(150));
+    writer
+        .write_all(b"\x1b[<0;36;11m")
+        .expect("release divider");
+    writer.flush().expect("flush release");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut after = Vec::new();
+    loop {
+        if longest_rule_run(&visible_pty_text(&after)) > start_width || Instant::now() >= deadline {
+            break;
+        }
+        match reader.read(&mut buf) {
+            Ok(n) if n > 0 => after.extend_from_slice(&buf[..n]),
+            Ok(_) | Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let end_width = longest_rule_run(&visible_pty_text(&after));
+
+    assert!(
+        end_width > start_width,
+        "the sidebar never widened on screen after the divider drag \
+         (start={start_width}, end={end_width}) — the client changed its own \
+         state and did not repaint. after={:?}",
+        visible_pty_text(&after)
+    );
+
+    client.close_master();
+    drop(client);
+    drop(server);
+    cleanup_test_base(&base);
+}

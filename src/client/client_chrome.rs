@@ -209,10 +209,47 @@ impl ClientChrome {
             .handle_mouse(&mut crate::terminal::TerminalRuntimeRegistry::new(), mouse)
     }
 
+    /// Whether every event in this chunk is a mouse event landing on chrome the
+    /// client drew itself.
+    ///
+    /// Mode alone cannot answer "who owns this input" for a pointer. `Terminal`
+    /// is `BoundToFocusedServer`, so routing purely by mode forwards *every*
+    /// byte — including clicks on the sidebar — to the server, whose chrome was
+    /// cropped away precisely because this client draws it. The result is a
+    /// sidebar that renders but ignores every click, scroll and drag for as
+    /// long as a pane holds focus, which is nearly always.
+    ///
+    /// Keys are unaffected: they have no coordinates, and a keystroke while a
+    /// pane is focused belongs to that pane.
+    #[cfg(unix)]
+    fn all_events_land_on_chrome(&self, events: &[crate::raw_input::RawInputEvent]) -> bool {
+        let pane = self.pane_area();
+        !events.is_empty()
+            && events.iter().all(|event| match event {
+                crate::raw_input::RawInputEvent::Mouse(mouse) => {
+                    let inside_pane = mouse.column >= pane.x
+                        && mouse.column < pane.x.saturating_add(pane.width)
+                        && mouse.row >= pane.y
+                        && mouse.row < pane.y.saturating_add(pane.height);
+                    !inside_pane
+                }
+                _ => false,
+            })
+    }
+
     #[cfg(unix)]
     pub(crate) fn route_host_input(&mut self, data: Vec<u8>) -> super::input_routing::RoutedInput {
         let mode = self.state().mode;
         let selected = self.selected_server_handle().map(str::to_owned);
+
+        // Pointer input on client-drawn chrome is the client's regardless of
+        // mode. Checked before the mode router so entering a chrome mode is
+        // never a precondition for the chrome responding to the mouse.
+        let events = crate::raw_input::parse_raw_input_bytes_sync(&data);
+        if self.all_events_land_on_chrome(&events) {
+            return super::input_routing::RoutedInput::Client(events);
+        }
+
         self.input_router.route(mode, selected.as_deref(), data)
     }
 
@@ -487,6 +524,54 @@ mod tests {
         };
         chrome.compute_view();
         chrome
+    }
+
+    /// Mouse input on client-drawn chrome must reach the client while a pane
+    /// holds focus.
+    ///
+    /// `ClientChrome::connect` puts the chrome straight into `Mode::Terminal`
+    /// whenever a workspace is active, which is the normal state. `Terminal` is
+    /// `BoundToFocusedServer`, so routing by mode alone forwards every mouse
+    /// event to the server — whose chrome was cropped away precisely because
+    /// this client draws it, leaving the whole reported area as pane. Clicks,
+    /// scrolls and drags on the sidebar then reach the focused PTY and are
+    /// silently discarded, which is indistinguishable from the sidebar being
+    /// dead.
+    #[cfg(unix)]
+    #[test]
+    fn chrome_mouse_reaches_the_client_even_while_a_pane_is_focused() {
+        use super::super::input_routing::RoutedInput;
+
+        let mut chrome = chrome_with_state(interaction_state(), (120, 40));
+        chrome.state_mut().mode = crate::app::Mode::Terminal;
+        chrome.compute_view();
+
+        let pane = chrome.pane_area();
+        assert!(
+            pane.x > 1,
+            "fixture needs a sidebar to the left of the pane"
+        );
+
+        // SGR press, one column inside the sidebar. Coordinates are one-based
+        // on the wire and zero-based in the event.
+        let on_chrome = format!("\x1b[<0;{};10M", pane.x - 1);
+        assert!(
+            matches!(
+                chrome.route_host_input(on_chrome.into_bytes()),
+                RoutedInput::Client(_)
+            ),
+            "a click on the sidebar must be handled by the client that drew it"
+        );
+
+        // The same press inside the pane still belongs to the pane's server.
+        let in_pane = format!("\x1b[<0;{};10M", pane.x + 5);
+        assert!(
+            matches!(
+                chrome.route_host_input(in_pane.into_bytes()),
+                RoutedInput::Forward { .. } | RoutedInput::Refused { .. }
+            ),
+            "a click inside the pane must not be stolen by the chrome"
+        );
     }
 
     fn action_discriminant(
