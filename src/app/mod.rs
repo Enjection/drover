@@ -378,6 +378,73 @@ fn resolve_effective_theme(
     )
 }
 
+impl state::AppState {
+    /// Build the client-owned half of projected render state from local config.
+    /// Server/runtime fields intentionally keep their inert projected defaults.
+    pub(crate) fn projected_for_client(config: &crate::config::Config) -> Self {
+        let mut state = Self::projected();
+        state.apply_client_config(config);
+        state
+    }
+
+    /// Refresh client-owned config without disturbing projected session or
+    /// interaction state.
+    pub(crate) fn apply_client_config(&mut self, config: &crate::config::Config) {
+        let state = self;
+        let (prefix_code, prefix_mods) = config.prefix_key();
+        state.prefix_code = prefix_code;
+        state.prefix_mods = prefix_mods;
+        state.keybinds = config.keybinds();
+
+        let (sidebar_min_width, sidebar_max_width) = crate::config::validated_sidebar_bounds(
+            config.ui.sidebar_min_width,
+            config.ui.sidebar_max_width,
+        )
+        .unwrap_or((state.sidebar_min_width, state.sidebar_max_width));
+        state.default_sidebar_width = config.ui.sidebar_width;
+        state.sidebar_min_width = sidebar_min_width;
+        state.sidebar_max_width = sidebar_max_width;
+        state.sidebar_width = config
+            .ui
+            .sidebar_width
+            .clamp(sidebar_min_width, sidebar_max_width);
+        state.sidebar_collapsed = config.ui.sidebar_start_collapsed;
+        state.sidebar_collapsed_mode = config.ui.sidebar_collapsed_mode;
+        state.mobile_width_threshold = config.ui.mobile_width_threshold;
+        state.mouse_capture = config.ui.mouse_capture;
+        state.copy_on_select = config.ui.copy_on_select;
+        state.redraw_on_focus_gained = config.ui.redraw_on_focus_gained;
+        state.mouse_scroll_lines = config.ui.mouse_scroll_lines();
+        state.right_click_passthrough_modifiers = config.ui.right_click_passthrough_modifiers();
+        state.confirm_close = config.ui.confirm_close;
+        state.prompt_new_tab_name = config.ui.prompt_new_tab_name;
+        state.prompt_new_workspace_name = config.ui.prompt_new_workspace_name;
+        state.pane_borders = config.ui.pane_borders;
+        state.pane_gaps = config.ui.pane_gaps;
+        state.show_agent_labels_on_pane_borders = config.ui.show_agent_labels_on_pane_borders;
+        state.hide_tab_bar_when_single_tab = config.ui.hide_tab_bar_when_single_tab;
+        state.agent_panel_sort = agent_panel_sort_from_config(config.ui.agent_panel_sort);
+        state.sidebar_agents = config.ui.sidebar.agents.clone();
+        state.sidebar_spaces = config.ui.sidebar.spaces.clone();
+        state.sidebar_fold_glyphs = config.ui.sidebar.fold_glyphs;
+        state.accent = crate::config::parse_color(&config.ui.accent);
+        state.sound = config.ui.sound.clone();
+        state.toast_config = config.ui.toast.clone();
+
+        state.kitty_graphics_enabled = config.experimental.kitty_graphics;
+        state.reveal_hidden_cursor_for_cjk_ime =
+            config.experimental.reveal_hidden_cursor_for_cjk_ime;
+        state.cjk_ime_agent_filter_configured = !config.experimental.cjk_ime_agents.is_empty();
+        state.cjk_ime_agents = parse_cjk_ime_agents(&config.experimental.cjk_ime_agents);
+        state.cjk_ime_cursor_shape = config.experimental.cjk_ime_cursor_shape.to_decscusr();
+        state.switch_ascii_input_source_in_prefix =
+            config.experimental.switch_ascii_input_source_in_prefix;
+
+        state.theme_runtime = theme_runtime_config(config, true);
+        (state.palette, state.theme_name) = resolve_effective_theme(&state.theme_runtime, None);
+    }
+}
+
 impl App {
     pub fn new(
         config: &Config,

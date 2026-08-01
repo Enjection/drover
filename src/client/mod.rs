@@ -29,6 +29,7 @@ mod input;
 pub(crate) mod mode_ownership;
 pub(crate) mod mode_router;
 pub(crate) mod projection;
+pub(crate) mod render;
 pub(crate) mod session_model;
 pub(crate) mod sidebar_layout;
 pub(crate) mod sidebar_source;
@@ -92,10 +93,7 @@ struct ClientLoopConfig {
 
 /// Client-side presentation inputs for self-drawn chrome.
 struct ChromeAppearance {
-    palette: crate::app::state::Palette,
-    spaces: crate::config::SpacesSidebarConfig,
-    fold_glyphs: crate::config::FoldGlyphsConfig,
-    sidebar_width: u16,
+    render_state: crate::app::AppState,
     /// Every server the sidebar should show, this one first.
     ///
     /// Client-side by construction: no server is told it appears in someone's
@@ -1355,6 +1353,11 @@ fn run_client_with_mode(
         loaded_config.config.experimental.kitty_graphics && !direct_attach_requested;
     // Resolved before the config is partially moved into the struct below.
     let chrome_peer_specs = chrome_peers(&loaded_config.config);
+    let chrome_render_state = loaded_config
+        .config
+        .experimental
+        .client_chrome
+        .then(|| crate::app::AppState::projected_for_client(&loaded_config.config));
     let loop_config = ClientLoopConfig {
         sound_config: loaded_config.config.ui.sound,
         mouse_scroll_lines,
@@ -1367,13 +1370,7 @@ fn run_client_with_mode(
         client_chrome: loaded_config.config.experimental.client_chrome && !direct_attach_requested,
         chrome_appearance: loaded_config.config.experimental.client_chrome.then(|| {
             Box::new(ChromeAppearance {
-                palette: crate::app::state::Palette::catppuccin(),
-                spaces: loaded_config.config.ui.sidebar.spaces.clone(),
-                fold_glyphs: loaded_config.config.ui.sidebar.fold_glyphs,
-                sidebar_width: loaded_config.config.ui.sidebar_width.clamp(
-                    loaded_config.config.ui.sidebar_min_width,
-                    loaded_config.config.ui.sidebar_max_width,
-                ),
+                render_state: chrome_render_state.unwrap_or_else(crate::app::AppState::projected),
                 peers: chrome_peer_specs,
             })
         }),
@@ -1554,10 +1551,7 @@ async fn run_client_loop(
         if let Some(appearance) = config.chrome_appearance {
             match client_chrome::ClientChrome::connect(
                 &appearance.peers,
-                appearance.palette,
-                appearance.spaces,
-                appearance.fold_glyphs,
-                appearance.sidebar_width,
+                appearance.render_state,
                 (cols, rows),
             ) {
                 Ok(chrome) => state.chrome = Some(Box::new(chrome)),
@@ -1898,6 +1892,7 @@ async fn run_client_loop(
                         &mut state.sound_config,
                         &mut state.redraw_on_focus_gained,
                         &mut state.draw_host_cursor,
+                        state.chrome.as_deref_mut(),
                         #[cfg(unix)]
                         &mut state.remote_image_paste_key,
                     );
@@ -2042,6 +2037,7 @@ fn reload_local_client_config(
     sound_config: &mut crate::config::SoundConfig,
     redraw_on_focus_gained: &mut bool,
     draw_host_cursor: &mut bool,
+    chrome: Option<&mut client_chrome::ClientChrome>,
     #[cfg(unix)] remote_image_paste_key: &mut Option<(
         crossterm::event::KeyCode,
         crossterm::event::KeyModifiers,
@@ -2054,6 +2050,9 @@ fn reload_local_client_config(
             }
             #[cfg(unix)]
             let loaded_remote_image_paste_key = client_remote_image_paste_key(&loaded.config);
+            if let Some(chrome) = chrome {
+                chrome.apply_client_config(&loaded.config);
+            }
             *sound_config = loaded.config.ui.sound;
             *redraw_on_focus_gained = loaded.config.ui.redraw_on_focus_gained;
             *draw_host_cursor = should_draw_host_cursor(loaded.config.ui.host_cursor);
@@ -3218,6 +3217,7 @@ mod tests {
             &mut sound_config,
             &mut redraw_on_focus_gained,
             &mut draw_host_cursor,
+            None,
             #[cfg(unix)]
             &mut remote_image_paste_key,
         );

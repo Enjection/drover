@@ -217,7 +217,18 @@ pub fn merge_sessions(
     sessions: Vec<(String, ProjectedSession)>,
     focused: impl Into<String>,
 ) -> FederatedProjection {
-    let mut merged = AppState::projected();
+    merge_sessions_with_state(AppState::projected(), sessions, focused)
+}
+
+/// Merge into an existing client-owned state so config and interaction state
+/// survive model refreshes.
+pub fn merge_sessions_with_state(
+    mut merged: AppState,
+    sessions: Vec<(String, ProjectedSession)>,
+    focused: impl Into<String>,
+) -> FederatedProjection {
+    merged.terminals.clear();
+    merged.workspaces.clear();
     let mut facts = HashMap::new();
     for (handle, session) in sessions {
         merged.terminals.extend(session.terminals);

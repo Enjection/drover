@@ -30,7 +30,7 @@ impl PaneId {
 }
 
 /// Snapshot of a pane's position and focus state after layout.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneInfo {
     pub id: PaneId,
     /// Outer rect (including borders if present).
@@ -46,7 +46,7 @@ pub struct PaneInfo {
 }
 
 /// Info about a split boundary, used for mouse drag resize.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SplitBorder {
     /// Position of the divider line (x for horizontal split, y for vertical).
     pub pos: u16,

@@ -34,8 +34,8 @@ use super::api_chrome::ApiChromeSource;
 use super::compositor::{compose, ComposedCursor};
 pub use super::federation::ServerOrigin;
 use super::federation::{FederatedModel, ServerHealth};
+use super::projection::{merge_sessions_with_state, project_session, ProjectionIds};
 use super::tree::{tree_rows, TreeRow, TreeState};
-use super::tree_render::{render_tree_lines, HeaderStyle, TreeStyles};
 use crate::protocol::FrameData;
 
 /// One server the sidebar is showing.
@@ -60,16 +60,8 @@ pub struct ClientChrome {
     federation: FederatedModel,
     peers: Vec<Peer>,
     tree: TreeState,
-    palette: crate::app::state::Palette,
-    spaces: crate::config::SpacesSidebarConfig,
-    fold_glyphs: crate::config::FoldGlyphsConfig,
-    /// The width from configuration, kept apart from the width in use.
-    ///
-    /// Clamping in place would make narrowing permanent: the sidebar would
-    /// shrink to fit a small terminal and never grow back when it was widened
-    /// again, because there would be nothing left saying how wide it should be.
-    configured_width: u16,
-    sidebar_width: u16,
+    projection_ids: ProjectionIds,
+    render_state: crate::app::AppState,
     terminal: (u16, u16),
 }
 
@@ -81,10 +73,7 @@ impl ClientChrome {
     /// a federated sidebar, not a reason to refuse to draw one.
     pub fn connect(
         peers: &[PeerSpec],
-        palette: crate::app::state::Palette,
-        spaces: crate::config::SpacesSidebarConfig,
-        fold_glyphs: crate::config::FoldGlyphsConfig,
-        sidebar_width: u16,
+        render_state: crate::app::AppState,
         terminal: (u16, u16),
     ) -> std::io::Result<Self> {
         let mut federation = FederatedModel::new();
@@ -128,28 +117,35 @@ impl ClientChrome {
             tree.select_key(first.key());
         }
 
-        Ok(Self {
+        let mut chrome = Self {
             federation,
             peers: connected,
             tree,
-            palette,
-            spaces,
-            fold_glyphs,
-            configured_width: sidebar_width,
-            sidebar_width: sidebar_width.min(terminal.0),
+            projection_ids: ProjectionIds::default(),
+            render_state,
             terminal,
-        })
+        };
+        chrome.rebuild_projection();
+        if chrome.render_state.active.is_some() {
+            chrome.render_state.mode = crate::app::Mode::Terminal;
+        }
+        chrome.compute_view();
+        Ok(chrome)
     }
 
     /// The room left for pane content — what the server is told to size panes to.
     pub fn pane_area(&self) -> Rect {
-        let width = self.terminal.0.saturating_sub(self.sidebar_width);
-        Rect::new(self.sidebar_width, 0, width, self.terminal.1)
+        self.render_state.view.terminal_area
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.terminal = (cols, rows);
-        self.sidebar_width = self.configured_width.min(cols);
+        self.compute_view();
+    }
+
+    pub fn apply_client_config(&mut self, config: &crate::config::Config) {
+        self.render_state.apply_client_config(config);
+        self.compute_view();
     }
 
     pub fn rows(&self) -> Vec<TreeRow> {
@@ -213,39 +209,20 @@ impl ClientChrome {
             let rows = tree_rows(&self.federation, &self.tree);
             let previous = self.tree.selected_index(&rows).unwrap_or(0);
             self.tree.reanchor(&rows, previous);
+            self.rebuild_projection();
+            self.compute_view();
         }
         Ok(changed)
     }
 
     /// Draws the sidebar and lays the server's pane content over it.
-    pub fn compose_frame(&self, pane: &FrameData) -> FrameData {
+    pub fn compose_frame(&mut self, pane: &FrameData) -> FrameData {
         let area = Rect::new(0, 0, self.terminal.0, self.terminal.1);
-        let mut buffer = ratatui::buffer::Buffer::empty(area);
-
-        let styles = TreeStyles {
-            palette: &self.palette,
-            spaces: &self.spaces,
-            header: HeaderStyle::default(),
-            fold_glyphs: self.fold_glyphs,
-            // Only worth saying when there is a choice: one server has nothing
-            // to be distinguished from, and headers are hidden then anyway.
-            show_origin: self.federation.servers().len() > 1,
-        };
-        let lines = render_tree_lines(
-            &self.federation,
-            &self.tree,
-            &styles,
-            usize::from(self.sidebar_width),
+        let buffer = super::render::render_client_frame(
+            &mut self.render_state,
+            &crate::terminal::TerminalRuntimeRegistry::new(),
+            area,
         );
-        for (index, line) in lines.iter().enumerate() {
-            let Ok(y) = u16::try_from(index) else {
-                break;
-            };
-            if y >= self.terminal.1 {
-                break;
-            }
-            buffer.set_line(0, y, line, self.sidebar_width);
-        }
 
         // The server already cropped its chrome away, so its cursor is
         // pane-local and belongs to the pane.
@@ -254,6 +231,35 @@ impl ClientChrome {
             None => ComposedCursor::None,
         };
         compose(&buffer, pane, self.pane_area(), cursor)
+    }
+
+    fn rebuild_projection(&mut self) {
+        let sessions = self
+            .federation
+            .servers()
+            .iter()
+            .map(|server| {
+                (
+                    server.handle.clone(),
+                    project_session(&server.handle, &server.model, &mut self.projection_ids),
+                )
+            })
+            .collect();
+        let focused = self
+            .peers
+            .first()
+            .map(|peer| peer.handle.clone())
+            .unwrap_or_default();
+        let state = std::mem::replace(&mut self.render_state, crate::app::AppState::projected());
+        self.render_state = merge_sessions_with_state(state, sessions, focused).merged;
+    }
+
+    fn compute_view(&mut self) {
+        crate::ui::compute_view_without_resizing_panes(
+            &mut self.render_state,
+            &crate::terminal::TerminalRuntimeRegistry::new(),
+            Rect::new(0, 0, self.terminal.0, self.terminal.1),
+        );
     }
 
     pub fn row_count(&self) -> usize {
@@ -287,16 +293,16 @@ mod tests {
     }
 
     fn chrome_for_resize() -> ClientChrome {
+        let mut state = crate::app::AppState::projected();
+        state.sidebar_width = 26;
+        state.default_sidebar_width = 26;
         ClientChrome::connect(
             &[PeerSpec {
                 handle: "local".into(),
                 api_socket: "/nonexistent/a.sock".into(),
                 origin: ServerOrigin::local(None),
             }],
-            crate::app::state::Palette::catppuccin(),
-            crate::config::SpacesSidebarConfig::default(),
-            crate::config::FoldGlyphsConfig::default(),
-            26,
+            state,
             (100, 30),
         )
         .expect("connect")
@@ -306,12 +312,16 @@ mod tests {
     /// left it stuck at whatever the smallest terminal had been — the
     /// configured width was gone and nothing could restore it.
     #[test]
-    fn a_sidebar_narrowed_by_a_small_terminal_grows_back() {
+    fn a_narrow_mobile_layout_returns_to_configured_desktop_width() {
         let mut chrome = chrome_for_resize();
         assert_eq!(chrome.pane_area().x, 26);
 
         chrome.resize(20, 30);
-        assert_eq!(chrome.pane_area().x, 20, "clamped to the narrow terminal");
+        assert_eq!(
+            chrome.pane_area().x,
+            0,
+            "narrow terminals use mobile layout"
+        );
 
         chrome.resize(100, 30);
         assert_eq!(
@@ -321,8 +331,9 @@ mod tests {
         );
     }
 
-    /// Whatever the size, the sidebar and pane exactly cover the terminal —
-    /// a lost column shows as a permanent blank stripe.
+    /// Whatever the size, chrome geometry reaches the terminal's right and
+    /// bottom edges. Desktop reserves a sidebar/tab row; mobile reserves its
+    /// header, so pane height alone is intentionally not the full height.
     #[test]
     fn every_resize_leaves_the_sidebar_and_pane_covering_the_terminal() {
         let mut chrome = chrome_for_resize();
@@ -330,8 +341,24 @@ mod tests {
             chrome.resize(cols, rows);
             let pane = chrome.pane_area();
             assert_eq!(pane.x + pane.width, cols, "columns lost at {cols}x{rows}");
-            assert_eq!(pane.height, rows);
+            assert_eq!(pane.y + pane.height, rows, "rows lost at {cols}x{rows}");
         }
+    }
+
+    #[test]
+    fn local_client_config_updates_standard_render_geometry() {
+        let mut chrome = chrome_for_resize();
+        let mut config = crate::config::Config::default();
+        config.ui.sidebar_width = 31;
+        config.ui.sidebar_min_width = 18;
+        config.ui.sidebar_max_width = 36;
+        config.ui.mobile_width_threshold = 40;
+
+        chrome.apply_client_config(&config);
+
+        assert_eq!(chrome.pane_area().x, 31);
+        assert_eq!(chrome.render_state.sidebar_width, 31);
+        assert_eq!(chrome.render_state.mobile_width_threshold, 40);
     }
 
     /// A peer that cannot be reached must not stop the sidebar existing. One
@@ -344,10 +371,7 @@ mod tests {
                 api_socket: "/nonexistent/herdr-api.sock".into(),
                 origin: ServerOrigin::local(None),
             }],
-            crate::app::state::Palette::catppuccin(),
-            crate::config::SpacesSidebarConfig::default(),
-            crate::config::FoldGlyphsConfig::default(),
-            26,
+            crate::app::AppState::projected(),
             (100, 30),
         )
         .expect("an unreachable peer is not an error");
@@ -375,10 +399,7 @@ mod tests {
                     origin: ServerOrigin::local(None),
                 },
             ],
-            crate::app::state::Palette::catppuccin(),
-            crate::config::SpacesSidebarConfig::default(),
-            crate::config::FoldGlyphsConfig::default(),
-            26,
+            crate::app::AppState::projected(),
             (100, 30),
         )
         .expect("unreachable peers are not an error");
@@ -413,10 +434,7 @@ mod tests {
                     origin: ServerOrigin::local(None),
                 },
             ],
-            crate::app::state::Palette::catppuccin(),
-            crate::config::SpacesSidebarConfig::default(),
-            crate::config::FoldGlyphsConfig::default(),
-            26,
+            crate::app::AppState::projected(),
             (100, 30),
         )
         .expect("connect");
@@ -433,10 +451,7 @@ mod tests {
                 api_socket: "/nonexistent/a.sock".into(),
                 origin: ServerOrigin::local(None),
             }],
-            crate::app::state::Palette::catppuccin(),
-            crate::config::SpacesSidebarConfig::default(),
-            crate::config::FoldGlyphsConfig::default(),
-            26,
+            crate::app::AppState::projected(),
             (100, 30),
         )
         .expect("connect");

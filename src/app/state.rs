@@ -772,6 +772,7 @@ pub enum ViewLayout {
     Mobile,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct ViewState {
     pub layout: ViewLayout,
     pub sidebar_rect: Rect,
