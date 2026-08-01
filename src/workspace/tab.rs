@@ -54,6 +54,29 @@ pub struct Tab {
 }
 
 impl Tab {
+    /// Build a single-pane tab for a client-side projection without spawning a PTY.
+    // Phase 0 lands the constructor before Phase 1 wires the production projection caller.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn projected(number: usize, root_pane: PaneId, terminal_id: TerminalId) -> Self {
+        let (events, _) = mpsc::channel(64);
+        let mut panes = HashMap::new();
+        panes.insert(root_pane, PaneState::new(terminal_id));
+        Self {
+            custom_name: None,
+            color: None,
+            number,
+            root_pane,
+            layout: TileLayout::from_saved(Node::Pane(root_pane), root_pane),
+            panes,
+            #[cfg(test)]
+            runtimes: HashMap::new(),
+            zoomed: false,
+            events,
+            render_notify: Arc::new(Notify::new()),
+            render_dirty: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub fn new(
         number: usize,
         initial_cwd: PathBuf,

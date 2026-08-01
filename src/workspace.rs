@@ -229,6 +229,43 @@ impl DerefMut for Workspace {
 }
 
 impl Workspace {
+    /// Build a one-tab client-side projection without probing Git or spawning a PTY.
+    // Phase 0 lands the constructor before Phase 1 wires the production projection caller.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn projected(
+        id: String,
+        custom_name: Option<String>,
+        identity_cwd: PathBuf,
+        tab: Tab,
+    ) -> Self {
+        let root_pane = tab.root_pane;
+        let next_public_tab_number = tab.number.saturating_add(1);
+        let mut public_pane_numbers = HashMap::new();
+        public_pane_numbers.insert(root_pane, 1);
+        Self {
+            id,
+            custom_name,
+            color: None,
+            identity_cwd: identity_cwd.clone(),
+            cached_identity_cwd: identity_cwd.clone(),
+            cached_auto_label: fallback_label_from_cwd(&identity_cwd),
+            cached_git_status_key: identity_cwd,
+            cached_git_branch: None,
+            cached_git_ahead_behind: None,
+            cached_git_space: None,
+            worktree_space: None,
+            metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
+            metadata_token_sequences: HashMap::new(),
+            public_pane_numbers,
+            next_public_pane_number: 2,
+            next_public_tab_number,
+            tabs: vec![tab],
+            active_tab: 0,
+            #[cfg(test)]
+            test_runtimes: HashMap::new(),
+        }
+    }
+
     fn adjust_active_tab_after_removal(&mut self, removed_idx: usize) {
         if self.tabs.is_empty() {
             self.active_tab = 0;

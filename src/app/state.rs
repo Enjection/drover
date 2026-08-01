@@ -1934,14 +1934,11 @@ pub fn key_matches(
     )
 }
 
-// ---------------------------------------------------------------------------
-// Test helpers
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
 impl AppState {
-    /// Create an AppState for testing — no channels, no PTYs.
-    pub fn test_new() -> Self {
+    /// Create an empty client-side projection — pure data, with no channels or PTYs.
+    // Phase 0 lands the constructor before Phase 1 wires the production projection caller.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn projected() -> Self {
         Self {
             terminals: std::collections::HashMap::new(),
             direct_attach_resize_locks: std::collections::HashSet::new(),
@@ -2113,6 +2110,18 @@ impl AppState {
             session_dirty: false,
             terminal_runtime_shutdowns: Vec::new(),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+impl AppState {
+    /// Create an AppState for testing — no channels, no PTYs.
+    pub fn test_new() -> Self {
+        Self::projected()
     }
 
     /// Populate missing `TerminalState` entries for every pane so tests that

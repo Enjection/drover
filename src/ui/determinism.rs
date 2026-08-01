@@ -76,7 +76,9 @@ pub fn differing_rows(left: &[String], right: &[String]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::Workspace;
+    use crate::layout::PaneId;
+    use crate::terminal::TerminalId;
+    use crate::workspace::{Tab, Workspace};
 
     fn session() -> AppState {
         let mut state = AppState::test_new();
@@ -85,6 +87,28 @@ mod tests {
         state.active = Some(0);
         pin(&mut state, TimeVarying::default());
         state
+    }
+
+    #[test]
+    fn projected_state_with_workspace_renders_without_a_pty() {
+        let pane_id = PaneId::alloc();
+        let tab = Tab::projected(1, pane_id, TerminalId::alloc());
+        let workspace = Workspace::projected(
+            "projected-workspace".to_string(),
+            Some("projected".to_string()),
+            std::path::PathBuf::from("/projected"),
+            tab,
+        );
+        let mut state = AppState::projected();
+        state.workspaces.push(workspace);
+        state.active = Some(0);
+
+        let frame = snapshot(&mut state, 100, 30);
+
+        assert!(
+            frame.iter().any(|row| row.contains("projected")),
+            "a PTY-free projected workspace should be visible in the rendered chrome"
+        );
     }
 
     /// The result that decides whether criterion 10 is affordable: with
