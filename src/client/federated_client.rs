@@ -11,15 +11,12 @@
 //! timing. Wiring it to real transports is a separate concern with a separate
 //! set of failure modes.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
 use super::arbitration::{ClipboardPolicy, GlobalArbiter, IgnoreReason, Verdict};
 use super::federation::{FederatedModel, HandleError};
 use super::graphics_ids::{remap_graphics_ids, GraphicsIdMap};
 use super::inbox::ConnectionInbox;
-use crate::api::schema::EventEnvelope;
 use crate::protocol::ServerMessage;
 
 /// Something the client should do as a result of servicing connections.
@@ -87,6 +84,7 @@ impl FederatedClient {
         self.arbiter.focus(handle);
     }
 
+    #[cfg(test)]
     pub fn federation(&self) -> &FederatedModel {
         &self.federation
     }
@@ -103,17 +101,6 @@ impl FederatedClient {
         match self.inboxes.get_mut(handle) {
             Some(inbox) => {
                 inbox.accept(message);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Applies an API event to the sending server's own model.
-    pub fn apply_event(&mut self, handle: &str, envelope: &EventEnvelope) -> bool {
-        match self.federation.server_mut(handle) {
-            Some(server) => {
-                server.model.apply(envelope);
                 true
             }
             None => false,

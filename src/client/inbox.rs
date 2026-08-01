@@ -12,8 +12,6 @@
 //! so coalescing loses nothing a user could have seen, while dropping a
 //! clipboard write or a shutdown notice would lose something real.
 
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
 
 use crate::protocol::ServerMessage;
@@ -38,6 +36,7 @@ pub fn classify(message: &ServerMessage) -> MessageClass {
 
 /// How a connection is coping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub enum ConnectionHealth {
     Healthy,
     /// Renders are arriving faster than they are consumed. Normal under load,
@@ -53,18 +52,26 @@ pub enum ConnectionHealth {
 pub struct ConnectionInbox {
     control: VecDeque<ServerMessage>,
     render: Option<ServerMessage>,
+    #[cfg(test)]
     control_limit: usize,
+    #[cfg(test)]
     coalesced_renders: u64,
+    #[cfg(test)]
     peak_control: usize,
 }
 
 impl ConnectionInbox {
     pub fn new(control_limit: usize) -> Self {
+        #[cfg(not(test))]
+        let _ = control_limit;
         Self {
             control: VecDeque::new(),
             render: None,
+            #[cfg(test)]
             control_limit,
+            #[cfg(test)]
             coalesced_renders: 0,
+            #[cfg(test)]
             peak_control: 0,
         }
     }
@@ -74,12 +81,18 @@ impl ConnectionInbox {
         match classify(&message) {
             MessageClass::Render => {
                 if self.render.replace(message).is_some() {
-                    self.coalesced_renders += 1;
+                    #[cfg(test)]
+                    {
+                        self.coalesced_renders += 1;
+                    }
                 }
             }
             MessageClass::Control => {
                 self.control.push_back(message);
-                self.peak_control = self.peak_control.max(self.control.len());
+                #[cfg(test)]
+                {
+                    self.peak_control = self.peak_control.max(self.control.len());
+                }
             }
         }
     }
@@ -95,6 +108,7 @@ impl ConnectionInbox {
         self.render.take()
     }
 
+    #[cfg(test)]
     pub fn health(&self) -> ConnectionHealth {
         if self.control.len() > self.control_limit {
             ConnectionHealth::ControlBacklog
@@ -106,18 +120,22 @@ impl ConnectionInbox {
     }
 
     /// How many frames were superseded before anyone looked at them.
+    #[cfg(test)]
     pub fn coalesced_renders(&self) -> u64 {
         self.coalesced_renders
     }
 
+    #[cfg(test)]
     pub fn pending_control(&self) -> usize {
         self.control.len()
     }
 
+    #[cfg(test)]
     pub fn has_pending_render(&self) -> bool {
         self.render.is_some()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.control.is_empty() && self.render.is_none()
     }
