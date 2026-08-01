@@ -21,7 +21,6 @@ pub(crate) mod config_ownership;
 pub(crate) mod cursor;
 pub(crate) mod drag;
 pub(crate) mod federated_client;
-#[cfg(unix)]
 pub(crate) mod federated_runner;
 pub(crate) mod federation;
 pub(crate) mod graphics_ids;
@@ -38,7 +37,7 @@ pub(crate) mod sidebar_source;
 pub(crate) mod tree;
 pub(crate) mod tree_render;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Write as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -289,6 +288,15 @@ struct ClientState {
     /// Self-drawn chrome, when `experimental.client_chrome` is on and the API
     /// socket was reachable. `None` means the server draws chrome as always.
     chrome: Option<Box<client_chrome::ClientChrome>>,
+    /// Per-server wire readers, writers and arbitration while client-drawn
+    /// chrome is active. The primary reader remains in this loop and feeds the
+    /// same driver; additional peers own reader threads in the runner.
+    federation: Option<Box<federated_runner::FederatedRunner>>,
+    primary_handle: Option<String>,
+    /// Latest semantic pane frame per server, retained so client-owned chrome
+    /// can repaint on API-only changes and focus switches without waiting for
+    /// the newly focused pane to emit output.
+    pane_frames: HashMap<String, crate::protocol::FrameData>,
 }
 
 #[derive(Debug, Default)]
@@ -422,6 +430,79 @@ fn attach_scroll_action(
 impl ClientState {
     fn request_repaint(&mut self) {
         self.repaint_pending = true;
+    }
+}
+
+fn sync_federated_focus(state: &mut ClientState) {
+    let focused = state
+        .chrome
+        .as_ref()
+        .map(|chrome| chrome.focused_handle().to_owned());
+    if let (Some(focused), Some(runner)) = (focused, state.federation.as_mut()) {
+        runner.client_mut().focus(&focused);
+    }
+}
+
+fn queue_federated_effects(
+    state: &mut ClientState,
+    pending: &mut VecDeque<ClientLoopEvent>,
+    effects: Vec<federated_client::Effect>,
+) {
+    let focused = state
+        .federation
+        .as_ref()
+        .and_then(|runner| runner.client().focused())
+        .map(str::to_owned);
+    for effect in effects {
+        match effect {
+            federated_client::Effect::Render { handle, message } => {
+                if let ServerMessage::Frame(frame) = &message {
+                    state.pane_frames.insert(handle.clone(), frame.clone());
+                }
+                let pane_output = matches!(
+                    message,
+                    ServerMessage::Frame(_)
+                        | ServerMessage::Terminal(_)
+                        | ServerMessage::Graphics { .. }
+                        | ServerMessage::PaneCursor { .. }
+                );
+                if !pane_output || focused.as_deref() == Some(handle.as_str()) {
+                    pending.push_back(ClientLoopEvent::FederatedMessage(message));
+                }
+            }
+            federated_client::Effect::Global { message, .. } => {
+                pending.push_back(ClientLoopEvent::FederatedMessage(message));
+            }
+            federated_client::Effect::Refused { handle, reason } => {
+                warn!(%handle, ?reason, "refused global effect from federated server");
+            }
+            federated_client::Effect::DeleteGraphics(ids) => {
+                if state.kitty_graphics_enabled {
+                    let mut stdout = io::stdout();
+                    for id in ids {
+                        let _ = write!(stdout, "\x1b_Ga=d,d=I,i={id},q=2;\x1b\\");
+                    }
+                    let _ = stdout.flush();
+                }
+            }
+            federated_client::Effect::ServerLost { handle, reason } => {
+                if let Some(chrome) = state.chrome.as_mut() {
+                    chrome.mark_wire_lost(&handle, reason.clone());
+                }
+                state.request_repaint();
+                warn!(%handle, ?reason, "federated server wire disconnected");
+                if let Some(frame) = state
+                    .chrome
+                    .as_ref()
+                    .and_then(|chrome| state.pane_frames.get(chrome.focused_handle()))
+                    .cloned()
+                {
+                    pending.push_back(ClientLoopEvent::FederatedMessage(ServerMessage::Frame(
+                        frame,
+                    )));
+                }
+            }
+        }
     }
 }
 
@@ -1037,6 +1118,8 @@ enum ClientLoopEvent {
     Resize(u16, u16, u32, u32),
     /// Server message received.
     ServerMessage(ServerMessage),
+    /// Message already attributed and arbitrated by the federation driver.
+    FederatedMessage(ServerMessage),
     /// Server reader thread exited (connection lost).
     ServerDisconnected,
     /// Timer tick.
@@ -1551,6 +1634,9 @@ async fn run_client_loop(
         repaint_pending: false,
         draw_host_cursor,
         chrome: None,
+        federation: None,
+        primary_handle: None,
+        pane_frames: HashMap::new(),
     };
 
     // Self-drawn chrome is best-effort: if the API socket is unreachable the
@@ -1563,7 +1649,52 @@ async fn run_client_loop(
                 appearance.input_app,
                 (cols, rows),
             ) {
-                Ok(chrome) => state.chrome = Some(Box::new(chrome)),
+                Ok(chrome) => {
+                    let primary = chrome.primary_handle().map(str::to_owned);
+                    let focused = chrome.focused_handle().to_owned();
+                    let pane = chrome.pane_area();
+                    let wires: Vec<(String, std::path::PathBuf)> = chrome
+                        .wire_peers()
+                        .map(|(handle, socket)| (handle.to_owned(), socket.to_owned()))
+                        .collect();
+                    let mut runner = federated_runner::FederatedRunner::new(
+                        federated_client::FederatedClient::new(
+                            arbitration::ClipboardPolicy::FocusedServerOnly,
+                            64,
+                        ),
+                    );
+                    if let Some(primary) = primary.as_deref() {
+                        if let Err(err) = runner.register_external(primary) {
+                            warn!(%primary, ?err, "could not register primary federated wire");
+                        }
+                    }
+                    runner.client_mut().focus(&focused);
+                    for (handle, socket) in wires {
+                        if primary.as_deref() == Some(handle.as_str()) {
+                            continue;
+                        }
+                        let transport = crate::transport::LocalTransport::new(
+                            crate::transport::Endpoint::path(socket.clone()),
+                        );
+                        if let Err(err) = runner.attach_with_geometry(
+                            handle.clone(),
+                            &transport,
+                            cols,
+                            rows,
+                            pane.width,
+                            pane.height,
+                        ) {
+                            let reason = err.to_string();
+                            let _ = runner
+                                .client_mut()
+                                .lose_server(&handle, Some(reason.clone()));
+                            warn!(%handle, socket = %socket.display(), %reason, "could not attach federated wire");
+                        }
+                    }
+                    state.federation = Some(Box::new(runner));
+                    state.primary_handle = primary;
+                    state.chrome = Some(Box::new(chrome));
+                }
                 Err(err) => {
                     warn!(err = %err, "client chrome unavailable; using server chrome");
                 }
@@ -1658,12 +1789,16 @@ async fn run_client_loop(
     // This (foreground) client owns the prefix ASCII input-source switch; a no-op on non-macOS.
     use crate::platform::PrefixInputSource;
     let mut prefix_input_source = crate::platform::RealPrefixInputSource::default();
+    let mut pending_events = VecDeque::new();
 
     // Main event loop.
     while !should_quit.load(Ordering::Acquire) {
-        let event = tokio::select! {
-            ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
-            _ = tokio::time::sleep(Duration::from_millis(100)) => ClientLoopEvent::Timer,
+        let event = match pending_events.pop_front() {
+            Some(event) => event,
+            None => tokio::select! {
+                ev = event_rx.recv() => ev.unwrap_or(ClientLoopEvent::Timer),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => ClientLoopEvent::Timer,
+            },
         };
 
         match event {
@@ -1768,6 +1903,10 @@ async fn run_client_loop(
                     match chrome.route_host_input(data) {
                         input_routing::RoutedInput::Client(events) => {
                             chrome.apply_client_input(events);
+                            let focused = chrome.focused_handle().to_owned();
+                            if let Some(runner) = state.federation.as_mut() {
+                                runner.client_mut().focus(&focused);
+                            }
                             state.request_repaint();
                             continue;
                         }
@@ -1776,8 +1915,19 @@ async fn run_client_loop(
                         {
                             data
                         }
-                        input_routing::RoutedInput::Forward { handle, .. } => {
-                            warn!(%handle, "remote pane input refused until its wire is connected");
+                        input_routing::RoutedInput::Forward { handle, data } => {
+                            let result = state.federation.as_mut().map_or_else(
+                                || {
+                                    Err(io::Error::new(
+                                        io::ErrorKind::NotConnected,
+                                        "federated wire driver is unavailable",
+                                    ))
+                                },
+                                |runner| runner.send(&handle, &ClientMessage::Input { data }),
+                            );
+                            if let Err(err) = result {
+                                warn!(%handle, %err, "could not forward input to federated server");
+                            }
                             continue;
                         }
                         input_routing::RoutedInput::Refused { mode } => {
@@ -1813,13 +1963,35 @@ async fn run_client_loop(
                     match chrome.input_destination() {
                         input_routing::InputDestination::Client => {
                             chrome.apply_client_input(raw_events);
+                            let focused = chrome.focused_handle().to_owned();
+                            if let Some(runner) = state.federation.as_mut() {
+                                runner.client_mut().focus(&focused);
+                            }
                             state.request_repaint();
                             continue;
                         }
                         input_routing::InputDestination::Forward(handle)
                             if primary.as_deref() == Some(handle.as_str()) => {}
                         input_routing::InputDestination::Forward(handle) => {
-                            warn!(%handle, "remote pane input refused until its wire is connected");
+                            let result = state.federation.as_mut().map_or_else(
+                                || {
+                                    Err(io::Error::new(
+                                        io::ErrorKind::NotConnected,
+                                        "federated wire driver is unavailable",
+                                    ))
+                                },
+                                |runner| {
+                                    runner.send(
+                                        &handle,
+                                        &ClientMessage::InputEvents {
+                                            events: events.clone(),
+                                        },
+                                    )
+                                },
+                            );
+                            if let Err(err) = result {
+                                warn!(%handle, %err, "could not forward input to federated server");
+                            }
                             continue;
                         }
                         input_routing::InputDestination::Refused(mode) => {
@@ -1844,6 +2016,11 @@ async fn run_client_loop(
                 if let Err(e) = write_to_server(&mut write_stream, &msg) {
                     return Err(ClientError::ConnectionLost(e));
                 }
+                if let Some(runner) = state.federation.as_mut() {
+                    for (handle, err) in runner.broadcast(&msg) {
+                        warn!(%handle, %err, "could not resize federated server");
+                    }
+                }
                 // Self-drawn chrome owns the sidebar's width, so the server
                 // cannot work out the new pane area on its own — it only ever
                 // hears the whole terminal. Without this the client composes
@@ -1860,137 +2037,188 @@ async fn run_client_loop(
                     if let Err(e) = write_to_server(&mut write_stream, &geometry) {
                         return Err(ClientError::ConnectionLost(e));
                     }
+                    if let Some(runner) = state.federation.as_mut() {
+                        for (handle, err) in
+                            runner.broadcast_chrome_geometry(pane.width, pane.height)
+                        {
+                            warn!(%handle, %err, "could not update federated chrome geometry");
+                        }
+                    }
                 }
             }
-            ClientLoopEvent::ServerMessage(msg) => match msg {
-                // The thin client lets the server resolve the cursor for it, so
-                // it has no use for the per-pane inputs. Ignored rather than
-                // treated as unexpected: a server may send these to whichever
-                // client asked, and this one simply did not.
-                ServerMessage::PaneCursor { .. } => {}
-                ServerMessage::Frame(frame_data) => {
-                    // With self-drawn chrome the server sends pane content
-                    // only, so the sidebar is drawn here and the pane laid over
-                    // it before anything reaches the blit encoder — which still
-                    // sees one full-terminal frame, exactly as before.
-                    let frame_data = match state.chrome.as_mut() {
-                        Some(chrome) => {
-                            let _ = chrome.poll(Duration::from_millis(2));
-                            chrome.compose_frame(&frame_data)
-                        }
-                        None => frame_data,
-                    };
-                    let frame_data = if state.draw_host_cursor {
-                        render_ansi::frame_with_drawn_cursor(frame_data)
-                    } else {
-                        frame_data
-                    };
-                    let encoded = if state.draw_host_cursor {
-                        state.blit_encoder.encode_with_suppressed_visible_cursor(
-                            &frame_data,
-                            state.repaint_pending,
-                        )
-                    } else {
-                        state
-                            .blit_encoder
-                            .encode(&frame_data, state.repaint_pending)
-                    };
-                    let mut stdout = io::stdout();
-                    let graphics = if state.kitty_graphics_enabled {
-                        frame_data.graphics.as_slice()
-                    } else {
-                        &[]
-                    };
-                    let _ =
-                        write_encoded_frame_with_graphics(&mut stdout, &encoded.bytes, graphics);
-                    let _ = stdout.flush();
-                    state.blit_encoder.commit(frame_data, encoded);
-                    state.repaint_pending = false;
+            ClientLoopEvent::ServerMessage(msg) if state.federation.is_some() => {
+                if let (Some(handle), Some(runner)) =
+                    (state.primary_handle.as_deref(), state.federation.as_mut())
+                {
+                    let _ = runner.deliver_external(handle, msg);
                 }
-                ServerMessage::Terminal(frame) => {
-                    if state.kitty_graphics_enabled && contains_kitty_graphics_bytes(&frame.bytes) {
-                        record_received_kitty_graphics(&frame.bytes);
-                    }
-                    let mut stdout = io::stdout();
-                    let _ = stdout.write_all(&frame.bytes);
-                    let _ = stdout.flush();
-                }
-                ServerMessage::Graphics { bytes } => {
-                    if state.kitty_graphics_enabled {
-                        record_received_kitty_graphics(&bytes);
+            }
+            ClientLoopEvent::ServerMessage(msg) | ClientLoopEvent::FederatedMessage(msg) => {
+                match msg {
+                    // The thin client lets the server resolve the cursor for it, so
+                    // it has no use for the per-pane inputs. Ignored rather than
+                    // treated as unexpected: a server may send these to whichever
+                    // client asked, and this one simply did not.
+                    ServerMessage::PaneCursor { .. } => {}
+                    ServerMessage::Frame(frame_data) => {
+                        // With self-drawn chrome the server sends pane content
+                        // only, so the sidebar is drawn here and the pane laid over
+                        // it before anything reaches the blit encoder — which still
+                        // sees one full-terminal frame, exactly as before.
+                        let frame_data = match state.chrome.as_mut() {
+                            Some(chrome) => {
+                                let _ = chrome.poll(Duration::from_millis(2));
+                                chrome.compose_frame(&frame_data)
+                            }
+                            None => frame_data,
+                        };
+                        let frame_data = if state.draw_host_cursor {
+                            render_ansi::frame_with_drawn_cursor(frame_data)
+                        } else {
+                            frame_data
+                        };
+                        let encoded = if state.draw_host_cursor {
+                            state.blit_encoder.encode_with_suppressed_visible_cursor(
+                                &frame_data,
+                                state.repaint_pending,
+                            )
+                        } else {
+                            state
+                                .blit_encoder
+                                .encode(&frame_data, state.repaint_pending)
+                        };
                         let mut stdout = io::stdout();
-                        let _ = stdout.write_all(&bytes);
+                        let graphics = if state.kitty_graphics_enabled {
+                            frame_data.graphics.as_slice()
+                        } else {
+                            &[]
+                        };
+                        let _ = write_encoded_frame_with_graphics(
+                            &mut stdout,
+                            &encoded.bytes,
+                            graphics,
+                        );
+                        let _ = stdout.flush();
+                        state.blit_encoder.commit(frame_data, encoded);
+                        state.repaint_pending = false;
+                    }
+                    ServerMessage::Terminal(frame) => {
+                        if state.kitty_graphics_enabled
+                            && contains_kitty_graphics_bytes(&frame.bytes)
+                        {
+                            record_received_kitty_graphics(&frame.bytes);
+                        }
+                        let mut stdout = io::stdout();
+                        let _ = stdout.write_all(&frame.bytes);
                         let _ = stdout.flush();
                     }
-                }
-                ServerMessage::ServerShutdown { reason } => {
-                    return Err(ClientError::ServerShutdown { reason });
-                }
-                ServerMessage::Notify {
-                    kind,
-                    message,
-                    body,
-                } => {
-                    handle_notify(kind, &message, body.as_deref(), &state.sound_config);
-                }
-                ServerMessage::Clipboard { data } => {
-                    forward_clipboard(&data);
-                    let _ = io::stdout().flush();
-                }
-                ServerMessage::WindowTitle { title } => {
-                    write_window_title(title.as_deref());
-                    let _ = io::stdout().flush();
-                }
-                ServerMessage::ReloadSoundConfig => {
-                    reload_local_client_config(
-                        &mut state.sound_config,
-                        &mut state.redraw_on_focus_gained,
-                        &mut state.draw_host_cursor,
-                        state.chrome.as_deref_mut(),
-                        #[cfg(unix)]
-                        &mut state.remote_image_paste_key,
-                    );
-                }
-                ServerMessage::MouseCapture { enabled } => {
-                    let desired = enabled;
-                    if desired != state.mouse_capture_active {
-                        set_mouse_capture(desired).map_err(ClientError::ConnectionFailed)?;
-                        #[cfg(windows)]
-                        if windows_vti_input_backend_enabled() {
-                            let _ = enable_windows_virtual_terminal_input();
+                    ServerMessage::Graphics { bytes } => {
+                        if state.kitty_graphics_enabled {
+                            record_received_kitty_graphics(&bytes);
+                            let mut stdout = io::stdout();
+                            let _ = stdout.write_all(&bytes);
+                            let _ = stdout.flush();
                         }
-                        state.mouse_capture_active = desired;
-                        host_mouse_capture_active.store(desired, Ordering::Release);
+                    }
+                    ServerMessage::ServerShutdown { reason } => {
+                        return Err(ClientError::ServerShutdown { reason });
+                    }
+                    ServerMessage::Notify {
+                        kind,
+                        message,
+                        body,
+                    } => {
+                        handle_notify(kind, &message, body.as_deref(), &state.sound_config);
+                    }
+                    ServerMessage::Clipboard { data } => {
+                        forward_clipboard(&data);
+                        let _ = io::stdout().flush();
+                    }
+                    ServerMessage::WindowTitle { title } => {
+                        write_window_title(title.as_deref());
+                        let _ = io::stdout().flush();
+                    }
+                    ServerMessage::ReloadSoundConfig => {
+                        reload_local_client_config(
+                            &mut state.sound_config,
+                            &mut state.redraw_on_focus_gained,
+                            &mut state.draw_host_cursor,
+                            state.chrome.as_deref_mut(),
+                            #[cfg(unix)]
+                            &mut state.remote_image_paste_key,
+                        );
+                    }
+                    ServerMessage::MouseCapture { enabled } => {
+                        let desired = enabled;
+                        if desired != state.mouse_capture_active {
+                            set_mouse_capture(desired).map_err(ClientError::ConnectionFailed)?;
+                            #[cfg(windows)]
+                            if windows_vti_input_backend_enabled() {
+                                let _ = enable_windows_virtual_terminal_input();
+                            }
+                            state.mouse_capture_active = desired;
+                            host_mouse_capture_active.store(desired, Ordering::Release);
+                        }
+                    }
+                    ServerMessage::KittyKeyboardReportAll { enabled } => {
+                        if enabled != state.keyboard_report_all_active {
+                            crate::terminal_modes::set_host_kitty_keyboard_report_all(
+                                &mut io::stdout(),
+                                enabled,
+                            )
+                            .map_err(ClientError::ConnectionFailed)?;
+                            state.keyboard_report_all_active = enabled;
+                        }
+                    }
+                    ServerMessage::PrefixInputSource { active } => {
+                        if active {
+                            prefix_input_source.switch_to_ascii();
+                        } else {
+                            prefix_input_source.restore();
+                        }
+                    }
+                    ServerMessage::Welcome { .. } => {
+                        debug!("received unexpected Welcome in main loop");
                     }
                 }
-                ServerMessage::KittyKeyboardReportAll { enabled } => {
-                    if enabled != state.keyboard_report_all_active {
-                        crate::terminal_modes::set_host_kitty_keyboard_report_all(
-                            &mut io::stdout(),
-                            enabled,
-                        )
-                        .map_err(ClientError::ConnectionFailed)?;
-                        state.keyboard_report_all_active = enabled;
-                    }
-                }
-                ServerMessage::PrefixInputSource { active } => {
-                    if active {
-                        prefix_input_source.switch_to_ascii();
-                    } else {
-                        prefix_input_source.restore();
-                    }
-                }
-                ServerMessage::Welcome { .. } => {
-                    debug!("received unexpected Welcome in main loop");
-                }
-            },
-            ClientLoopEvent::ServerDisconnected => {
-                return Err(ClientError::ConnectionLost(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "server closed connection",
-                )));
             }
-            ClientLoopEvent::Timer => {}
+            ClientLoopEvent::ServerDisconnected => {
+                if let (Some(handle), Some(runner)) =
+                    (state.primary_handle.as_deref(), state.federation.as_mut())
+                {
+                    let effects = runner.client_mut().lose_server(handle, None);
+                    queue_federated_effects(&mut state, &mut pending_events, effects);
+                } else {
+                    return Err(ClientError::ConnectionLost(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "server closed connection",
+                    )));
+                }
+            }
+            ClientLoopEvent::Timer => {
+                let changed = state
+                    .chrome
+                    .as_mut()
+                    .is_some_and(|chrome| chrome.poll(Duration::from_millis(2)).unwrap_or(false));
+                if changed {
+                    if let Some(frame) = state
+                        .chrome
+                        .as_ref()
+                        .and_then(|chrome| state.pane_frames.get(chrome.focused_handle()))
+                        .cloned()
+                    {
+                        pending_events.push_back(ClientLoopEvent::FederatedMessage(
+                            ServerMessage::Frame(frame),
+                        ));
+                    }
+                }
+            }
+        }
+
+        sync_federated_focus(&mut state);
+        if let Some(runner) = state.federation.as_mut() {
+            let effects = runner.pump();
+            queue_federated_effects(&mut state, &mut pending_events, effects);
         }
     }
 

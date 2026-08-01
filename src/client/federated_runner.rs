@@ -10,11 +10,12 @@
 //! itself an event, so a server going away is ordinary traffic rather than a
 //! condition someone has to remember to poll for.
 
-#![allow(dead_code)]
-
+use std::collections::HashMap;
 use std::io;
 use std::sync::mpsc;
 use std::thread;
+
+use interprocess::TryClone as _;
 
 use super::federated_client::{Effect, FederatedClient};
 use super::federation::HandleError;
@@ -48,6 +49,18 @@ pub enum AttachError {
     Rejected(String),
 }
 
+impl std::fmt::Display for AttachError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Handle(err) => write!(formatter, "invalid server handle: {err:?}"),
+            Self::Connect(err) => write!(formatter, "connection failed: {err}"),
+            Self::Rejected(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for AttachError {}
+
 impl From<HandleError> for AttachError {
     fn from(err: HandleError) -> Self {
         Self::Handle(err)
@@ -63,6 +76,7 @@ impl From<io::Error> for AttachError {
 /// Drives real connections into a [`FederatedClient`].
 pub struct FederatedRunner {
     client: FederatedClient,
+    writers: HashMap<String, crate::ipc::LocalStream>,
     tx: mpsc::Sender<ConnectionEvent>,
     rx: mpsc::Receiver<ConnectionEvent>,
 }
@@ -70,7 +84,12 @@ pub struct FederatedRunner {
 impl FederatedRunner {
     pub fn new(client: FederatedClient) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { client, tx, rx }
+        Self {
+            client,
+            writers: HashMap::new(),
+            tx,
+            rx,
+        }
     }
 
     pub fn client(&self) -> &FederatedClient {
@@ -81,15 +100,42 @@ impl FederatedRunner {
         &mut self.client
     }
 
+    /// Registers a connection whose reader and writer are owned by the
+    /// surrounding client loop (the already-attached primary connection).
+    pub fn register_external(&mut self, handle: impl Into<String>) -> Result<(), HandleError> {
+        self.client.add_server(handle)
+    }
+
+    /// Attributes a message read by that surrounding loop to its server.
+    pub fn deliver_external(&mut self, handle: &str, message: ServerMessage) -> bool {
+        self.client.deliver(handle, message)
+    }
+
     /// Connects a transport, handshakes, and starts reading from it.
     ///
     /// The handshake happens here rather than on the reader thread so a refusal
     /// is returned to the caller instead of surfacing later as a mysterious
     /// disconnect.
+    #[cfg(test)]
     pub fn attach(
         &mut self,
         handle: impl Into<String>,
         transport: &dyn Transport,
+    ) -> Result<(), AttachError> {
+        self.attach_with_geometry(handle, transport, 80, 24, 80, 24)
+    }
+
+    /// Connects a peer using the pane area available beneath client-drawn
+    /// chrome. Every peer receives this independently: it cannot infer the
+    /// client's sidebar width from another connection.
+    pub fn attach_with_geometry(
+        &mut self,
+        handle: impl Into<String>,
+        transport: &dyn Transport,
+        terminal_cols: u16,
+        terminal_rows: u16,
+        pane_cols: u16,
+        pane_rows: u16,
     ) -> Result<(), AttachError> {
         let handle = handle.into();
         self.client.add_server(handle.clone())?;
@@ -100,7 +146,16 @@ impl FederatedRunner {
             .ok_or_else(|| io::Error::other("this build can only attach to path endpoints"))?;
         let mut stream = crate::ipc::connect_local_stream(path)?;
 
-        handshake(&mut stream)?;
+        handshake(&mut stream, terminal_cols, terminal_rows)?;
+        protocol::write_message(
+            &mut stream,
+            &ClientMessage::ChromeGeometry {
+                cols: pane_cols,
+                rows: pane_rows,
+            },
+        )
+        .map_err(|err| AttachError::Connect(io::Error::other(err.to_string())))?;
+        let writer = stream.try_clone().map_err(AttachError::Connect)?;
 
         let tx = self.tx.clone();
         let reader_handle = handle.clone();
@@ -108,7 +163,37 @@ impl FederatedRunner {
             .name(format!("herdr-fed-{handle}"))
             .spawn(move || read_loop(stream, reader_handle, tx))
             .map_err(AttachError::Connect)?;
+        self.writers.insert(handle, writer);
         Ok(())
+    }
+
+    /// Sends one wire message to the named server.
+    pub fn send(&mut self, handle: &str, message: &ClientMessage) -> io::Result<()> {
+        let writer = self.writers.get_mut(handle).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!("federated server {handle} has no live wire"),
+            )
+        })?;
+        protocol::write_message(writer, message).map_err(|err| io::Error::other(err.to_string()))
+    }
+
+    /// Reports a changed pane area to every connected server.
+    pub fn broadcast_chrome_geometry(&mut self, cols: u16, rows: u16) -> Vec<(String, io::Error)> {
+        self.broadcast(&ClientMessage::ChromeGeometry { cols, rows })
+    }
+
+    /// Sends one connection-wide message to every runner-owned peer. The
+    /// externally owned primary writer is deliberately not in this map.
+    pub fn broadcast(&mut self, message: &ClientMessage) -> Vec<(String, io::Error)> {
+        let handles: Vec<String> = self.writers.keys().cloned().collect();
+        let mut failures = Vec::new();
+        for handle in handles {
+            if let Err(err) = self.send(&handle, message) {
+                failures.push((handle, err));
+            }
+        }
+        failures
     }
 
     /// Drains everything that has arrived and services the connections once.
@@ -120,6 +205,7 @@ impl FederatedRunner {
                     self.client.deliver(&handle, *message);
                 }
                 ConnectionEvent::Disconnected { handle, reason } => {
+                    self.writers.remove(&handle);
                     effects.extend(self.client.lose_server(&handle, reason));
                 }
             }
@@ -132,6 +218,7 @@ impl FederatedRunner {
     ///
     /// Used by callers with nothing else to do; a caller with its own event
     /// loop should poll `pump` instead.
+    #[cfg(test)]
     pub fn pump_blocking(&mut self, timeout: std::time::Duration) -> Vec<Effect> {
         if let Ok(event) = self.rx.recv_timeout(timeout) {
             match event {
@@ -139,6 +226,7 @@ impl FederatedRunner {
                     self.client.deliver(&handle, *message);
                 }
                 ConnectionEvent::Disconnected { handle, reason } => {
+                    self.writers.remove(&handle);
                     let lost = self.client.lose_server(&handle, reason);
                     let mut effects = lost;
                     effects.extend(self.pump());
@@ -150,14 +238,18 @@ impl FederatedRunner {
     }
 }
 
-fn handshake(stream: &mut crate::ipc::LocalStream) -> Result<(), AttachError> {
+fn handshake(
+    stream: &mut crate::ipc::LocalStream,
+    pane_cols: u16,
+    pane_rows: u16,
+) -> Result<(), AttachError> {
     let hello = ClientMessage::Hello {
         version: PROTOCOL_VERSION,
-        cols: 80,
-        rows: 24,
+        cols: pane_cols,
+        rows: pane_rows,
         cell_width_px: 0,
         cell_height_px: 0,
-        requested_encoding: RenderEncoding::TerminalAnsi,
+        requested_encoding: RenderEncoding::SemanticFrame,
         keybindings: ClientKeybindings::Server,
         launch_mode: ClientLaunchMode::App,
     };
@@ -280,6 +372,51 @@ mod tests {
             // Hold briefly so the client reads before the socket closes.
             thread::sleep(Duration::from_millis(200));
         })
+    }
+
+    /// A server that stays usable after another peer has gone away. It reports
+    /// every client message after Hello so the test can pin both geometry and
+    /// input routing, then acknowledges input with a distinctive frame.
+    fn spawn_interactive_fake_server(
+        path: PathBuf,
+    ) -> (thread::JoinHandle<()>, mpsc::Receiver<ClientMessage>) {
+        let listener = crate::ipc::bind_local_listener(&path).expect("bind interactive server");
+        let (tx, rx) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            use interprocess::local_socket::traits::ListenerExt as _;
+            let Some(Ok(mut conn)) = listener.incoming().next() else {
+                return;
+            };
+            let _hello =
+                protocol::read_message::<_, ClientMessage>(&mut conn, MAX_GRAPHICS_FRAME_SIZE)
+                    .expect("read hello");
+            protocol::write_message(
+                &mut conn,
+                &ServerMessage::Welcome {
+                    version: PROTOCOL_VERSION,
+                    encoding: RenderEncoding::SemanticFrame,
+                    error: None,
+                },
+            )
+            .expect("write welcome");
+            conn.flush().expect("flush welcome");
+
+            let geometry =
+                protocol::read_message::<_, ClientMessage>(&mut conn, MAX_GRAPHICS_FRAME_SIZE)
+                    .expect("read geometry");
+            tx.send(geometry).expect("report geometry");
+            protocol::write_message(&mut conn, &frame(2)).expect("write initial frame");
+            conn.flush().expect("flush initial frame");
+
+            let input =
+                protocol::read_message::<_, ClientMessage>(&mut conn, MAX_GRAPHICS_FRAME_SIZE)
+                    .expect("read input");
+            tx.send(input).expect("report input");
+            protocol::write_message(&mut conn, &frame(88)).expect("write input frame");
+            conn.flush().expect("flush input frame");
+            thread::sleep(Duration::from_millis(200));
+        });
+        (thread, rx)
     }
 
     fn runner() -> FederatedRunner {
@@ -437,6 +574,98 @@ mod tests {
         let _ = box3.join();
         let _ = std::fs::remove_file(&work_path);
         let _ = std::fs::remove_file(&box_path);
+    }
+
+    #[test]
+    fn losing_one_real_peer_leaves_the_other_live_and_writable() {
+        let doomed_path = socket_path("isol-a");
+        let live_path = socket_path("isol-b");
+        let doomed = spawn_fake_server(doomed_path.clone(), None, vec![frame(1)]);
+        let (live, received) = spawn_interactive_fake_server(live_path.clone());
+
+        let mut runner = runner();
+        runner
+            .attach_with_geometry(
+                "doomed",
+                &LocalTransport::new(Endpoint::path(doomed_path.clone())),
+                80,
+                24,
+                61,
+                19,
+            )
+            .expect("doomed attaches");
+        runner
+            .attach_with_geometry(
+                "live",
+                &LocalTransport::new(Endpoint::path(live_path.clone())),
+                80,
+                24,
+                61,
+                19,
+            )
+            .expect("live attaches");
+        runner.client_mut().focus("live");
+
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ClientMessage::ChromeGeometry { cols: 61, rows: 19 }
+        );
+        let lost = drain_until(&mut runner, |effects| {
+            effects.iter().any(
+                |effect| matches!(effect, Effect::ServerLost { handle, .. } if handle == "doomed"),
+            )
+        });
+        assert!(lost.iter().all(
+            |effect| !matches!(effect, Effect::ServerLost { handle, .. } if handle == "live")
+        ));
+        assert_eq!(
+            runner
+                .client()
+                .federation()
+                .server("live")
+                .map(|server| &server.health),
+            Some(&ServerHealth::Connected)
+        );
+
+        runner
+            .send(
+                "live",
+                &ClientMessage::Input {
+                    data: b"still-live".to_vec(),
+                },
+            )
+            .expect("surviving peer remains writable");
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ClientMessage::Input {
+                data: b"still-live".to_vec()
+            }
+        );
+        let rendered = drain_until(&mut runner, |effects| {
+            effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::Render {
+                        handle,
+                        message: ServerMessage::Frame(FrameData { width: 88, .. })
+                    } if handle == "live"
+                )
+            })
+        });
+        assert!(rendered.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Render {
+                    handle,
+                    message: ServerMessage::Frame(FrameData { width: 88, .. })
+                } if handle == "live"
+            )
+        }));
+
+        let _ = doomed.join();
+        let _ = live.join();
+        let _ = std::fs::remove_file(&doomed_path);
+        let _ = std::fs::remove_file(&live_path);
     }
 
     #[test]

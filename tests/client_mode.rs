@@ -241,9 +241,39 @@ fn federated_client_chrome_renders_local_and_remote_workspaces() {
         "federated client did not draw both server workspaces: {visible:?}"
     );
 
+    // The remote has both an API feed and a pane wire. Losing the entire peer
+    // must leave the primary connection operational rather than terminating
+    // the client or freezing its projection.
+    drop(remote_server);
+    let local_survivor = send_json_request(
+        &local_api,
+        r#"{"id":"survivor","method":"workspace.create","params":{"label":"local-survivor"}}"#,
+    );
+    assert!(local_survivor.get("result").is_some(), "{local_survivor}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut survivor_output = Vec::new();
+    let survivor_visible = loop {
+        let visible = visible_pty_text(&survivor_output);
+        if visible.contains("local-survivor") || Instant::now() >= deadline {
+            break visible;
+        }
+        match reader.read(&mut buf) {
+            Ok(n) if n > 0 => survivor_output.extend_from_slice(&buf[..n]),
+            Ok(_) | Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    assert!(
+        survivor_visible.contains("local-survivor"),
+        "remaining server stopped rendering after its peer died: {survivor_visible:?}"
+    );
+    assert!(
+        client.child.try_wait().unwrap().is_none(),
+        "federated client exited when only one peer was lost"
+    );
+
     client.close_master();
     drop(client);
-    drop(remote_server);
     drop(local_server);
     cleanup_test_base(&base);
 }

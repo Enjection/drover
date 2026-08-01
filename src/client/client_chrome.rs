@@ -41,6 +41,7 @@ use crate::protocol::FrameData;
 /// One server the sidebar is showing.
 struct Peer {
     handle: String,
+    client_socket: std::path::PathBuf,
     /// The live feed, or `None` once it has dropped. The server stays in the
     /// model either way — its workspaces are unreachable, not gone.
     source: Option<ApiChromeSource>,
@@ -65,6 +66,7 @@ pub struct ClientChrome {
     render_state: crate::app::AppState,
     input_app: Option<Box<crate::app::App>>,
     api_route: Option<super::api_transport::ClientApiRoute>,
+    focused_handle: String,
     terminal: (u16, u16),
 }
 
@@ -108,6 +110,9 @@ impl ClientChrome {
             };
             connected.push(Peer {
                 handle: peer.handle.clone(),
+                client_socket: crate::server::socket_paths::derive_client_socket_from_api_socket(
+                    &peer.api_socket,
+                ),
                 source,
             });
         }
@@ -120,6 +125,10 @@ impl ClientChrome {
             tree.select_key(first.key());
         }
 
+        let focused_handle = connected
+            .first()
+            .map(|peer| peer.handle.clone())
+            .unwrap_or_default();
         let mut chrome = Self {
             federation,
             peers: connected,
@@ -129,6 +138,7 @@ impl ClientChrome {
             render_state,
             input_app: None,
             api_route: None,
+            focused_handle,
             terminal,
         };
         chrome.rebuild_projection();
@@ -227,11 +237,24 @@ impl ClientChrome {
         if let Some(app) = self.input_app.as_mut() {
             app.route_client_events(events, false);
             app.flush_projected_client_actions();
-            return;
+        } else {
+            for event in events {
+                if let crate::raw_input::RawInputEvent::Mouse(mouse) = event {
+                    let _ = self.handle_mouse(mouse);
+                }
+            }
         }
-        for event in events {
-            if let crate::raw_input::RawInputEvent::Mouse(mouse) = event {
-                let _ = self.handle_mouse(mouse);
+
+        // A navigation commit changes which server owns pane input and global
+        // wire effects. Keep that focus client-local; no server needs to know
+        // it is one member of a federation.
+        if self.state().mode == crate::app::Mode::Terminal {
+            if let Some(handle) = self.selected_server_handle().map(str::to_owned) {
+                if handle != self.focused_handle {
+                    self.focused_handle = handle;
+                    self.rebuild_projection();
+                    self.compute_view();
+                }
             }
         }
     }
@@ -240,11 +263,38 @@ impl ClientChrome {
         self.peers.first().map(|peer| peer.handle.as_str())
     }
 
+    pub(crate) fn focused_handle(&self) -> &str {
+        &self.focused_handle
+    }
+
+    pub(crate) fn wire_peers(&self) -> impl Iterator<Item = (&str, &std::path::Path)> {
+        self.peers
+            .iter()
+            .map(|peer| (peer.handle.as_str(), peer.client_socket.as_path()))
+    }
+
+    pub(crate) fn mark_wire_lost(&mut self, handle: &str, reason: Option<String>) {
+        if self.federation.mark_lost(handle, reason) {
+            if self.focused_handle == handle {
+                if let Some(next) = self
+                    .federation
+                    .servers()
+                    .iter()
+                    .find(|server| server.health.is_connected())
+                {
+                    self.focused_handle = next.handle.clone();
+                }
+            }
+            self.rebuild_projection();
+            self.compute_view();
+        }
+    }
+
     fn selected_server_handle(&self) -> Option<&str> {
         let state = self.state();
-        let index = state
-            .active
-            .or_else(|| (!state.workspaces.is_empty()).then_some(state.selected))?;
+        let index = (state.selected < state.workspaces.len())
+            .then_some(state.selected)
+            .or(state.active)?;
         let workspace = state.workspaces.get(index)?;
         super::federation::split(&workspace.id).map(|(handle, _)| handle)
     }
@@ -346,11 +396,7 @@ impl ClientChrome {
                 )
             })
             .collect();
-        let focused = self
-            .peers
-            .first()
-            .map(|peer| peer.handle.clone())
-            .unwrap_or_default();
+        let focused = self.focused_handle.clone();
         let state = std::mem::replace(self.state_mut(), crate::app::AppState::projected());
         *self.state_mut() = merge_sessions_with_state(state, sessions, focused).merged;
     }
@@ -408,6 +454,7 @@ mod tests {
             render_state,
             input_app: None,
             api_route: None,
+            focused_handle: String::new(),
             terminal,
         };
         chrome.compute_view();

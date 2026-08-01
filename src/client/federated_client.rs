@@ -146,6 +146,10 @@ impl FederatedClient {
     }
 
     fn dispatch(&mut self, handle: &str, message: ServerMessage) -> Vec<Effect> {
+        let message = match message {
+            ServerMessage::ServerShutdown { reason } => return self.lose_server(handle, reason),
+            message => message,
+        };
         match self.arbiter.arbitrate(handle, &message) {
             Verdict::Ignore(reason) => vec![Effect::Refused {
                 handle: handle.to_owned(),

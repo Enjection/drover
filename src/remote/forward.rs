@@ -27,14 +27,16 @@ static FORWARDS: Mutex<Vec<Forward>> = Mutex::new(Vec::new());
 
 struct Forward {
     child: Child,
-    socket: PathBuf,
+    sockets: Vec<PathBuf>,
 }
 
 impl Drop for Forward {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.socket);
+        for socket in &self.sockets {
+            let _ = std::fs::remove_file(socket);
+        }
     }
 }
 
@@ -42,7 +44,14 @@ impl Drop for Forward {
 pub fn forward_api_socket(destination: &str, session: Option<&str>) -> Result<PathBuf, String> {
     let remote_socket = remote_api_socket(destination, session)?;
     let local_socket = local_socket_path(destination, session);
-    let _ = std::fs::remove_file(&local_socket);
+    let remote_client_socket = crate::server::socket_paths::derive_client_socket_from_api_socket(
+        std::path::Path::new(&remote_socket),
+    );
+    let local_client_socket =
+        crate::server::socket_paths::derive_client_socket_from_api_socket(&local_socket);
+    for socket in [&local_socket, &local_client_socket] {
+        let _ = std::fs::remove_file(socket);
+    }
     if let Some(parent) = local_socket.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -55,6 +64,12 @@ pub fn forward_api_socket(destination: &str, session: Option<&str>) -> Result<Pa
         .arg("ExitOnForwardFailure=yes")
         .arg("-L")
         .arg(format!("{}:{remote_socket}", local_socket.display()))
+        .arg("-L")
+        .arg(format!(
+            "{}:{}",
+            local_client_socket.display(),
+            remote_client_socket.display()
+        ))
         .arg(destination)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -64,11 +79,11 @@ pub fn forward_api_socket(destination: &str, session: Option<&str>) -> Result<Pa
 
     let forward = Forward {
         child,
-        socket: local_socket.clone(),
+        sockets: vec![local_socket.clone(), local_client_socket.clone()],
     };
     let deadline = Instant::now() + FORWARD_TIMEOUT;
     while Instant::now() < deadline {
-        if local_socket.exists() {
+        if local_socket.exists() && local_client_socket.exists() {
             if let Ok(mut held) = FORWARDS.lock() {
                 held.push(forward);
             }
@@ -80,7 +95,7 @@ pub fn forward_api_socket(destination: &str, session: Option<&str>) -> Result<Pa
     // behind.
     drop(forward);
     Err(format!(
-        "ssh forward to {destination} did not appear within {}s",
+        "ssh API and client forwards to {destination} did not appear within {}s",
         FORWARD_TIMEOUT.as_secs()
     ))
 }
