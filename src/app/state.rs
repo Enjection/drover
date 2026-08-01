@@ -1749,6 +1749,9 @@ pub struct AppState {
     pub(crate) host_cell_size: crate::kitty_graphics::HostCellSize,
     /// Set when a persisted session snapshot would change.
     pub session_dirty: bool,
+    /// False for merged client projections, which must never be persisted as a
+    /// local server session.
+    pub(crate) session_persistable: bool,
     /// Terminal runtimes that should be shut down by the app/runtime layer
     /// after state has detached their terminal metadata.
     pub(crate) terminal_runtime_shutdowns: Vec<crate::terminal::TerminalId>,
@@ -1756,7 +1759,9 @@ pub struct AppState {
 
 impl AppState {
     pub(crate) fn mark_session_dirty(&mut self) {
-        self.session_dirty = true;
+        if self.session_persistable {
+            self.session_dirty = true;
+        }
     }
 
     pub(crate) fn remove_alias_shadowed_by_new_pane(&mut self, pane_id: PaneId) {
@@ -2112,6 +2117,7 @@ impl AppState {
             host_terminal_theme: TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
+            session_persistable: false,
             terminal_runtime_shutdowns: Vec::new(),
         }
     }
@@ -2125,7 +2131,9 @@ impl AppState {
 impl AppState {
     /// Create an AppState for testing — no channels, no PTYs.
     pub fn test_new() -> Self {
-        Self::projected()
+        let mut state = Self::projected();
+        state.session_persistable = true;
+        state
     }
 
     /// Populate missing `TerminalState` entries for every pane so tests that
@@ -2733,6 +2741,23 @@ mod tests {
                 "Open worktree...",
                 "Collapse"
             ]
+        );
+    }
+
+    #[test]
+    fn projected_session_never_becomes_dirty() {
+        let mut state = AppState::projected();
+        state.mark_session_dirty();
+        assert!(!state.session_dirty);
+
+        state.workspaces.push(Workspace::test_new("remote"));
+        state.selected = 0;
+        state.active = Some(0);
+        state.close_selected_workspace();
+        assert!(state.workspaces.is_empty());
+        assert!(
+            !state.session_dirty,
+            "projection mutations must never persist"
         );
     }
 }
