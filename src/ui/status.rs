@@ -175,12 +175,13 @@ pub(super) fn render_config_diagnostic(frame: &mut Frame, area: Rect, message: &
 
     for (row, line) in message
         .lines()
+        .map(sanitize_config_diagnostic_line)
         .filter(|line| !line.trim().is_empty())
         .take(area.height as usize)
         .enumerate()
     {
         let text = format!(" {line} ");
-        let width = (text.len() as u16).min(area.width);
+        let width = display_width_u16(&text).min(area.width);
         let notif_area = Rect::new(
             area.x + area.width.saturating_sub(width),
             area.y + row as u16,
@@ -191,6 +192,10 @@ pub(super) fn render_config_diagnostic(frame: &mut Frame, area: Rect, message: &
         frame.render_widget(Clear, notif_area);
         frame.render_widget(Paragraph::new(Span::styled(text, style)), notif_area);
     }
+}
+
+fn sanitize_config_diagnostic_line(line: &str) -> String {
+    line.chars().filter(|ch| !ch.is_control()).collect()
 }
 
 /// `pub(crate)` so the client's federated tree can pin its own glyph choice
@@ -394,6 +399,14 @@ mod tests {
         assert_eq!(
             bottom_center.x,
             area.x + area.width.saturating_sub(bottom_center.width) / 2
+        );
+    }
+
+    #[test]
+    fn config_diagnostic_line_strips_terminal_control_bytes() {
+        assert_eq!(
+            sanitize_config_diagnostic_line("bad\u{1b}[31m\u{7}\tvalue"),
+            "bad[31mvalue"
         );
     }
 }

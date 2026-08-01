@@ -31,8 +31,13 @@ fn infallible<T>(result: Result<T, std::convert::Infallible>) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::state::{
+        CopyFeedback, PopupPaneState, ToastKind, ToastNotification, ViewLayout,
+    };
+    use crate::detect::{Agent, AgentState};
     use crate::layout::PaneId;
-    use crate::terminal::TerminalId;
+    use crate::terminal::{TerminalId, TerminalRuntime, TerminalState};
+    use crate::ui::determinism::{SemanticCell, SemanticFrame};
     use crate::workspace::{Tab, Workspace};
 
     fn state() -> AppState {
@@ -50,7 +55,85 @@ mod tests {
         state.workspaces.push(workspace);
         state.active = Some(0);
         state.mode = crate::app::Mode::Terminal;
+        state.ensure_test_terminals();
         state
+    }
+
+    fn state_with_tabs(count: usize) -> AppState {
+        let mut state = state();
+        for index in 1..count {
+            state.workspaces[0].test_add_tab(Some(&format!("tab-{index}")));
+        }
+        state.ensure_test_terminals();
+        state
+    }
+
+    fn client_snapshot(state: &mut AppState, width: u16, height: u16) -> SemanticFrame {
+        let buffer = render_client_frame(
+            state,
+            &TerminalRuntimeRegistry::new(),
+            Rect::new(0, 0, width, height),
+        );
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| {
+                        let cell = &buffer[(x, y)];
+                        SemanticCell {
+                            symbol: cell.symbol().to_string(),
+                            fg: cell.fg,
+                            bg: cell.bg,
+                            modifiers: cell.modifier,
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn assert_chrome_contract<F>(factory: F, width: u16, height: u16) -> (AppState, SemanticFrame)
+    where
+        F: Fn() -> AppState,
+    {
+        let mut server = factory();
+        let mut client = factory();
+        let server_frame = crate::ui::determinism::snapshot_with_runtimes(
+            &mut server,
+            &TerminalRuntimeRegistry::new(),
+            width,
+            height,
+        );
+        let client_frame = client_snapshot(&mut client, width, height);
+        assert_eq!(server.view.terminal_area, client.view.terminal_area);
+        let terminal = server.view.terminal_area;
+        for y in 0..height {
+            for x in 0..width {
+                let inside_terminal = x >= terminal.x
+                    && x < terminal.x.saturating_add(terminal.width)
+                    && y >= terminal.y
+                    && y < terminal.y.saturating_add(terminal.height);
+                if !inside_terminal {
+                    assert_eq!(
+                        server_frame[usize::from(y)][usize::from(x)],
+                        client_frame[usize::from(y)][usize::from(x)],
+                        "chrome differs at ({x},{y}) for {width}x{height}"
+                    );
+                }
+            }
+        }
+        (client, client_frame)
+    }
+
+    fn frame_text(frame: &SemanticFrame) -> String {
+        frame
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
@@ -69,6 +152,297 @@ mod tests {
             );
             assert_eq!(buffer.area, area);
         }
+    }
+
+    #[test]
+    fn a1_expanded_sidebar_matches_at_three_sizes_and_uses_client_width() {
+        for (width, height) in [(80, 24), (120, 36), (200, 55)] {
+            let (client, _) = assert_chrome_contract(
+                || {
+                    let mut state = state();
+                    state.sidebar_width = 30;
+                    state.sidebar_min_width = 18;
+                    state.sidebar_max_width = 36;
+                    state
+                },
+                width,
+                height,
+            );
+            assert_eq!(client.view.sidebar_rect.width, 30);
+        }
+    }
+
+    #[test]
+    fn a2_collapsed_sidebar_matches() {
+        let (client, _) = assert_chrome_contract(
+            || {
+                let mut state = state();
+                state.sidebar_collapsed = true;
+                state
+            },
+            120,
+            36,
+        );
+        assert!(client.view.sidebar_rect.width < client.sidebar_width);
+    }
+
+    #[test]
+    fn a3_agents_panel_matches_for_every_rendered_dot_state() {
+        let factory = || {
+            let cases = [
+                ("unknown", AgentState::Unknown, true),
+                ("working", AgentState::Working, true),
+                ("blocked", AgentState::Blocked, true),
+                ("done", AgentState::Idle, false),
+                ("idle", AgentState::Idle, true),
+            ];
+            let mut state = AppState::projected();
+            for (name, _, _) in cases {
+                state.workspaces.push(Workspace::test_new(name));
+            }
+            state.active = Some(0);
+            state.ensure_test_terminals();
+            for (index, (_, status, seen)) in cases.into_iter().enumerate() {
+                let pane = state.workspaces[index].tabs[0].root_pane;
+                state.workspaces[index].tabs[0]
+                    .panes
+                    .get_mut(&pane)
+                    .expect("agent pane")
+                    .seen = seen;
+                let terminal_id = state.workspaces[index].tabs[0].panes[&pane]
+                    .attached_terminal_id
+                    .clone();
+                let terminal = state
+                    .terminals
+                    .get_mut(&terminal_id)
+                    .expect("agent terminal");
+                terminal.detected_agent = Some(Agent::Codex);
+                terminal.state = status;
+            }
+            state
+        };
+        let (client, _) = assert_chrome_contract(factory, 140, 42);
+        let aggregate = client
+            .workspaces
+            .iter()
+            .map(|workspace| workspace.aggregate_state(&client.terminals))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            aggregate,
+            vec![
+                (AgentState::Unknown, true),
+                (AgentState::Working, true),
+                (AgentState::Blocked, true),
+                (AgentState::Idle, false),
+                (AgentState::Idle, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a4_new_and_menu_buttons_match_their_hit_areas() {
+        let (desktop, _) = assert_chrome_contract(state, 120, 36);
+        assert_ne!(desktop.view.new_tab_hit_area, Rect::default());
+        assert_ne!(desktop.view.session_close_hit_area, Rect::default());
+
+        let (mobile, _) = assert_chrome_contract(state, 40, 24);
+        assert_ne!(mobile.view.mobile_menu_hit_area, Rect::default());
+    }
+
+    #[test]
+    fn a5_sidebar_sections_match_at_two_split_values() {
+        let mut frames = Vec::new();
+        for split in [0.3, 0.7] {
+            let (_, frame) = assert_chrome_contract(
+                || {
+                    let mut state = state();
+                    state.sidebar_section_split = split;
+                    state
+                },
+                120,
+                36,
+            );
+            frames.push(frame);
+        }
+        assert_ne!(
+            frames[0], frames[1],
+            "the split input must move the divider"
+        );
+    }
+
+    #[test]
+    fn a6_mobile_header_matches() {
+        let (client, _) = assert_chrome_contract(state, 40, 24);
+        assert_eq!(client.view.layout, ViewLayout::Mobile);
+        assert_ne!(client.view.mobile_header_rect, Rect::default());
+        assert_ne!(client.view.mobile_menu_hit_area, Rect::default());
+    }
+
+    #[test]
+    fn a7_tab_bar_matches_with_one_two_and_overflowing_tabs() {
+        for count in [1, 2, 18] {
+            let (client, _) = assert_chrome_contract(|| state_with_tabs(count), 90, 30);
+            assert_eq!(client.view.tab_hit_areas.len(), count);
+            assert_ne!(client.view.tab_bar_rect, Rect::default());
+        }
+    }
+
+    #[test]
+    fn a8_tab_controls_and_scroll_arrows_match_their_hit_areas() {
+        let (client, _) = assert_chrome_contract(
+            || {
+                let mut state = state_with_tabs(18);
+                state.tab_scroll = 1;
+                state.tab_scroll_follow_active = false;
+                state
+            },
+            90,
+            30,
+        );
+        assert_ne!(client.view.tab_scroll_left_hit_area, Rect::default());
+        assert_ne!(client.view.tab_scroll_right_hit_area, Rect::default());
+        assert_ne!(client.view.new_tab_hit_area, Rect::default());
+        assert_ne!(client.view.session_close_hit_area, Rect::default());
+    }
+
+    #[test]
+    fn a9_live_toast_matches_and_has_a_hit_area() {
+        let (client, _) = assert_chrome_contract(
+            || {
+                let mut state = state();
+                state.toast = Some(ToastNotification {
+                    kind: ToastKind::Finished,
+                    title: "done".into(),
+                    context: "alpha".into(),
+                    position: None,
+                    target: None,
+                });
+                state
+            },
+            120,
+            36,
+        );
+        assert_ne!(client.view.toast_hit_area, Rect::default());
+    }
+
+    #[test]
+    fn a10_copy_feedback_matches_while_visible() {
+        let (_, frame) = assert_chrome_contract(
+            || {
+                let mut state = state();
+                state.copy_feedback = Some(CopyFeedback {
+                    message: "copied".into(),
+                });
+                state
+            },
+            120,
+            36,
+        );
+        assert!(frame_text(&frame).contains("copied"));
+    }
+
+    #[test]
+    fn a11_config_diagnostic_matches_and_never_draws_control_bytes() {
+        let (_, frame) = assert_chrome_contract(
+            || {
+                let mut state = state();
+                state.config_diagnostic = Some("bad\u{1b}[31m\u{7}\tvalue".into());
+                state
+            },
+            120,
+            36,
+        );
+        assert!(frame_text(&frame).contains("bad[31mvalue"));
+        assert!(frame
+            .iter()
+            .flatten()
+            .flat_map(|cell| cell.symbol.chars())
+            .all(|ch| !ch.is_control()));
+    }
+
+    #[test]
+    fn a12_empty_state_matches() {
+        let (client, frame) = assert_chrome_contract(AppState::projected, 120, 36);
+        assert!(client.workspaces.is_empty());
+        assert!(frame_text(&frame).contains("No workspaces"));
+    }
+
+    #[test]
+    fn a13_pane_and_split_border_geometry_matches() {
+        let factory = || {
+            let mut state = state();
+            state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+            state.workspaces[0].test_split(ratatui::layout::Direction::Vertical);
+            state.ensure_test_terminals();
+            state
+        };
+        let mut server = factory();
+        let mut client = factory();
+        let _ = crate::ui::determinism::snapshot(&mut server, 120, 36);
+        let _ = client_snapshot(&mut client, 120, 36);
+        assert!(!client.view.split_borders.is_empty());
+        assert_eq!(server.view.split_borders, client.view.split_borders);
+        assert_eq!(
+            server
+                .view
+                .pane_infos
+                .iter()
+                .map(|pane| (
+                    pane.rect,
+                    pane.inner_rect,
+                    pane.scrollbar_rect,
+                    pane.borders
+                ))
+                .collect::<Vec<_>>(),
+            client
+                .view
+                .pane_infos
+                .iter()
+                .map(|pane| (
+                    pane.rect,
+                    pane.inner_rect,
+                    pane.scrollbar_rect,
+                    pane.borders
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn a14_popup_pane_is_absent_without_its_server_runtime() {
+        let factory = || {
+            let mut state = state();
+            let terminal_id = TerminalId::projected("popup-contract".into());
+            state.terminals.insert(
+                terminal_id.clone(),
+                TerminalState::new(terminal_id.clone(), "/popup".into()),
+            );
+            state.popup_pane = Some(PopupPaneState {
+                pane_id: PaneId::alloc(),
+                terminal_id,
+                width: None,
+                height: None,
+            });
+            state
+        };
+        let mut server = factory();
+        let mut client = factory();
+        let popup_terminal = server
+            .popup_pane
+            .as_ref()
+            .expect("popup fixture")
+            .terminal_id
+            .clone();
+        let mut runtimes = TerminalRuntimeRegistry::new();
+        runtimes.insert(
+            popup_terminal,
+            TerminalRuntime::test_with_screen_bytes(40, 12, b"POPUP BODY"),
+        );
+        let server_frame =
+            crate::ui::determinism::snapshot_with_runtimes(&mut server, &runtimes, 120, 36);
+        let client_frame = client_snapshot(&mut client, 120, 36);
+        assert!(frame_text(&server_frame).contains("popup"));
+        assert!(!frame_text(&client_frame).contains("popup"));
     }
 
     #[test]
