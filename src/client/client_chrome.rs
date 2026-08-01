@@ -61,6 +61,7 @@ pub struct ClientChrome {
     peers: Vec<Peer>,
     tree: TreeState,
     projection_ids: ProjectionIds,
+    input_router: super::input_routing::ClientInputRouter,
     render_state: crate::app::AppState,
     terminal: (u16, u16),
 }
@@ -122,6 +123,7 @@ impl ClientChrome {
             peers: connected,
             tree,
             projection_ids: ProjectionIds::default(),
+            input_router: crate::client::input_routing::ClientInputRouter::new(),
             render_state,
             terminal,
         };
@@ -157,6 +159,39 @@ impl ClientChrome {
     ) -> Option<crate::app::MouseAction> {
         self.render_state
             .handle_mouse(&mut crate::terminal::TerminalRuntimeRegistry::new(), mouse)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn route_host_input(&mut self, data: Vec<u8>) -> super::input_routing::RoutedInput {
+        let mode = self.render_state.mode;
+        let selected = self.selected_server_handle().map(str::to_owned);
+        self.input_router.route(mode, selected.as_deref(), data)
+    }
+
+    pub(crate) fn input_destination(&mut self) -> super::input_routing::InputDestination {
+        let mode = self.render_state.mode;
+        let selected = self.selected_server_handle().map(str::to_owned);
+        self.input_router.destination(mode, selected.as_deref())
+    }
+
+    pub(crate) fn apply_client_input(&mut self, events: Vec<crate::raw_input::RawInputEvent>) {
+        for event in events {
+            if let crate::raw_input::RawInputEvent::Mouse(mouse) = event {
+                let _ = self.handle_mouse(mouse);
+            }
+        }
+    }
+
+    pub(crate) fn primary_handle(&self) -> Option<&str> {
+        self.peers.first().map(|peer| peer.handle.as_str())
+    }
+
+    fn selected_server_handle(&self) -> Option<&str> {
+        let index = self.render_state.active.or_else(|| {
+            (!self.render_state.workspaces.is_empty()).then_some(self.render_state.selected)
+        })?;
+        let workspace = self.render_state.workspaces.get(index)?;
+        super::federation::split(&workspace.id).map(|(handle, _)| handle)
     }
 
     pub fn rows(&self) -> Vec<TreeRow> {
@@ -313,6 +348,7 @@ mod tests {
             peers: Vec::new(),
             tree: TreeState::new(),
             projection_ids: ProjectionIds::default(),
+            input_router: crate::client::input_routing::ClientInputRouter::new(),
             render_state,
             terminal,
         };

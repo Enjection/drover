@@ -13,8 +13,6 @@
 //! This classification is exhaustive with no wildcard arm on purpose: adding a
 //! mode should not silently inherit a federation policy.
 
-#![allow(dead_code)]
-
 use crate::app::Mode;
 
 /// What a mode needs from a server, if anything.
@@ -86,6 +84,7 @@ pub fn ownership(mode: Mode) -> ModeOwnership {
 /// fails to compile here; the coverage test then fails until it is also added
 /// to `ALL_MODES`. Without this, a forgotten entry would silently shrink every
 /// count derived from that list.
+#[cfg(test)]
 fn dense_index(mode: Mode) -> usize {
     match mode {
         Mode::Onboarding => 0,
@@ -113,9 +112,11 @@ fn dense_index(mode: Mode) -> usize {
 }
 
 /// Highest index `dense_index` assigns. Kept next to it so both move together.
+#[cfg(test)]
 const HIGHEST_MODE_INDEX: usize = 20;
 
 /// Every mode, so tests can assert the classification covers them.
+#[cfg(test)]
 pub const ALL_MODES: &[Mode] = &[
     Mode::Onboarding,
     Mode::ColorPicker,

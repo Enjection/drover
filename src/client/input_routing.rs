@@ -1,19 +1,25 @@
 //! Deciding whether host input stays in client chrome or crosses one wire.
 
-#![allow(dead_code)]
-
 use super::mode_ownership::{ownership, ModeOwnership};
 use super::mode_router::ModeRouter;
 use crate::app::Mode;
 
 /// The only two destinations host input may have before transport dispatch.
+#[cfg(unix)]
 pub enum RoutedInput {
     /// Semantic chrome input, parsed and retained by the client.
     Client(Vec<crate::raw_input::RawInputEvent>),
     /// Opaque pane input, preserving its original terminal bytes.
     Forward { handle: String, data: Vec<u8> },
     /// A bound mode without a live target. Refusal is safer than guessing.
-    Refused { mode: Mode, data: Vec<u8> },
+    Refused { mode: Mode },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputDestination {
+    Client,
+    Forward(String),
+    Refused(Mode),
 }
 
 /// Maintains mode-entry ownership while classifying each input chunk.
@@ -28,16 +34,28 @@ impl ClientInputRouter {
         }
     }
 
+    #[cfg(test)]
     pub fn target(&self) -> Option<&str> {
         self.modes.target()
     }
 
+    #[cfg(unix)]
     pub fn route(
         &mut self,
         mode: Mode,
         selected_server: Option<&str>,
         data: Vec<u8>,
     ) -> RoutedInput {
+        match self.destination(mode, selected_server) {
+            InputDestination::Client => {
+                RoutedInput::Client(crate::raw_input::parse_raw_input_bytes_sync(&data))
+            }
+            InputDestination::Forward(handle) => RoutedInput::Forward { handle, data },
+            InputDestination::Refused(mode) => RoutedInput::Refused { mode },
+        }
+    }
+
+    pub fn destination(&mut self, mode: Mode, selected_server: Option<&str>) -> InputDestination {
         let policy = ownership(mode);
         let entering = self.modes.mode() != mode;
         let route_result = match policy {
@@ -57,25 +75,20 @@ impl ClientInputRouter {
         };
 
         if route_result.is_err() {
-            return RoutedInput::Refused { mode, data };
+            return InputDestination::Refused(mode);
         }
 
         match policy {
             // This is the only ownership class that crosses a pane wire.
             ModeOwnership::BoundToFocusedServer => match self.modes.target() {
-                Some(handle) => RoutedInput::Forward {
-                    handle: handle.to_string(),
-                    data,
-                },
-                None => RoutedInput::Refused { mode, data },
+                Some(handle) => InputDestination::Forward(handle.to_string()),
+                None => InputDestination::Refused(mode),
             },
             // All three chrome classes are parsed locally. Their eventual API
             // commit target is a separate semantic dispatch decision.
             ModeOwnership::ClientOnly
             | ModeOwnership::CommitsToOwningServer
-            | ModeOwnership::CommitsToSelectedServer => {
-                RoutedInput::Client(crate::raw_input::parse_raw_input_bytes_sync(&data))
-            }
+            | ModeOwnership::CommitsToSelectedServer => InputDestination::Client,
         }
     }
 }

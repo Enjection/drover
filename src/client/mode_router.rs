@@ -14,9 +14,9 @@
 //! every server gone. That distinction is the reason the variant exists — see
 //! `mode_ownership::needs_a_server`.
 
-#![allow(dead_code)]
-
-use super::mode_ownership::{needs_a_server, ownership, ModeOwnership};
+use super::mode_ownership::needs_a_server;
+#[cfg(test)]
+use super::mode_ownership::{ownership, ModeOwnership};
 use crate::app::Mode;
 
 /// Why a mode could not be entered.
@@ -77,6 +77,7 @@ impl ModeRouter {
     /// Only modes *continuously* bound force a fallback: a dialog that has not
     /// been confirmed yet has done nothing, so it can stay open and simply fail
     /// on commit, which is a better experience than having it vanish.
+    #[cfg(test)]
     pub fn on_server_lost(&mut self, handle: &str) -> Option<Mode> {
         if self.bound_to.as_deref() != Some(handle) {
             return None;
@@ -90,6 +91,7 @@ impl ModeRouter {
     }
 
     /// Whether input should currently be forwarded to a server.
+    #[cfg(test)]
     pub fn forwards_input(&self) -> bool {
         matches!(ownership(self.mode), ModeOwnership::BoundToFocusedServer)
             && self.bound_to.is_some()

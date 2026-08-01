@@ -1755,6 +1755,31 @@ async fn run_client_loop(
                     }
                     continue;
                 }
+                let data = if let Some(chrome) = state.chrome.as_mut() {
+                    let primary = chrome.primary_handle().map(str::to_owned);
+                    match chrome.route_host_input(data) {
+                        input_routing::RoutedInput::Client(events) => {
+                            chrome.apply_client_input(events);
+                            state.request_repaint();
+                            continue;
+                        }
+                        input_routing::RoutedInput::Forward { handle, data }
+                            if primary.as_deref() == Some(handle.as_str()) =>
+                        {
+                            data
+                        }
+                        input_routing::RoutedInput::Forward { handle, .. } => {
+                            warn!(%handle, "remote pane input refused until its wire is connected");
+                            continue;
+                        }
+                        input_routing::RoutedInput::Refused { mode } => {
+                            warn!(?mode, "client input refused without an owning server");
+                            continue;
+                        }
+                    }
+                } else {
+                    data
+                };
                 let msg = ClientMessage::Input { data };
                 if let Err(e) = write_to_server(&mut write_stream, &msg) {
                     return Err(ClientError::ConnectionLost(e));
@@ -1774,6 +1799,26 @@ async fn run_client_loop(
                     state.redraw_on_focus_gained,
                 ) {
                     state.request_repaint();
+                }
+                if let Some(chrome) = state.chrome.as_mut() {
+                    let primary = chrome.primary_handle().map(str::to_owned);
+                    match chrome.input_destination() {
+                        input_routing::InputDestination::Client => {
+                            chrome.apply_client_input(raw_events);
+                            state.request_repaint();
+                            continue;
+                        }
+                        input_routing::InputDestination::Forward(handle)
+                            if primary.as_deref() == Some(handle.as_str()) => {}
+                        input_routing::InputDestination::Forward(handle) => {
+                            warn!(%handle, "remote pane input refused until its wire is connected");
+                            continue;
+                        }
+                        input_routing::InputDestination::Refused(mode) => {
+                            warn!(?mode, "client input refused without an owning server");
+                            continue;
+                        }
+                    }
                 }
                 let msg = ClientMessage::InputEvents { events };
                 if let Err(e) = write_to_server(&mut write_stream, &msg) {
