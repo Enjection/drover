@@ -148,4 +148,45 @@ mod tests {
             RoutedInput::Client(_)
         ));
     }
+
+    /// Executes every production mode arm with a harmless Escape input after
+    /// asserting its ownership route. Bound modes must stay opaque; every
+    /// other mode must survive the real projected-App semantic dispatcher.
+    #[test]
+    fn every_mode_obeys_its_ownership_in_the_production_handler() {
+        let mut router = ClientInputRouter::new();
+        let config = crate::config::Config::default();
+        let mut app = crate::app::App::projected_client(&config, crate::app::AppState::test_new());
+
+        for mode in crate::client::mode_ownership::ALL_MODES {
+            let mut state = crate::app::AppState::test_new();
+            state
+                .workspaces
+                .push(crate::workspace::Workspace::test_new("mode"));
+            state.active = Some(0);
+            state.selected = 0;
+            state.mode = *mode;
+            state.ensure_test_terminals();
+            app.state = state;
+
+            let route = router.route(*mode, Some("server-a"), vec![0x1b]);
+            match crate::client::mode_ownership::ownership(*mode) {
+                crate::client::mode_ownership::ModeOwnership::BoundToFocusedServer => {
+                    assert!(
+                        matches!(route, RoutedInput::Forward { ref handle, .. } if handle == "server-a"),
+                        "{mode:?} must remain opaque pane input"
+                    );
+                }
+                crate::client::mode_ownership::ModeOwnership::ClientOnly
+                | crate::client::mode_ownership::ModeOwnership::CommitsToOwningServer
+                | crate::client::mode_ownership::ModeOwnership::CommitsToSelectedServer => {
+                    let RoutedInput::Client(events) = route else {
+                        panic!("{mode:?} must stay in the client dispatcher");
+                    };
+                    app.route_client_events(events, false);
+                    app.flush_projected_client_actions();
+                }
+            }
+        }
+    }
 }
