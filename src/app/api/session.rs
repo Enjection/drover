@@ -13,7 +13,13 @@ impl App {
         )
     }
 
-    fn session_snapshot(&self) -> SessionSnapshot {
+    /// The authoritative session payload a client resnapshots from.
+    ///
+    /// `pub(crate)` so the client-side chrome contracts can round-trip a server
+    /// `AppState` through the **production** encoders rather than a
+    /// hand-written fixture. A test that builds its own payload proves only
+    /// that the projection agrees with the test author.
+    pub(crate) fn session_snapshot(&self) -> SessionSnapshot {
         let focused_workspace_id = self
             .state
             .active

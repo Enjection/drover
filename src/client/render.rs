@@ -94,12 +94,63 @@ mod tests {
             .collect()
     }
 
+    /// Runs a server `AppState` through the production API encoders and back
+    /// out through the client projection, returning what a real federated
+    /// client would hold.
+    ///
+    /// Both halves are the production path: `App::session_snapshot` is what the
+    /// server actually answers `session.snapshot` with, and
+    /// `project_session`/`merge_sessions_with_state` are what
+    /// `ClientChrome::resnapshot` actually calls.
+    fn project_like_a_client(server: AppState, client_owned: AppState) -> (AppState, AppState) {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state = server;
+        let snapshot = app.session_snapshot();
+
+        let mut model = crate::client::session_model::SessionModel::new();
+        model.reset_to_snapshot(snapshot.workspaces, snapshot.tabs, snapshot.panes);
+        let projected = crate::client::projection::project_session(
+            "local",
+            &model,
+            &mut crate::client::projection::ProjectionIds::default(),
+        );
+        // `merge_sessions_with_state` clears and repopulates exactly the
+        // server-owned surface (terminals, workspaces, pane id aliases), so
+        // everything surviving from `client_owned` is client state by
+        // definition — which is what makes this a projection test rather than a
+        // renderer test.
+        let merged = crate::client::projection::merge_sessions_with_state(
+            client_owned,
+            vec![("local".to_string(), projected)],
+            "local",
+        )
+        .merged;
+        (app.state, merged)
+    }
+
+    /// Asserts the chrome a federated client draws from **projected** state is
+    /// cell-identical to the chrome the server draws from its own state.
+    ///
+    /// The client half must come through the projection. Rendering both halves
+    /// from the same hand-built `AppState` compares the standard renderer with
+    /// itself and passes even when the projection drops the data outright —
+    /// verified by mutation, which is how this was found.
     fn assert_chrome_contract<F>(factory: F, width: u16, height: u16) -> (AppState, SemanticFrame)
     where
         F: Fn() -> AppState,
     {
-        let mut server = factory();
-        let mut client = factory();
+        // The second `factory()` supplies the client-owned chrome (§3.2 —
+        // mode, toasts, sidebar splits, diagnostics): identical to the server's
+        // by construction, so any difference the assertion catches is the
+        // projection's.
+        let (mut server, mut client) = project_like_a_client(factory(), factory());
         let server_frame = crate::ui::determinism::snapshot_with_runtimes(
             &mut server,
             &TerminalRuntimeRegistry::new(),
@@ -291,6 +342,37 @@ mod tests {
             );
             assert_eq!(client.view.sidebar_rect.width, 30);
         }
+    }
+
+    /// The A-checks above all set `custom_name`, which wins over the
+    /// server-derived label when a space is drawn — so a projection that
+    /// mangled `WorkspaceInfo.label` would leave them green. This fixture has
+    /// no custom name, making the derived label the only thing that can name
+    /// the space, and therefore the only thing that can drift.
+    #[test]
+    fn a1b_server_derived_label_survives_projection() {
+        let factory = || {
+            let pane = PaneId::alloc();
+            let tab = Tab::projected(1, pane, TerminalId::alloc());
+            let workspace =
+                Workspace::projected("ws".into(), None, "/derived-label".into(), vec![tab], 0)
+                    .expect("workspace fixture");
+            let mut state = AppState::projected();
+            state.workspaces.push(workspace);
+            state.active = Some(0);
+            state.mode = crate::app::Mode::Terminal;
+            state.ensure_test_terminals();
+            state
+        };
+        let (client, frame) = assert_chrome_contract(factory, 120, 36);
+        assert!(
+            client.workspaces[0].custom_name.is_none(),
+            "the fixture must not fall back to a custom name"
+        );
+        assert!(
+            frame_text(&frame).contains("derived-label"),
+            "the derived label must actually reach the frame, or this pins nothing"
+        );
     }
 
     #[test]
