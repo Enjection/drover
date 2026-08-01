@@ -44,6 +44,8 @@ pub enum Subscription {
     WorktreeRemoved {},
     #[serde(rename = "tab.created")]
     TabCreated {},
+    #[serde(rename = "tab.updated")]
+    TabUpdated {},
     #[serde(rename = "tab.closed")]
     TabClosed {},
     #[serde(rename = "tab.focused")]
@@ -208,6 +210,7 @@ pub enum EventKind {
     WorktreeOpened,
     WorktreeRemoved,
     TabCreated,
+    TabUpdated,
     TabClosed,
     TabRenamed,
     TabMoved,
@@ -239,6 +242,7 @@ impl EventKind {
             EventKind::WorktreeOpened => "worktree.opened",
             EventKind::WorktreeRemoved => "worktree.removed",
             EventKind::TabCreated => "tab.created",
+            EventKind::TabUpdated => "tab.updated",
             EventKind::TabClosed => "tab.closed",
             EventKind::TabRenamed => "tab.renamed",
             EventKind::TabMoved => "tab.moved",
@@ -271,6 +275,7 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::WorktreeOpened,
     EventKind::WorktreeRemoved,
     EventKind::TabCreated,
+    EventKind::TabUpdated,
     EventKind::TabClosed,
     EventKind::TabRenamed,
     EventKind::TabMoved,
@@ -298,6 +303,7 @@ pub const PLUGIN_HOOK_EVENT_KINDS: &[EventKind] = &[
     EventKind::WorktreeOpened,
     EventKind::WorktreeRemoved,
     EventKind::TabCreated,
+    EventKind::TabUpdated,
     EventKind::TabClosed,
     EventKind::TabRenamed,
     EventKind::TabMoved,
@@ -469,6 +475,12 @@ pub enum EventData {
         forced: bool,
     },
     TabCreated {
+        tab: TabInfo,
+    },
+    /// A tab changed in a way that is not a rename, move or focus — today,
+    /// its accent colour. Carries the whole `TabInfo` so a client folding
+    /// events does not have to guess which field moved.
+    TabUpdated {
         tab: TabInfo,
     },
     TabClosed {

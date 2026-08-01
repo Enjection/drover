@@ -130,7 +130,7 @@ pub fn project_session(
             let Some((first_pane, other_panes)) = panes_and_terminals.split_first() else {
                 continue;
             };
-            let tab = Tab::projected_many(
+            let mut tab = Tab::projected_many(
                 tab_info.number,
                 tab_info.custom_name.clone(),
                 first_pane.clone(),
@@ -138,6 +138,10 @@ pub fn project_session(
                 focused_id,
                 false,
             );
+            tab.color = tab_info
+                .color
+                .as_deref()
+                .and_then(crate::app::state::AccentColor::parse);
             tabs.push(tab);
         }
 
@@ -193,6 +197,12 @@ pub fn project_session(
             worktree,
             workspace_info.tokens.clone(),
         );
+        // Colour is server-owned: one user across several servers is the common
+        // case, so every client should agree and a restart should not lose it.
+        workspace.color = workspace_info
+            .color
+            .as_deref()
+            .and_then(crate::app::state::AccentColor::parse);
         workspaces.push(workspace);
     }
 
@@ -227,24 +237,10 @@ pub fn merge_sessions_with_state(
     sessions: Vec<(String, ProjectedSession)>,
     focused: impl Into<String>,
 ) -> FederatedProjection {
-    // Workspace/tab colour is intentionally client presentation, not server
-    // session data. Carry it across authoritative API resnapshots by stable
-    // projected identity instead of adding a server API for a client choice.
-    let workspace_colors = merged
-        .workspaces
-        .iter()
-        .map(|workspace| (workspace.id.clone(), workspace.color))
-        .collect::<HashMap<_, _>>();
-    let tab_colors = merged
-        .workspaces
-        .iter()
-        .flat_map(|workspace| {
-            workspace
-                .tabs
-                .iter()
-                .map(|tab| ((workspace.id.clone(), tab.number), tab.color))
-        })
-        .collect::<HashMap<_, _>>();
+    // Colour used to be carried across resnapshots here, because it was
+    // client presentation with no server field to read. It is server-owned
+    // now, so re-applying the previous values would overwrite the authoritative
+    // ones with whatever this client happened to be showing.
     merged.terminals.clear();
     merged.workspaces.clear();
     merged.public_pane_id_aliases.clear();
@@ -260,16 +256,6 @@ pub fn merge_sessions_with_state(
             merged.projected_public_pane_ids.insert(pane_id, public_id);
         }
         facts.insert(handle, session.facts);
-    }
-    for workspace in &mut merged.workspaces {
-        if let Some(color) = workspace_colors.get(&workspace.id) {
-            workspace.color = *color;
-        }
-        for tab in &mut workspace.tabs {
-            if let Some(color) = tab_colors.get(&(workspace.id.clone(), tab.number)) {
-                tab.color = *color;
-            }
-        }
     }
     let mut projection = FederatedProjection {
         merged,
@@ -472,35 +458,56 @@ mod tests {
         );
     }
 
+    /// Colour comes from the server and a resnapshot re-asserts it.
+    ///
+    /// It used to be client presentation, carried across resnapshots because
+    /// there was no field to read. That left a client drawing its own chrome
+    /// with no colour at all — the server had the user's accents persisted and
+    /// no way to say so, so every band was lost. Now the server owns it, which
+    /// also means a stale client value must not win.
     #[test]
-    fn client_owned_colors_survive_authoritative_resnapshot() {
+    fn server_colour_is_projected_and_wins_over_a_stale_client_value() {
         let mut ids = ProjectionIds::default();
+        let mut coloured = model("ws", "1", "alpha");
+        let mut workspaces = coloured.workspaces().to_vec();
+        workspaces[0].color = Some("teal".into());
+        let mut tabs = coloured.tabs().to_vec();
+        tabs[0].color = Some("peach".into());
+        coloured.reset_to_snapshot(workspaces, tabs, coloured.panes().to_vec());
+
         let mut first = merge_sessions(
             vec![(
                 "alpha".into(),
-                project_session("alpha", &model("ws", "1", "alpha"), &mut ids),
+                project_session("alpha", &coloured, &mut ids),
             )],
             "alpha",
         );
-        first.merged.workspaces[0].color = Some(crate::app::state::AccentColor::Teal);
-        first.merged.workspaces[0].tabs[0].color = Some(crate::app::state::AccentColor::Peach);
+        assert_eq!(
+            first.merged.workspaces[0].color,
+            Some(crate::app::state::AccentColor::Teal),
+            "the server's workspace colour must reach the client"
+        );
+        assert_eq!(
+            first.merged.workspaces[0].tabs[0].color,
+            Some(crate::app::state::AccentColor::Peach),
+            "the server's tab colour must reach the client"
+        );
 
+        // A client showing something else must not overwrite the server on the
+        // next authoritative snapshot.
+        first.merged.workspaces[0].color = Some(crate::app::state::AccentColor::Red);
         let refreshed = merge_sessions_with_state(
             first.merged,
             vec![(
                 "alpha".into(),
-                project_session("alpha", &model("ws", "1", "alpha"), &mut ids),
+                project_session("alpha", &coloured, &mut ids),
             )],
             "alpha",
         );
-
         assert_eq!(
             refreshed.merged.workspaces[0].color,
-            Some(crate::app::state::AccentColor::Teal)
-        );
-        assert_eq!(
-            refreshed.merged.workspaces[0].tabs[0].color,
-            Some(crate::app::state::AccentColor::Peach)
+            Some(crate::app::state::AccentColor::Teal),
+            "the server is authoritative for colour"
         );
     }
 

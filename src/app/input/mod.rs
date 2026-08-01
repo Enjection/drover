@@ -119,6 +119,7 @@ impl App {
                 Mode::Terminal => unreachable!(),
             },
         }
+        self.dispatch_pending_color_change();
         None
     }
 
@@ -376,6 +377,9 @@ impl App {
 
                 if hits(apply) {
                     modal::color_picker_apply(&mut self.state);
+                    // This arm returns before the tail drain below, so the
+                    // committed colour would otherwise sit unsent.
+                    self.dispatch_pending_color_change();
                     return;
                 }
                 if hits(cancel) {
@@ -520,6 +524,7 @@ impl App {
         }
 
         self.dispatch_pending_clipboard_write();
+        self.dispatch_pending_color_change();
 
         // Sync autoscroll deadline with state (mouse handler may have
         // set or cleared selection_autoscroll during handle_mouse).

@@ -160,7 +160,7 @@ impl SessionModel {
                 self.focus_workspace_exclusively(workspace_id)
             }
 
-            EventData::TabCreated { tab } => self.upsert_tab(tab),
+            EventData::TabCreated { tab } | EventData::TabUpdated { tab } => self.upsert_tab(tab),
 
             EventData::TabClosed { tab_id, .. } => self.remove_tab(tab_id),
 

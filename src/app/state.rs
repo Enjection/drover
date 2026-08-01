@@ -1592,6 +1592,12 @@ pub struct AppState {
     /// Set when UI interaction requested a clipboard write that must be
     /// handled by the outer App/event loop instead of directly from AppState.
     pub request_clipboard_write: Option<Vec<u8>>,
+    /// A colour the picker committed, waiting to be sent as an API request.
+    ///
+    /// Colour is server-owned, so the picker records the intent rather than
+    /// mutating state: the round trip is what persists it and what tells other
+    /// clients. A client drawing its own chrome has no other route at all.
+    pub request_color_change: Option<(crate::app::state::ColorTarget, Option<AccentColor>)>,
     pub creating_new_tab: bool,
     pub requested_new_tab_name: Option<String>,
     pub pending_workspace_create_cwd: Option<std::path::PathBuf>,
@@ -1973,6 +1979,7 @@ impl AppState {
             request_reload_config: false,
             request_client_config_reload: false,
             request_clipboard_write: None,
+            request_color_change: None,
             creating_new_tab: false,
             requested_new_tab_name: None,
             pending_workspace_create_cwd: None,

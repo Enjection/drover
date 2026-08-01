@@ -11,6 +11,44 @@ fn is_retained_selection_copy_key(key: TerminalKey) -> bool {
 }
 
 impl App {
+    /// Sends a colour the picker committed, if any.
+    ///
+    /// Drained from the input tails so both sides use one path: on a server the
+    /// dispatch applies locally and emits an event other clients see, and on a
+    /// client drawing its own chrome it crosses to the owning server, which is
+    /// the only way the change can survive at all.
+    pub(super) fn dispatch_pending_color_change(&mut self) -> bool {
+        use crate::app::state::ColorTarget;
+        let Some((target, color)) = self.state.request_color_change.take() else {
+            return false;
+        };
+        let color = color.map(|color| color.as_str().to_string());
+        match target {
+            ColorTarget::Space { ws_idx } => {
+                let Some(workspace_id) = self.public_workspace_id(ws_idx) else {
+                    return false;
+                };
+                self.runtime_workspace_set_color(
+                    "tui.workspace.set_color",
+                    crate::api::schema::WorkspaceSetColorParams {
+                        workspace_id,
+                        color,
+                    },
+                );
+            }
+            ColorTarget::Tab { ws_idx, tab_idx } => {
+                let Some(tab_id) = self.public_tab_id(ws_idx, tab_idx) else {
+                    return false;
+                };
+                self.runtime_tab_set_color(
+                    "tui.tab.set_color",
+                    crate::api::schema::TabSetColorParams { tab_id, color },
+                );
+            }
+        }
+        true
+    }
+
     pub(super) fn dispatch_pending_clipboard_write(&mut self) -> bool {
         let Some(content) = self.state.request_clipboard_write.take() else {
             return false;

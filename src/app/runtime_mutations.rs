@@ -85,6 +85,22 @@ impl App {
         self.dispatch_runtime_mutation(id, Method::TabMove(params))
     }
 
+    pub(crate) fn runtime_workspace_set_color(
+        &mut self,
+        id: &'static str,
+        params: crate::api::schema::WorkspaceSetColorParams,
+    ) -> String {
+        self.dispatch_runtime_mutation(id, Method::WorkspaceSetColor(params))
+    }
+
+    pub(crate) fn runtime_tab_set_color(
+        &mut self,
+        id: &'static str,
+        params: crate::api::schema::TabSetColorParams,
+    ) -> String {
+        self.dispatch_runtime_mutation(id, Method::TabSetColor(params))
+    }
+
     pub(crate) fn runtime_tab_close(&mut self, id: &'static str, tab_id: String) -> String {
         self.dispatch_runtime_mutation(id, Method::TabClose(TabTarget { tab_id }))
     }

@@ -87,6 +87,48 @@ impl App {
         )
     }
 
+    /// Sets a workspace's accent colour.
+    ///
+    /// Colour is server-owned so it survives a restart and every client agrees
+    /// — the common case is one user across several servers. A client drawing
+    /// its own chrome has no other way to make the change stick.
+    pub(super) fn handle_workspace_set_color(
+        &mut self,
+        id: String,
+        params: crate::api::schema::WorkspaceSetColorParams,
+    ) -> String {
+        let Some(index) = self.parse_workspace_id(&params.workspace_id) else {
+            return workspace_not_found(id, &params.workspace_id);
+        };
+        let color = match params.color.as_deref() {
+            None => None,
+            Some(name) => match crate::app::state::AccentColor::parse(name) {
+                Some(color) => Some(color),
+                None => {
+                    return encode_error(
+                        id,
+                        "invalid_color",
+                        format!("unknown accent colour {name:?}"),
+                    )
+                }
+            },
+        };
+        let Some(ws) = self.state.workspaces.get_mut(index) else {
+            return workspace_not_found(id, &params.workspace_id);
+        };
+        ws.color = color;
+        self.schedule_session_save();
+        let workspace = self.workspace_info(index);
+        self.emit_event(EventEnvelope {
+            event: EventKind::WorkspaceUpdated,
+            data: EventData::WorkspaceUpdated {
+                workspace: workspace.clone(),
+            },
+        });
+
+        encode_success(id, ResponseResult::WorkspaceInfo { workspace })
+    }
+
     pub(super) fn handle_workspace_rename(
         &mut self,
         id: String,
@@ -285,6 +327,74 @@ fn workspace_not_found(id: String, workspace_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The colour picker must reach the server, and a bad name must be refused.
+    ///
+    /// Colour was client-only presentation with no API at all, so on a client
+    /// drawing its own chrome a picked colour lived in memory and died with the
+    /// process — and the accents the server had persisted were never sent in
+    /// the first place.
+    #[test]
+    fn workspace_set_color_round_trips_and_rejects_unknown_names() {
+        use crate::api::schema::WorkspaceSetColorParams;
+
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        app.state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("coloured"));
+        app.state.active = Some(0);
+        let workspace_id = app.public_workspace_id(0).unwrap();
+
+        let response = app.handle_workspace_set_color(
+            "req".into(),
+            WorkspaceSetColorParams {
+                workspace_id: workspace_id.clone(),
+                color: Some("teal".into()),
+            },
+        );
+        assert!(
+            response.contains("teal"),
+            "the colour must come back: {response}"
+        );
+        assert_eq!(
+            app.state.workspaces[0].color,
+            Some(crate::app::state::AccentColor::Teal)
+        );
+        assert_eq!(
+            app.workspace_info(0).color.as_deref(),
+            Some("teal"),
+            "and it must be exposed, or a client still cannot see it"
+        );
+
+        let cleared = app.handle_workspace_set_color(
+            "req2".into(),
+            WorkspaceSetColorParams {
+                workspace_id: workspace_id.clone(),
+                color: None,
+            },
+        );
+        assert!(!cleared.contains("error"), "clearing is valid: {cleared}");
+        assert_eq!(app.state.workspaces[0].color, None);
+
+        let rejected = app.handle_workspace_set_color(
+            "req3".into(),
+            WorkspaceSetColorParams {
+                workspace_id,
+                color: Some("chartreuse".into()),
+            },
+        );
+        assert!(
+            rejected.contains("invalid_color"),
+            "an unknown palette slot must be refused: {rejected}"
+        );
+    }
+
     use crate::{api::schema::SuccessResponse, config::Config, workspace::Workspace};
 
     // `new_cwd = follow` must anchor on the focused pane for every creation

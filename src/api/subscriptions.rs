@@ -176,6 +176,11 @@ impl ActiveSubscription {
                 last_sequence: 0,
                 _git_watch: None,
             })),
+            Subscription::TabUpdated {} => Ok(Self::Event(ActiveEventSubscription {
+                event_kind: crate::api::schema::EventKind::TabUpdated,
+                last_sequence: 0,
+                _git_watch: None,
+            })),
             Subscription::TabClosed {} => Ok(Self::Event(ActiveEventSubscription {
                 event_kind: crate::api::schema::EventKind::TabClosed,
                 last_sequence: 0,

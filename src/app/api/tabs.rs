@@ -176,6 +176,49 @@ impl App {
         encode_success(id, ResponseResult::TabInfo { tab })
     }
 
+    /// Sets a tab's accent colour. See `handle_workspace_set_color`.
+    pub(super) fn handle_tab_set_color(
+        &mut self,
+        id: String,
+        params: crate::api::schema::TabSetColorParams,
+    ) -> String {
+        let Some((ws_idx, tab_idx)) = self.parse_tab_id(&params.tab_id) else {
+            return tab_not_found(id, &params.tab_id);
+        };
+        let color = match params.color.as_deref() {
+            None => None,
+            Some(name) => match crate::app::state::AccentColor::parse(name) {
+                Some(color) => Some(color),
+                None => {
+                    return encode_error(
+                        id,
+                        "invalid_color",
+                        format!("unknown accent colour {name:?}"),
+                    )
+                }
+            },
+        };
+        let Some(tab) = self
+            .state
+            .workspaces
+            .get_mut(ws_idx)
+            .and_then(|ws| ws.tabs.get_mut(tab_idx))
+        else {
+            return tab_not_found(id, &params.tab_id);
+        };
+        tab.color = color;
+        self.schedule_session_save();
+        let Some(tab) = self.tab_info(ws_idx, tab_idx) else {
+            return tab_not_found(id, &params.tab_id);
+        };
+        self.emit_event(EventEnvelope {
+            event: EventKind::TabUpdated,
+            data: EventData::TabUpdated { tab: tab.clone() },
+        });
+
+        encode_success(id, ResponseResult::TabInfo { tab })
+    }
+
     pub(super) fn handle_tab_move(&mut self, id: String, params: TabMoveParams) -> String {
         let Some((ws_idx, tab_idx)) = self.parse_tab_id(&params.tab_id) else {
             return tab_not_found(id, &params.tab_id);

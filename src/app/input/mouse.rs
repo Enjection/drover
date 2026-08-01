@@ -3591,6 +3591,8 @@ mod tests {
         app.state.color_picker.as_mut().unwrap().selected = 2;
 
         crate::app::input::handle_color_picker_key(&mut app.state, KeyEvent::from(KeyCode::Enter));
+        // The picker records the change; `App` is what sends it.
+        app.dispatch_pending_color_change();
 
         assert_eq!(
             app.state.workspaces[0].color,
@@ -3609,6 +3611,8 @@ mod tests {
             crate::app::state::ColorPickerState::NONE_INDEX;
 
         crate::app::input::handle_color_picker_key(&mut app.state, KeyEvent::from(KeyCode::Enter));
+        // The picker records the change; `App` is what sends it.
+        app.dispatch_pending_color_change();
 
         assert_eq!(app.state.workspaces[0].color, None);
     }
@@ -3711,6 +3715,8 @@ mod tests {
         app.state.color_picker.as_mut().unwrap().selected = 2;
 
         crate::app::input::handle_color_picker_key(&mut app.state, KeyEvent::from(KeyCode::Enter));
+        // The picker records the change; `App` is what sends it.
+        app.dispatch_pending_color_change();
 
         assert_eq!(
             app.state.workspaces[0].tabs[1].color,

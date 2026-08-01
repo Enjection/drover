@@ -331,6 +331,23 @@
               "type": "object"
             },
             {
+              "description": "A tab changed in a way that is not a rename, move or focus — today,\nits accent colour. Carries the whole `TabInfo` so a client folding\nevents does not have to guess which field moved.",
+              "properties": {
+                "tab": {
+                  "$ref": "#/schemas/event/$defs/TabInfo"
+                },
+                "type": {
+                  "const": "tab_updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "tab"
+              ],
+              "type": "object"
+            },
+            {
               "properties": {
                 "tab_id": {
                   "type": "string"
@@ -724,6 +741,7 @@
             "worktree_opened",
             "worktree_removed",
             "tab_created",
+            "tab_updated",
             "tab_closed",
             "tab_renamed",
             "tab_moved",
@@ -1027,6 +1045,13 @@
             "agent_status": {
               "$ref": "#/schemas/event/$defs/AgentStatus"
             },
+            "color": {
+              "description": "Accent colour slot; see `WorkspaceInfo::color`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "custom_name": {
               "description": "User-supplied name, distinct from the effective numeric label.",
               "type": [
@@ -1106,6 +1131,13 @@
             },
             "agent_status": {
               "$ref": "#/schemas/event/$defs/AgentStatus"
+            },
+            "color": {
+              "description": "Accent colour slot, as a palette name rather than a literal colour.\n\nServer-owned so it survives a restart and every client agrees: the\ncommon case is one user across several servers, not several users on\none. A client drawing its own chrome has no other way to learn it.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "custom_name": {
               "description": "User-supplied name, distinct from the effective automatic label.",
@@ -3839,6 +3871,18 @@
             {
               "properties": {
                 "type": {
+                  "const": "tab.updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
                   "const": "tab.closed",
                   "type": "string"
                 }
@@ -4143,6 +4187,24 @@
           ],
           "type": "object"
         },
+        "TabSetColorParams": {
+          "properties": {
+            "color": {
+              "description": "Palette slot name, or `None` to clear the accent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tab_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tab_id"
+          ],
+          "type": "object"
+        },
         "TabTarget": {
           "properties": {
             "tab_id": {
@@ -4265,6 +4327,24 @@
             "workspace_id",
             "source",
             "tokens"
+          ],
+          "type": "object"
+        },
+        "WorkspaceSetColorParams": {
+          "properties": {
+            "color": {
+              "description": "Palette slot name, or `None` to clear the accent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "workspace_id"
           ],
           "type": "object"
         },
@@ -4668,6 +4748,22 @@
         {
           "properties": {
             "method": {
+              "const": "workspace.set_color",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/WorkspaceSetColorParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "workspace.move",
               "type": "string"
             },
@@ -4849,6 +4945,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/TabRenameParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "tab.set_color",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/TabSetColorParams"
             }
           },
           "required": [
@@ -6573,6 +6685,23 @@
               "type": "object"
             },
             {
+              "description": "A tab changed in a way that is not a rename, move or focus — today,\nits accent colour. Carries the whole `TabInfo` so a client folding\nevents does not have to guess which field moved.",
+              "properties": {
+                "tab": {
+                  "$ref": "#/schemas/success_response/$defs/TabInfo"
+                },
+                "type": {
+                  "const": "tab_updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "tab"
+              ],
+              "type": "object"
+            },
+            {
               "properties": {
                 "tab_id": {
                   "type": "string"
@@ -6981,6 +7110,7 @@
             "worktree_opened",
             "worktree_removed",
             "tab_created",
+            "tab_updated",
             "tab_closed",
             "tab_renamed",
             "tab_moved",
@@ -9774,6 +9904,13 @@
             "agent_status": {
               "$ref": "#/schemas/success_response/$defs/AgentStatus"
             },
+            "color": {
+              "description": "Accent colour slot; see `WorkspaceInfo::color`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "custom_name": {
               "description": "User-supplied name, distinct from the effective numeric label.",
               "type": [
@@ -9853,6 +9990,13 @@
             },
             "agent_status": {
               "$ref": "#/schemas/success_response/$defs/AgentStatus"
+            },
+            "color": {
+              "description": "Accent colour slot, as a palette name rather than a literal colour.\n\nServer-owned so it survives a restart and every client agrees: the\ncommon case is one user across several servers, not several users on\none. A client drawing its own chrome has no other way to learn it.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "custom_name": {
               "description": "User-supplied name, distinct from the effective automatic label.",

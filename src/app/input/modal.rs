@@ -783,25 +783,12 @@ pub(super) fn open_color_picker(state: &mut AppState, target: crate::app::state:
 }
 
 pub(super) fn color_picker_apply(state: &mut AppState) {
-    use crate::app::state::ColorTarget;
+    // Records the intent; `App::dispatch_pending_color_change` turns it into an
+    // API request. Colour is server-owned, so mutating here would persist on
+    // the server and evaporate on a client drawing its own chrome — which is
+    // exactly how every accent band went missing.
     if let Some(picker) = state.color_picker.take() {
-        let choice = picker.choice();
-        let applied = match picker.target {
-            ColorTarget::Space { ws_idx } => state
-                .workspaces
-                .get_mut(ws_idx)
-                .map(|ws| ws.color = choice)
-                .is_some(),
-            ColorTarget::Tab { ws_idx, tab_idx } => state
-                .workspaces
-                .get_mut(ws_idx)
-                .and_then(|ws| ws.tabs.get_mut(tab_idx))
-                .map(|tab| tab.color = choice)
-                .is_some(),
-        };
-        if applied {
-            state.mark_session_dirty();
-        }
+        state.request_color_change = Some((picker.target, picker.choice()));
     }
     leave_modal(state);
 }

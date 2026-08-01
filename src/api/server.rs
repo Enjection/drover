@@ -358,6 +358,8 @@ fn api_method_name(method: &Method) -> &'static str {
         Method::WorkspaceGet(_) => "workspace.get",
         Method::WorkspaceFocus(_) => "workspace.focus",
         Method::WorkspaceRename(_) => "workspace.rename",
+        Method::WorkspaceSetColor(_) => "workspace.set_color",
+        Method::TabSetColor(_) => "tab.set_color",
         Method::WorkspaceMove(_) => "workspace.move",
         Method::WorkspaceReportMetadata(_) => "workspace.report_metadata",
         Method::WorkspaceClose(_) => "workspace.close",

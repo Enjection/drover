@@ -338,6 +338,7 @@ impl App {
             focused: self.state.active == Some(ws_idx) && ws.active_tab == tab_idx,
             pane_count: tab.panes.len(),
             agent_status: pane_agent_status(agg_state, seen),
+            color: tab.color.map(|color| color.as_str().to_string()),
         })
     }
 
@@ -504,6 +505,7 @@ impl App {
                 crate::workspace::public_tab_id_for_number(&ws.id, ws.active_tab + 1)
             }),
             agent_status: pane_agent_status(agg_state, seen),
+            color: ws.color.map(|color| color.as_str().to_string()),
             tokens: ws.metadata_tokens.values(),
             worktree: ws
                 .worktree_space()
