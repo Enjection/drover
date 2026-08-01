@@ -81,6 +81,15 @@ fn spawn_client_process(
     runtime_dir: &PathBuf,
     api_socket_path: &PathBuf,
 ) -> SpawnedHerdr {
+    spawn_client_process_with_args(config_home, runtime_dir, api_socket_path, &[])
+}
+
+fn spawn_client_process_with_args(
+    config_home: &PathBuf,
+    runtime_dir: &PathBuf,
+    api_socket_path: &PathBuf,
+    args: &[String],
+) -> SpawnedHerdr {
     register_runtime_dir(runtime_dir);
     let pair = native_pty_system()
         .openpty(PtySize {
@@ -92,6 +101,9 @@ fn spawn_client_process(
         .unwrap();
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_herdr"));
+    for arg in args {
+        cmd.arg(arg);
+    }
     cmd.arg("client");
     cmd.env("HERDR_DISABLE_SOUND", "1");
     cmd.env("XDG_CONFIG_HOME", config_home);
@@ -109,6 +121,131 @@ fn spawn_client_process(
         _master: Some(pair.master),
         child,
     }
+}
+
+fn visible_pty_text(bytes: &[u8]) -> String {
+    let mut visible = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            0x1b if bytes.get(index + 1) == Some(&b'[') => {
+                index += 2;
+                while let Some(byte) = bytes.get(index) {
+                    index += 1;
+                    if (0x40..=0x7e).contains(byte) {
+                        break;
+                    }
+                }
+            }
+            0x1b if bytes.get(index + 1) == Some(&b']') => {
+                index += 2;
+                while index < bytes.len() {
+                    if bytes[index] == 0x07 {
+                        index += 1;
+                        break;
+                    }
+                    if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            0x1b => index = (index + 2).min(bytes.len()),
+            byte if byte < 0x20 || byte == 0x7f => index += 1,
+            byte => {
+                visible.push(byte);
+                index += 1;
+            }
+        }
+    }
+
+    String::from_utf8_lossy(&visible).into_owned()
+}
+
+#[test]
+fn federated_client_chrome_renders_local_and_remote_workspaces() {
+    let _lock = test_lock();
+    let base = unique_test_dir();
+    let local_config = base.join("local-config");
+    let local_runtime = base.join("local-runtime");
+    let local_api = local_runtime.join("local.sock");
+    let local_client = local_runtime.join("local-client.sock");
+    let remote_config = base.join("remote-config");
+    let remote_runtime = base.join("remote-runtime");
+    let remote_api = remote_runtime.join("remote.sock");
+    let remote_client = remote_runtime.join("remote-client.sock");
+
+    let local_server = spawn_server(&local_config, &local_runtime, &local_api, &local_client);
+    let remote_server = spawn_server(&remote_config, &remote_runtime, &remote_api, &remote_client);
+    wait_for_socket(&local_api, Duration::from_secs(10));
+    wait_for_socket(&local_client, Duration::from_secs(10));
+    wait_for_socket(&remote_api, Duration::from_secs(10));
+    wait_for_socket(&remote_client, Duration::from_secs(10));
+
+    let local_created = send_json_request(
+        &local_api,
+        r#"{"id":"local","method":"workspace.create","params":{"label":"local-gate"}}"#,
+    );
+    assert!(local_created.get("result").is_some(), "{local_created}");
+    let remote_created = send_json_request(
+        &remote_api,
+        r#"{"id":"remote","method":"workspace.create","params":{"label":"remote-gate"}}"#,
+    );
+    assert!(remote_created.get("result").is_some(), "{remote_created}");
+
+    let client_config = base.join("client-config");
+    fs::create_dir_all(client_config.join(app_dir_name())).unwrap();
+    fs::write(
+        client_config.join(app_dir_name()).join("config.toml"),
+        "onboarding = false\n[experimental]\nclient_chrome = true\n",
+    )
+    .unwrap();
+    let federate_arg = format!("remote={}", remote_api.display());
+    let mut client = spawn_client_process_with_args(
+        &client_config,
+        &local_runtime,
+        &local_api,
+        &["--federate".into(), federate_arg],
+    );
+    let master = client._master.as_ref().expect("federated client master");
+    let master_fd = master.as_raw_fd().expect("federated client master fd");
+    let current_flags = unsafe { libc::fcntl(master_fd, libc::F_GETFL) };
+    assert!(current_flags >= 0, "read federated client PTY flags");
+    let set_flags =
+        unsafe { libc::fcntl(master_fd, libc::F_SETFL, current_flags | libc::O_NONBLOCK) };
+    assert_eq!(set_flags, 0, "make federated client PTY nonblocking");
+    let mut reader = master
+        .try_clone_reader()
+        .expect("clone federated client PTY reader");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut output = Vec::new();
+    let mut buf = [0u8; 8192];
+    let visible = loop {
+        let visible = visible_pty_text(&output);
+        if visible.contains("local-gate") && visible.contains("remote-gate") {
+            break visible;
+        }
+        if Instant::now() >= deadline {
+            break visible;
+        }
+        match reader.read(&mut buf) {
+            Ok(n) if n > 0 => output.extend_from_slice(&buf[..n]),
+            Ok(_) | Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    assert!(
+        visible.contains("local-gate") && visible.contains("remote-gate"),
+        "federated client did not draw both server workspaces: {visible:?}"
+    );
+
+    client.close_master();
+    drop(client);
+    drop(remote_server);
+    drop(local_server);
+    cleanup_test_base(&base);
 }
 
 fn spawn_server(
