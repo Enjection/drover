@@ -16,6 +16,7 @@ pub(crate) mod api_chrome;
 pub(crate) mod arbitration;
 pub(crate) mod client_chrome;
 pub(crate) mod compositor;
+pub(crate) mod config_ownership;
 pub(crate) mod cursor;
 pub(crate) mod drag;
 pub(crate) mod federated_client;
