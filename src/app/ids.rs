@@ -27,11 +27,14 @@ impl App {
         ))
     }
 
-    pub(super) fn public_pane_id(
+    pub(crate) fn public_pane_id(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,
     ) -> Option<String> {
+        if let Some(public_id) = self.state.projected_public_pane_ids.get(&pane_id) {
+            return Some(public_id.clone());
+        }
         let ws = self.state.workspaces.get(ws_idx)?;
         let pane_number = ws.public_pane_number(pane_id)?;
         Some(crate::workspace::public_pane_id_for_number(

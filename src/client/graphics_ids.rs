@@ -10,8 +10,6 @@
 //! client-side id, the bytes are rewritten on the way to the terminal, and
 //! teardown for one server touches only the ids that server owns.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
 /// Assigns client-side Kitty image ids that cannot collide across servers.
@@ -46,6 +44,7 @@ impl GraphicsIdMap {
     }
 
     /// Which server an id belongs to, and what it is called there.
+    #[cfg(test)]
     pub fn owner(&self, local_id: u32) -> Option<(&str, u32)> {
         self.reverse
             .get(&local_id)
@@ -73,10 +72,12 @@ impl GraphicsIdMap {
         doomed
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.forward.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.forward.is_empty()
     }

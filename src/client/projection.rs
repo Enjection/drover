@@ -1,15 +1,13 @@
 //! Projects one server's API session model into renderable application state.
 
-// Phase 1 lands the projection before Phase 2 switches the production renderer
-// over to it. Retire this allowance with that caller.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::api::schema::{AgentStatus, PaneInfo};
 use crate::app::AppState;
-use crate::client::federation::{qualify, split};
+use crate::client::federation::qualify;
+#[cfg(test)]
+use crate::client::federation::split;
 use crate::client::session_model::SessionModel;
 use crate::detect::AgentState;
 use crate::layout::PaneId;
@@ -36,6 +34,7 @@ impl ProjectionIds {
         id
     }
 
+    #[cfg(test)]
     pub fn public_pane(&self, pane_id: PaneId) -> Option<(&str, &str)> {
         self.public_panes
             .get(&pane_id)
@@ -48,6 +47,7 @@ pub struct ProjectedSession {
     pub workspaces: Vec<Workspace>,
     pub terminals: HashMap<TerminalId, TerminalState>,
     pub facts: PerServerFacts,
+    pub public_panes: HashMap<PaneId, String>,
 }
 
 /// Stable qualified workspace identity used by federation facts.
@@ -55,6 +55,7 @@ pub struct ProjectedSession {
 pub struct WorkspaceId(String);
 
 impl WorkspaceId {
+    #[cfg(test)]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -97,6 +98,7 @@ pub fn project_session(
     ids: &mut ProjectionIds,
 ) -> ProjectedSession {
     let mut terminals = HashMap::new();
+    let mut public_panes = HashMap::new();
     let mut workspaces = Vec::new();
 
     for workspace_info in model.workspaces() {
@@ -115,6 +117,7 @@ pub fn project_session(
             let mut panes_and_terminals = Vec::with_capacity(pane_infos.len());
             for pane_info in pane_infos {
                 let pane_id = ids.pane(handle, &pane_info.pane_id);
+                public_panes.insert(pane_id, qualify(handle, &pane_info.pane_id));
                 let terminal_id = TerminalId::projected(qualify(handle, &pane_info.terminal_id));
                 let terminal = projected_terminal(terminal_id.clone(), pane_info);
                 terminals.insert(terminal_id.clone(), terminal);
@@ -209,10 +212,12 @@ pub fn project_session(
         workspaces,
         terminals,
         facts: PerServerFacts { active },
+        public_panes,
     }
 }
 
 /// Merge per-server projections and resolve focus by stable id.
+#[cfg(test)]
 pub fn merge_sessions(
     sessions: Vec<(String, ProjectedSession)>,
     focused: impl Into<String>,
@@ -229,10 +234,18 @@ pub fn merge_sessions_with_state(
 ) -> FederatedProjection {
     merged.terminals.clear();
     merged.workspaces.clear();
+    merged.public_pane_id_aliases.clear();
+    merged.projected_public_pane_ids.clear();
     let mut facts = HashMap::new();
     for (handle, session) in sessions {
         merged.terminals.extend(session.terminals);
         merged.workspaces.extend(session.workspaces);
+        for (pane_id, public_id) in session.public_panes {
+            merged
+                .public_pane_id_aliases
+                .insert(public_id.clone(), pane_id);
+            merged.projected_public_pane_ids.insert(pane_id, public_id);
+        }
         facts.insert(handle, session.facts);
     }
     let mut projection = FederatedProjection {
@@ -310,7 +323,7 @@ mod tests {
             "agent_status": "working",
             "tokens": {"ticket": "HERDR-42"},
             "git": {"branch": "projection", "ahead": 2, "behind": 1},
-            "cwd": "/repo/projected"
+            "cwd": format!("/repo/{label}")
         }))
         .expect("workspace fixture");
         let tab = serde_json::from_value(json!({
@@ -329,8 +342,8 @@ mod tests {
             "workspace_id": workspace_id,
             "tab_id": format!("{workspace_id}:tab"),
             "focused": true,
-            "cwd": "/repo/projected",
-            "foreground_cwd": "/repo/projected",
+            "cwd": format!("/repo/{label}"),
+            "foreground_cwd": format!("/repo/{label}"),
             "label": "compiler",
             "agent": "codex",
             "title": "implementing projection",
@@ -417,6 +430,27 @@ mod tests {
         assert_ne!(alpha_id, beta_id);
         assert_eq!(ids.public_pane(alpha_id), Some(("alpha", "1")));
         assert_eq!(ids.public_pane(beta_id), Some(("beta", "1")));
+
+        let runtimes = crate::terminal::TerminalRuntimeRegistry::new();
+        assert_eq!(
+            alpha.workspaces[0].resolved_identity_cwd_from(&alpha.terminals, &runtimes),
+            Some(PathBuf::from("/repo/alpha")),
+            "alpha's root pane must resolve through alpha's terminal"
+        );
+        assert_eq!(
+            beta.workspaces[0].resolved_identity_cwd_from(&beta.terminals, &runtimes),
+            Some(PathBuf::from("/repo/beta")),
+            "beta's colliding root pane must resolve through beta's terminal"
+        );
+
+        let merged = merge_sessions(
+            vec![("alpha".into(), alpha), ("beta".into(), beta)],
+            "alpha",
+        );
+        let app =
+            crate::app::App::projected_client(&crate::config::Config::default(), merged.merged);
+        assert_eq!(app.public_pane_id(0, alpha_id).as_deref(), Some("alpha/1"));
+        assert_eq!(app.public_pane_id(1, beta_id).as_deref(), Some("beta/1"));
     }
 
     #[test]

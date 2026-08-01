@@ -1563,6 +1563,8 @@ pub struct AppState {
     pub direct_attach_resize_locks: std::collections::HashSet<crate::terminal::TerminalId>,
     pub(crate) pane_id_aliases: std::collections::HashMap<u32, PaneId>,
     pub(crate) public_pane_id_aliases: std::collections::HashMap<String, PaneId>,
+    /// Exact qualified public id for panes synthesized by a client projection.
+    pub(crate) projected_public_pane_ids: std::collections::HashMap<PaneId, String>,
     pub workspaces: Vec<Workspace>,
     pub active: Option<usize>,
     pub(crate) previous_pane_focus: Option<PaneFocusTarget>,
@@ -1945,6 +1947,7 @@ impl AppState {
             direct_attach_resize_locks: std::collections::HashSet::new(),
             pane_id_aliases: std::collections::HashMap::new(),
             public_pane_id_aliases: std::collections::HashMap::new(),
+            projected_public_pane_ids: std::collections::HashMap::new(),
             workspaces: Vec::new(),
             active: None,
             previous_pane_focus: None,
@@ -2173,6 +2176,10 @@ impl AppState {
                 "empty app state must not keep public pane aliases"
             );
             assert!(
+                self.projected_public_pane_ids.is_empty(),
+                "empty app state must not keep projected pane ids"
+            );
+            assert!(
                 self.previous_pane_focus.is_none(),
                 "empty app state must not keep previous pane focus"
             );
@@ -2324,6 +2331,14 @@ impl AppState {
         }
         for (public_id, &pane_id) in &self.public_pane_id_aliases {
             assert_live_pane(pane_id, &format!("public pane alias {public_id}"));
+        }
+        for (&pane_id, public_id) in &self.projected_public_pane_ids {
+            assert_live_pane(pane_id, &format!("projected public pane {public_id}"));
+            assert_eq!(
+                self.public_pane_id_aliases.get(public_id),
+                Some(&pane_id),
+                "projected pane reverse map must agree with its forward alias"
+            );
         }
         if let Some(focus) = &self.previous_pane_focus {
             assert_workspace_pane(&focus.workspace_id, focus.pane_id, "previous pane focus");

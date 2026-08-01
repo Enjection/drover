@@ -11,9 +11,8 @@
 //! disappearing: the workspaces still exist, the client just cannot reach them,
 //! and silently dropping them would look like data loss.
 
-#![allow(dead_code)]
-
 use super::session_model::SessionModel;
+#[cfg(test)]
 use crate::api::schema::WorkspaceInfo;
 
 /// Separates a server handle from a server-local id.
@@ -88,18 +87,6 @@ impl ServerOrigin {
         }
     }
 
-    /// How the location reads in a sidebar.
-    ///
-    /// `ssh://` rather than the bare destination so it cannot be mistaken for a
-    /// local session name — `root@box` and `box` are very different places to
-    /// be running a command.
-    pub fn location_label(&self) -> String {
-        self.location_labels()
-            .into_iter()
-            .next()
-            .unwrap_or_default()
-    }
-
     /// Ways to say the location, longest first, for a renderer to pick from.
     ///
     /// A sidebar is narrow and `ssh://user@host` rarely fits beside a name, so
@@ -127,13 +114,6 @@ impl ServerOrigin {
                 labels
             }
         }
-    }
-
-    /// The full description, naming the session only when the handle does not
-    /// already say it — repeating it would spend scarce sidebar width on
-    /// nothing.
-    pub fn label(&self, handle: &str) -> String {
-        self.labels(handle).into_iter().next().unwrap_or_default()
     }
 
     /// Every way to describe this origin, longest first.
@@ -247,6 +227,7 @@ impl FederatedModel {
         }
     }
 
+    #[cfg(test)]
     pub fn mark_connected(&mut self, handle: &str) -> bool {
         match self.server_mut(handle) {
             Some(server) => {
@@ -260,6 +241,7 @@ impl FederatedModel {
     /// Every workspace across every server, qualified, in draw order.
     ///
     /// Includes lost servers: their workspaces are unreachable, not gone.
+    #[cfg(test)]
     pub fn workspaces(&self) -> Vec<(String, &WorkspaceInfo)> {
         self.servers
             .iter()
@@ -277,6 +259,7 @@ impl FederatedModel {
     ///
     /// This is the step that must happen before anything crosses a wire: the
     /// server never sees the handle, because it never issued it.
+    #[cfg(test)]
     pub fn route<'a>(&'a self, qualified: &'a str) -> Option<(&'a FederatedServer, &'a str)> {
         let (handle, local) = split(qualified)?;
         let server = self.server(handle)?;
