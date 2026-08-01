@@ -97,6 +97,7 @@ pub fn render_tree_lines(
                 origin,
                 workspace_count,
                 folded,
+                modal_attention,
                 folded_attention,
             } => lines.push(server_header(
                 handle,
@@ -104,6 +105,7 @@ pub fn render_tree_lines(
                 styles.show_origin.then(|| origin.labels(handle)),
                 *workspace_count,
                 *folded,
+                *modal_attention,
                 *folded_attention,
                 selected,
                 styles,
@@ -161,6 +163,7 @@ fn server_header(
     origin_labels: Option<Vec<String>>,
     workspace_count: usize,
     folded: bool,
+    modal_attention: bool,
     folded_attention: Option<AgentStatus>,
     selected: bool,
     styles: &TreeStyles<'_>,
@@ -170,7 +173,10 @@ fn server_header(
 
     let palette = styles.palette;
     let lost = matches!(health, ServerHealth::Lost { .. });
-    let dot = folded_attention.map(|status| status_dot(status, palette));
+    let dot = modal_attention
+        .then_some(AgentStatus::Blocked)
+        .or(folded_attention)
+        .map(|status| status_dot(status, palette));
 
     // Everything after the handle is right-aligned, and at a usual sidebar
     // width they do not all fit. They give way in this order, least useful

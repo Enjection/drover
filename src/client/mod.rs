@@ -502,6 +502,24 @@ fn queue_federated_effects(
                     )));
                 }
             }
+            federated_client::Effect::ConfigDiagnostic {
+                handle,
+                diagnostic,
+                focused,
+            } => {
+                if let Some(chrome) = state.chrome.as_mut() {
+                    chrome.apply_server_diagnostic(&handle, diagnostic);
+                }
+                state.request_repaint();
+                debug!(%handle, focused, "updated federated config diagnostic");
+                if let Some(frame) = state.pane_frames.get(&handle).cloned() {
+                    if focused {
+                        pending.push_back(ClientLoopEvent::FederatedMessage(ServerMessage::Frame(
+                            frame,
+                        )));
+                    }
+                }
+            }
         }
     }
 }
@@ -2179,6 +2197,9 @@ async fn run_client_loop(
                     }
                     ServerMessage::Welcome { .. } => {
                         debug!("received unexpected Welcome in main loop");
+                    }
+                    ServerMessage::ConfigDiagnostic { .. } => {
+                        debug!("received config diagnostic without client chrome");
                     }
                 }
             }

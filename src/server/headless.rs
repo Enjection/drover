@@ -612,6 +612,7 @@ impl HeadlessServer {
             self.cancel_inactive_pane_graphics_streams();
 
             self.drain_client_config_reload_request();
+            self.sync_client_config_diagnostics();
             self.stream_host_mouse_capture_mode();
             self.stream_host_keyboard_enhancement_flags();
 
@@ -2388,6 +2389,36 @@ impl HeadlessServer {
         }
         self.app.state.request_client_config_reload = false;
         self.send_to_all_clients(ServerMessage::ReloadSoundConfig);
+    }
+
+    /// Sends each app client the warning appropriate to its keybinding source.
+    /// The message is edge-triggered per connection so an idle server does not
+    /// turn a persistent warning into unbounded control traffic.
+    fn sync_client_config_diagnostics(&mut self) {
+        let visible = self.app.state.config_diagnostic.is_some();
+        let mut updates = Vec::new();
+        for (&client_id, client) in &mut self.clients {
+            if !client.is_full_app_client() {
+                continue;
+            }
+            let diagnostic = visible
+                .then(|| {
+                    if client.keybindings.is_some() {
+                        self.server_config_diagnostic_without_keybindings.clone()
+                    } else {
+                        self.server_config_diagnostic.clone()
+                    }
+                })
+                .flatten();
+            if client.sent_config_diagnostic.as_ref() == Some(&diagnostic) {
+                continue;
+            }
+            client.sent_config_diagnostic = Some(diagnostic.clone());
+            updates.push((client_id, diagnostic));
+        }
+        for (client_id, diagnostic) in updates {
+            self.send_to_client(client_id, ServerMessage::ConfigDiagnostic { diagnostic });
+        }
     }
 
     /// Encodes a server message into a length-prefixed frame.
@@ -5076,10 +5107,10 @@ new_tab = "prefix+t"
         let (full, without_keybindings) = server_config_diagnostic_summaries(&diagnostics);
         server.server_config_diagnostic = full.clone();
         server.server_config_diagnostic_without_keybindings = without_keybindings.clone();
-        server.app.state.config_diagnostic = full;
+        server.app.state.config_diagnostic = full.clone();
         let local_keybindings = crate::config::Config::default().live_keybinds().unwrap();
-        let (writer_a, _control_a, _render_a) = test_client_writer();
-        let (writer_b, _control_b, _render_b) = test_client_writer();
+        let (writer_a, control_a, _render_a) = test_client_writer();
+        let (writer_b, control_b, _render_b) = test_client_writer();
 
         assert!(server.handle_server_event(ServerEvent::ClientConnected {
             client_id: 1,
@@ -5108,6 +5139,31 @@ new_tab = "prefix+t"
         assert_eq!(
             server.app.state.config_diagnostic,
             server.server_config_diagnostic
+        );
+
+        server.sync_client_config_diagnostics();
+        let receive_diagnostic = |receiver: &std::sync::mpsc::Receiver<Vec<u8>>| loop {
+            let bytes = receiver
+                .recv_timeout(Duration::from_secs(1))
+                .expect("receive diagnostic");
+            let message = protocol::read_message::<_, ServerMessage>(
+                &mut std::io::Cursor::new(bytes),
+                MAX_FRAME_SIZE,
+            )
+            .expect("decode server message");
+            if matches!(message, ServerMessage::ConfigDiagnostic { .. }) {
+                break message;
+            }
+        };
+        assert_eq!(
+            receive_diagnostic(&control_a),
+            ServerMessage::ConfigDiagnostic {
+                diagnostic: without_keybindings,
+            }
+        );
+        assert_eq!(
+            receive_diagnostic(&control_b),
+            ServerMessage::ConfigDiagnostic { diagnostic: full }
         );
     }
 

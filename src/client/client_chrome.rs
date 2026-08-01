@@ -29,6 +29,7 @@
 #![allow(dead_code)]
 
 use ratatui::layout::Rect;
+use std::collections::HashMap;
 
 use super::api_chrome::ApiChromeSource;
 use super::compositor::{compose, ComposedCursor};
@@ -67,6 +68,7 @@ pub struct ClientChrome {
     input_app: Option<Box<crate::app::App>>,
     api_route: Option<super::api_transport::ClientApiRoute>,
     focused_handle: String,
+    server_diagnostics: HashMap<String, String>,
     terminal: (u16, u16),
 }
 
@@ -139,6 +141,7 @@ impl ClientChrome {
             input_app: None,
             api_route: None,
             focused_handle,
+            server_diagnostics: HashMap::new(),
             terminal,
         };
         chrome.rebuild_projection();
@@ -252,6 +255,7 @@ impl ClientChrome {
             if let Some(handle) = self.selected_server_handle().map(str::to_owned) {
                 if handle != self.focused_handle {
                     self.focused_handle = handle;
+                    self.sync_server_diagnostics();
                     self.rebuild_projection();
                     self.compute_view();
                 }
@@ -285,9 +289,33 @@ impl ClientChrome {
                     self.focused_handle = next.handle.clone();
                 }
             }
+            self.sync_server_diagnostics();
             self.rebuild_projection();
             self.compute_view();
         }
+    }
+
+    pub(crate) fn apply_server_diagnostic(&mut self, handle: &str, diagnostic: Option<String>) {
+        match diagnostic {
+            Some(diagnostic) => {
+                self.server_diagnostics
+                    .insert(handle.to_owned(), diagnostic);
+            }
+            None => {
+                self.server_diagnostics.remove(handle);
+            }
+        }
+        self.sync_server_diagnostics();
+        self.compute_view();
+    }
+
+    fn sync_server_diagnostics(&mut self) {
+        for server in self.federation.servers_mut() {
+            server.modal_attention = server.handle != self.focused_handle
+                && self.server_diagnostics.contains_key(&server.handle);
+        }
+        let focused = self.server_diagnostics.get(&self.focused_handle).cloned();
+        self.state_mut().config_diagnostic = focused;
     }
 
     fn selected_server_handle(&self) -> Option<&str> {
@@ -455,6 +483,7 @@ mod tests {
             input_app: None,
             api_route: None,
             focused_handle: String::new(),
+            server_diagnostics: HashMap::new(),
             terminal,
         };
         chrome.compute_view();
@@ -734,6 +763,53 @@ mod tests {
             2,
             "two headers, no workspaces under either"
         );
+    }
+
+    #[test]
+    fn two_server_diagnostics_draw_one_modal_and_one_attention_dot() {
+        let mut chrome = ClientChrome::connect(
+            &[
+                PeerSpec {
+                    handle: "work".into(),
+                    api_socket: "/nonexistent/work.sock".into(),
+                    origin: ServerOrigin::local(None),
+                },
+                PeerSpec {
+                    handle: "box3".into(),
+                    api_socket: "/nonexistent/box3.sock".into(),
+                    origin: ServerOrigin::ssh("box3", None),
+                },
+            ],
+            crate::app::AppState::projected(),
+            (80, 24),
+        )
+        .expect("client chrome");
+
+        chrome.apply_server_diagnostic("work", Some("focused warning".into()));
+        chrome.apply_server_diagnostic("box3", Some("background warning".into()));
+
+        assert_eq!(
+            chrome.state().config_diagnostic.as_deref(),
+            Some("focused warning"),
+            "only the focused server owns the visible modal"
+        );
+        let rows = chrome.rows();
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            TreeRow::Server {
+                handle,
+                modal_attention: false,
+                ..
+            } if handle == "work"
+        )));
+        assert!(rows.iter().any(|row| matches!(
+            row,
+            TreeRow::Server {
+                handle,
+                modal_attention: true,
+                ..
+            } if handle == "box3"
+        )));
     }
 
     /// A duplicate handle would make two servers indistinguishable in every

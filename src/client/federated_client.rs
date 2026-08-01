@@ -45,6 +45,13 @@ pub enum Effect {
         handle: String,
         reason: Option<String>,
     },
+    /// A per-server modal fact. Focus decides whether it opens now or becomes
+    /// attention on that server's tree row.
+    ConfigDiagnostic {
+        handle: String,
+        diagnostic: Option<String>,
+        focused: bool,
+    },
 }
 
 /// Several servers behind one client.
@@ -135,6 +142,13 @@ impl FederatedClient {
     fn dispatch(&mut self, handle: &str, message: ServerMessage) -> Vec<Effect> {
         let message = match message {
             ServerMessage::ServerShutdown { reason } => return self.lose_server(handle, reason),
+            ServerMessage::ConfigDiagnostic { diagnostic } => {
+                return vec![Effect::ConfigDiagnostic {
+                    handle: handle.to_owned(),
+                    diagnostic,
+                    focused: self.arbiter.focused() == Some(handle),
+                }];
+            }
             message => message,
         };
         match self.arbiter.arbitrate(handle, &message) {
@@ -294,6 +308,41 @@ mod tests {
         );
         let effects = client.pump();
         assert!(matches!(effects.as_slice(), [Effect::Global { handle, .. }] if handle == "work"));
+    }
+
+    #[test]
+    fn two_diagnostics_keep_one_modal_and_one_attention_fact() {
+        let mut client = client();
+        client.deliver(
+            "work",
+            ServerMessage::ConfigDiagnostic {
+                diagnostic: Some("focused warning".into()),
+            },
+        );
+        client.deliver(
+            "box3",
+            ServerMessage::ConfigDiagnostic {
+                diagnostic: Some("background warning".into()),
+            },
+        );
+
+        let effects = client.pump();
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::ConfigDiagnostic {
+                handle,
+                diagnostic: Some(diagnostic),
+                focused: true,
+            } if handle == "work" && diagnostic == "focused warning"
+        )));
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::ConfigDiagnostic {
+                handle,
+                diagnostic: Some(diagnostic),
+                focused: false,
+            } if handle == "box3" && diagnostic == "background warning"
+        )));
     }
 
     /// A refused global is reported, not silently dropped, so a clipboard write

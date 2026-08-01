@@ -159,6 +159,8 @@ pub struct FederatedServer {
     pub model: SessionModel,
     pub health: ServerHealth,
     pub origin: ServerOrigin,
+    /// A server-owned modal is waiting while another server has focus.
+    pub modal_attention: bool,
 }
 
 /// Every server a client is federating, in the order they are drawn.
@@ -208,12 +210,17 @@ impl FederatedModel {
             model: SessionModel::new(),
             health: ServerHealth::Connected,
             origin,
+            modal_attention: false,
         });
         Ok(())
     }
 
     pub fn servers(&self) -> &[FederatedServer] {
         &self.servers
+    }
+
+    pub fn servers_mut(&mut self) -> &mut [FederatedServer] {
+        &mut self.servers
     }
 
     pub fn server(&self, handle: &str) -> Option<&FederatedServer> {

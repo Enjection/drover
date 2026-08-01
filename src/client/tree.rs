@@ -102,6 +102,8 @@ pub enum TreeRow {
         origin: ServerOrigin,
         workspace_count: usize,
         folded: bool,
+        /// A background server has a modal available to open on demand.
+        modal_attention: bool,
         /// The most demanding status in the section while it is folded.
         folded_attention: Option<AgentStatus>,
     },
@@ -319,6 +321,7 @@ pub fn tree_rows(model: &FederatedModel, state: &TreeState) -> Vec<TreeRow> {
                 origin: server.origin.clone(),
                 workspace_count: workspaces.len(),
                 folded: server_folded,
+                modal_attention: server.modal_attention,
                 folded_attention: server_folded
                     .then(|| worst(workspaces.iter().map(|ws| ws.agent_status)))
                     .flatten(),

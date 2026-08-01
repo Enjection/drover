@@ -11,8 +11,6 @@
 //! reaches outside the terminal, so an unfocused server is refused rather than
 //! merely losing a race.
 
-#![allow(dead_code)]
-
 use crate::protocol::ServerMessage;
 
 /// What to do with a message that arrived from some server.
@@ -35,6 +33,7 @@ pub enum IgnoreReason {
     /// to paste is the kind of thing that should be visible.
     ClipboardFromUnfocusedServer,
     /// Clipboard writes are disabled for federated servers entirely.
+    #[cfg(test)]
     ClipboardDenied,
 }
 
@@ -46,6 +45,7 @@ pub enum ClipboardPolicy {
     #[default]
     FocusedServerOnly,
     /// No federated server may write the host clipboard.
+    #[cfg(test)]
     Deny,
 }
 
@@ -83,6 +83,7 @@ impl GlobalArbiter {
     pub fn arbitrate(&self, handle: &str, message: &ServerMessage) -> Verdict {
         match message {
             ServerMessage::Clipboard { .. } => match self.clipboard_policy {
+                #[cfg(test)]
                 ClipboardPolicy::Deny => Verdict::Ignore(IgnoreReason::ClipboardDenied),
                 ClipboardPolicy::FocusedServerOnly if self.is_focused(handle) => Verdict::Apply,
                 ClipboardPolicy::FocusedServerOnly => {
@@ -113,6 +114,7 @@ impl GlobalArbiter {
 /// The message kinds that need an owner because the terminal has only one.
 ///
 /// Kept as data so a test can assert the arbiter actually gates each of them.
+#[cfg(test)]
 pub const GLOBALLY_SCOPED: &[&str] = &[
     "Clipboard",
     "WindowTitle",
@@ -165,6 +167,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     enum Scope {
         Global,
+        Modal,
         PaneOrConnection,
     }
 
@@ -182,6 +185,8 @@ mod tests {
             | ServerMessage::MouseCapture { .. }
             | ServerMessage::KittyKeyboardReportAll { .. }
             | ServerMessage::PrefixInputSource { .. } => Scope::Global,
+
+            ServerMessage::ConfigDiagnostic { .. } => Scope::Modal,
 
             ServerMessage::Welcome { .. }
             | ServerMessage::PaneCursor { .. }
@@ -251,6 +256,37 @@ mod tests {
             "a title is merely outvoted, not distrusted"
         );
     }
+
+    macro_rules! singleton_focus_test {
+        ($name:ident, $message:expr) => {
+            #[test]
+            fn $name() {
+                let arbiter = arbiter();
+                assert_eq!(arbiter.arbitrate("work", &$message), Verdict::Apply);
+                assert_eq!(
+                    arbiter.arbitrate("box3", &$message),
+                    Verdict::Ignore(IgnoreReason::NotFocused)
+                );
+            }
+        };
+    }
+
+    singleton_focus_test!(
+        window_title_belongs_to_the_focused_server,
+        ServerMessage::WindowTitle { title: None }
+    );
+    singleton_focus_test!(
+        mouse_capture_belongs_to_the_focused_server,
+        ServerMessage::MouseCapture { enabled: true }
+    );
+    singleton_focus_test!(
+        kitty_keyboard_mode_belongs_to_the_focused_server,
+        ServerMessage::KittyKeyboardReportAll { enabled: true }
+    );
+    singleton_focus_test!(
+        prefix_input_source_belongs_to_the_focused_server,
+        ServerMessage::PrefixInputSource { active: true }
+    );
 
     #[test]
     fn clipboard_can_be_denied_to_every_server() {

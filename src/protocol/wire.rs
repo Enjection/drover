@@ -716,6 +716,11 @@ pub enum ServerMessage {
         /// The application in the pane asked for the host cursor to be hidden.
         suppressed: bool,
     },
+
+    /// Server configuration warning for client-owned modal arbitration.
+    /// `None` clears the warning previously reported by this connection.
+    /// Appended to preserve all existing bincode variant indexes.
+    ConfigDiagnostic { diagnostic: Option<String> },
 }
 
 // ---------------------------------------------------------------------------
@@ -1813,8 +1818,8 @@ mod tests {
     /// Same positional hazard as on the client side: appending must not move
     /// any existing ServerMessage variant.
     #[test]
-    fn appending_pane_cursor_did_not_shift_server_variants() {
-        let cases: [(ServerMessage, u8); 3] = [
+    fn appended_server_messages_did_not_shift_existing_variants() {
+        let cases: [(ServerMessage, u8); 4] = [
             (
                 ServerMessage::Welcome {
                     version: PROTOCOL_VERSION,
@@ -1825,6 +1830,12 @@ mod tests {
             ),
             (ServerMessage::Graphics { bytes: vec![] }, 3),
             (ServerMessage::ReloadSoundConfig, 8),
+            (
+                ServerMessage::ConfigDiagnostic {
+                    diagnostic: Some("warning".into()),
+                },
+                13,
+            ),
         ];
         for (message, expected_index) in cases {
             let encoded =

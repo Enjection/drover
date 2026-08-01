@@ -80,6 +80,9 @@ pub(crate) struct ClientConnection {
     pub(crate) host_mouse_capture_active: Option<bool>,
     /// Last Kitty report-all mode sent to this client's host terminal.
     pub(crate) host_keyboard_report_all_active: Option<bool>,
+    /// Last config diagnostic sent on this connection. The outer `Option`
+    /// distinguishes "not sent yet" from an explicit clear.
+    pub(crate) sent_config_diagnostic: Option<Option<String>>,
     /// Temporary files staged from this client's local clipboard image pastes.
     pub(crate) staged_clipboard_files: Vec<PathBuf>,
     /// Channels for sending framed ServerMessage data to the client writer thread.
@@ -146,6 +149,7 @@ impl ClientConnection {
             pane_graphics_render_pending: false,
             host_mouse_capture_active: None,
             host_keyboard_report_all_active: None,
+            sent_config_diagnostic: None,
             staged_clipboard_files: Vec::new(),
             writer,
         }
