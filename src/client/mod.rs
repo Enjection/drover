@@ -13,6 +13,7 @@
 //! - Displays sound/toast notifications forwarded from server
 
 pub(crate) mod api_chrome;
+pub(crate) mod api_transport;
 pub(crate) mod arbitration;
 pub(crate) mod client_chrome;
 pub(crate) mod compositor;
@@ -94,7 +95,7 @@ struct ClientLoopConfig {
 
 /// Client-side presentation inputs for self-drawn chrome.
 struct ChromeAppearance {
-    render_state: crate::app::AppState,
+    input_app: Box<crate::app::App>,
     /// Every server the sidebar should show, this one first.
     ///
     /// Client-side by construction: no server is told it appears in someone's
@@ -1354,11 +1355,13 @@ fn run_client_with_mode(
         loaded_config.config.experimental.kitty_graphics && !direct_attach_requested;
     // Resolved before the config is partially moved into the struct below.
     let chrome_peer_specs = chrome_peers(&loaded_config.config);
-    let chrome_render_state = loaded_config
-        .config
-        .experimental
-        .client_chrome
-        .then(|| crate::app::AppState::projected_for_client(&loaded_config.config));
+    let chrome_input_app = loaded_config.config.experimental.client_chrome.then(|| {
+        let state = crate::app::AppState::projected_for_client(&loaded_config.config);
+        Box::new(crate::app::App::projected_client(
+            &loaded_config.config,
+            state,
+        ))
+    });
     let loop_config = ClientLoopConfig {
         sound_config: loaded_config.config.ui.sound,
         mouse_scroll_lines,
@@ -1371,7 +1374,12 @@ fn run_client_with_mode(
         client_chrome: loaded_config.config.experimental.client_chrome && !direct_attach_requested,
         chrome_appearance: loaded_config.config.experimental.client_chrome.then(|| {
             Box::new(ChromeAppearance {
-                render_state: chrome_render_state.unwrap_or_else(crate::app::AppState::projected),
+                input_app: chrome_input_app.unwrap_or_else(|| {
+                    Box::new(crate::app::App::projected_client(
+                        &crate::config::Config::default(),
+                        crate::app::AppState::projected(),
+                    ))
+                }),
                 peers: chrome_peer_specs,
             })
         }),
@@ -1550,9 +1558,9 @@ async fn run_client_loop(
     // An experimental flag should not be able to make herdr unusable.
     if config.client_chrome {
         if let Some(appearance) = config.chrome_appearance {
-            match client_chrome::ClientChrome::connect(
+            match client_chrome::ClientChrome::connect_interactive(
                 &appearance.peers,
-                appearance.render_state,
+                appearance.input_app,
                 (cols, rows),
             ) {
                 Ok(chrome) => state.chrome = Some(Box::new(chrome)),

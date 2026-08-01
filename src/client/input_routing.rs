@@ -34,7 +34,6 @@ impl ClientInputRouter {
         }
     }
 
-    #[cfg(test)]
     pub fn target(&self) -> Option<&str> {
         self.modes.target()
     }

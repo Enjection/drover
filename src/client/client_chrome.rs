@@ -63,6 +63,8 @@ pub struct ClientChrome {
     projection_ids: ProjectionIds,
     input_router: super::input_routing::ClientInputRouter,
     render_state: crate::app::AppState,
+    input_app: Option<Box<crate::app::App>>,
+    api_route: Option<super::api_transport::ClientApiRoute>,
     terminal: (u16, u16),
 }
 
@@ -125,19 +127,53 @@ impl ClientChrome {
             projection_ids: ProjectionIds::default(),
             input_router: crate::client::input_routing::ClientInputRouter::new(),
             render_state,
+            input_app: None,
+            api_route: None,
             terminal,
         };
         chrome.rebuild_projection();
-        if chrome.render_state.active.is_some() {
-            chrome.render_state.mode = crate::app::Mode::Terminal;
+        if chrome.state().active.is_some() {
+            chrome.state_mut().mode = crate::app::Mode::Terminal;
         }
         chrome.compute_view();
         Ok(chrome)
     }
 
+    pub fn connect_interactive(
+        peers: &[PeerSpec],
+        mut input_app: Box<crate::app::App>,
+        terminal: (u16, u16),
+    ) -> std::io::Result<Self> {
+        let state = std::mem::replace(&mut input_app.state, crate::app::AppState::projected());
+        let mut chrome = Self::connect(peers, state, terminal)?;
+        input_app.state =
+            std::mem::replace(&mut chrome.render_state, crate::app::AppState::projected());
+        let (transport, route) = super::api_transport::ClientApiTransport::new(
+            peers
+                .iter()
+                .map(|peer| (peer.handle.clone(), peer.api_socket.clone())),
+        );
+        input_app.install_api_request_transport(Box::new(transport));
+        chrome.input_app = Some(input_app);
+        chrome.api_route = Some(route);
+        Ok(chrome)
+    }
+
+    fn state(&self) -> &crate::app::AppState {
+        self.input_app
+            .as_ref()
+            .map_or(&self.render_state, |app| &app.state)
+    }
+
+    fn state_mut(&mut self) -> &mut crate::app::AppState {
+        self.input_app
+            .as_mut()
+            .map_or(&mut self.render_state, |app| &mut app.state)
+    }
+
     /// The room left for pane content — what the server is told to size panes to.
     pub fn pane_area(&self) -> Rect {
-        self.render_state.view.terminal_area
+        self.state().view.terminal_area
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -146,7 +182,7 @@ impl ClientChrome {
     }
 
     pub fn apply_client_config(&mut self, config: &crate::config::Config) {
-        self.render_state.apply_client_config(config);
+        self.state_mut().apply_client_config(config);
         self.compute_view();
     }
 
@@ -157,24 +193,42 @@ impl ClientChrome {
         &mut self,
         mouse: crossterm::event::MouseEvent,
     ) -> Option<crate::app::MouseAction> {
-        self.render_state
+        self.state_mut()
             .handle_mouse(&mut crate::terminal::TerminalRuntimeRegistry::new(), mouse)
     }
 
     #[cfg(unix)]
     pub(crate) fn route_host_input(&mut self, data: Vec<u8>) -> super::input_routing::RoutedInput {
-        let mode = self.render_state.mode;
+        let mode = self.state().mode;
         let selected = self.selected_server_handle().map(str::to_owned);
         self.input_router.route(mode, selected.as_deref(), data)
     }
 
     pub(crate) fn input_destination(&mut self) -> super::input_routing::InputDestination {
-        let mode = self.render_state.mode;
+        let mode = self.state().mode;
         let selected = self.selected_server_handle().map(str::to_owned);
         self.input_router.destination(mode, selected.as_deref())
     }
 
     pub(crate) fn apply_client_input(&mut self, events: Vec<crate::raw_input::RawInputEvent>) {
+        let mode = self.state().mode;
+        let selected = self.selected_server_handle().map(str::to_owned);
+        let target = match super::mode_ownership::ownership(mode) {
+            super::mode_ownership::ModeOwnership::CommitsToOwningServer
+            | super::mode_ownership::ModeOwnership::BoundToFocusedServer => {
+                self.input_router.target().map(str::to_owned).or(selected)
+            }
+            super::mode_ownership::ModeOwnership::CommitsToSelectedServer => selected,
+            super::mode_ownership::ModeOwnership::ClientOnly => None,
+        };
+        if let (Some(route), Some(handle)) = (&self.api_route, target.as_deref()) {
+            route.select(handle);
+        }
+        if let Some(app) = self.input_app.as_mut() {
+            app.route_client_events(events, false);
+            app.flush_projected_client_actions();
+            return;
+        }
         for event in events {
             if let crate::raw_input::RawInputEvent::Mouse(mouse) = event {
                 let _ = self.handle_mouse(mouse);
@@ -187,10 +241,11 @@ impl ClientChrome {
     }
 
     fn selected_server_handle(&self) -> Option<&str> {
-        let index = self.render_state.active.or_else(|| {
-            (!self.render_state.workspaces.is_empty()).then_some(self.render_state.selected)
-        })?;
-        let workspace = self.render_state.workspaces.get(index)?;
+        let state = self.state();
+        let index = state
+            .active
+            .or_else(|| (!state.workspaces.is_empty()).then_some(state.selected))?;
+        let workspace = state.workspaces.get(index)?;
         super::federation::split(&workspace.id).map(|(handle, _)| handle)
     }
 
@@ -265,7 +320,7 @@ impl ClientChrome {
     pub fn compose_frame(&mut self, pane: &FrameData) -> FrameData {
         let area = Rect::new(0, 0, self.terminal.0, self.terminal.1);
         let buffer = super::render::render_client_frame(
-            &mut self.render_state,
+            self.state_mut(),
             &crate::terminal::TerminalRuntimeRegistry::new(),
             area,
         );
@@ -296,15 +351,16 @@ impl ClientChrome {
             .first()
             .map(|peer| peer.handle.clone())
             .unwrap_or_default();
-        let state = std::mem::replace(&mut self.render_state, crate::app::AppState::projected());
-        self.render_state = merge_sessions_with_state(state, sessions, focused).merged;
+        let state = std::mem::replace(self.state_mut(), crate::app::AppState::projected());
+        *self.state_mut() = merge_sessions_with_state(state, sessions, focused).merged;
     }
 
     fn compute_view(&mut self) {
+        let area = Rect::new(0, 0, self.terminal.0, self.terminal.1);
         crate::ui::compute_view_without_resizing_panes(
-            &mut self.render_state,
+            self.state_mut(),
             &crate::terminal::TerminalRuntimeRegistry::new(),
-            Rect::new(0, 0, self.terminal.0, self.terminal.1),
+            area,
         );
     }
 
@@ -350,6 +406,8 @@ mod tests {
             projection_ids: ProjectionIds::default(),
             input_router: crate::client::input_routing::ClientInputRouter::new(),
             render_state,
+            input_app: None,
+            api_route: None,
             terminal,
         };
         chrome.compute_view();

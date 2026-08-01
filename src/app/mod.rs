@@ -62,6 +62,7 @@ use tracing::info;
 use crate::config::Config;
 use crate::events::AppEvent;
 
+pub(crate) use api::ApiRequestTransport;
 pub(crate) use input::MouseAction;
 pub use state::{AppState, Mode, ToastKind, ViewState};
 
@@ -447,6 +448,89 @@ impl state::AppState {
 }
 
 impl App {
+    /// Builds the full semantic input dispatcher around PTY-free projected
+    /// state. No session is restored and no terminal runtime is created.
+    pub(crate) fn projected_client(config: &Config, state: AppState) -> Self {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = Self::new(config, true, None, api_rx, crate::api::EventHub::default());
+        app.state = state;
+        app.local_terminal_notifications = false;
+        app.local_input_source_switch = false;
+        app
+    }
+
+    /// Runs the synchronous request flags produced by one projected-client
+    /// input batch. The full runtime loop performs the same translations, but
+    /// a thin client has no independent `App::run` loop to drain them.
+    pub(crate) fn flush_projected_client_actions(&mut self) {
+        if self.state.request_complete_onboarding {
+            self.state.request_complete_onboarding = false;
+            self.open_settings_from_onboarding();
+        }
+        if self.state.request_new_workspace {
+            self.state.request_new_workspace = false;
+            self.runtime_workspace_create(
+                "tui.workspace.create",
+                crate::api::schema::WorkspaceCreateParams {
+                    cwd: None,
+                    focus: true,
+                    label: None,
+                    env: Default::default(),
+                },
+            );
+        }
+        if self.state.request_new_tab {
+            self.state.request_new_tab = false;
+            let label = self.state.requested_new_tab_name.take();
+            self.runtime_tab_create(
+                "tui.tab.create",
+                crate::api::schema::TabCreateParams {
+                    workspace_id: None,
+                    cwd: None,
+                    focus: true,
+                    label,
+                    env: Default::default(),
+                },
+            );
+        }
+        if let Some(ws_idx) = self.state.request_new_linked_worktree.take() {
+            self.open_new_linked_worktree_dialog(ws_idx);
+        }
+        if let Some(ws_idx) = self.state.request_open_existing_worktree.take() {
+            self.open_existing_worktree_dialog(ws_idx);
+        }
+        if let Some(cwd) = self.state.request_new_workspace_cwd.take() {
+            self.runtime_workspace_create(
+                "tui.workspace.create_cwd",
+                crate::api::schema::WorkspaceCreateParams {
+                    cwd: Some(cwd.display().to_string()),
+                    focus: true,
+                    label: None,
+                    env: Default::default(),
+                },
+            );
+        }
+        if let Some(ws_idx) = self.state.request_remove_linked_worktree.take() {
+            self.open_remove_linked_worktree_confirmation(ws_idx);
+        }
+        if self.state.request_submit_worktree_create {
+            self.state.request_submit_worktree_create = false;
+            self.submit_worktree_create_via_api();
+        }
+        if self.state.request_submit_worktree_open {
+            self.state.request_submit_worktree_open = false;
+            self.submit_worktree_open_via_api();
+        }
+        if self.state.request_submit_worktree_remove {
+            self.state.request_submit_worktree_remove = false;
+            self.submit_worktree_remove_via_api();
+        }
+        if self.state.request_reload_config {
+            self.state.request_reload_config = false;
+            self.state.request_client_config_reload = true;
+        }
+    }
+
     pub fn new(
         config: &Config,
         no_session: bool,
