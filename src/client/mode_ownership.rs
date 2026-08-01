@@ -43,16 +43,13 @@ pub enum ModeOwnership {
 /// Classifies a mode, exhaustively.
 pub fn ownership(mode: Mode) -> ModeOwnership {
     match mode {
-        // Pure client presentation: config, help, colour. None of these have a
-        // server counterpart at all.
+        // Pure client presentation: help, announcements, and colour. None of
+        // these has a server counterpart at all.
         Mode::Onboarding
         | Mode::ColorPicker
         | Mode::ReleaseNotes
         | Mode::ProductAnnouncement
-        | Mode::ContextMenu
-        | Mode::Settings
-        | Mode::KeybindHelp
-        | Mode::Navigator => ModeOwnership::ClientOnly,
+        | Mode::KeybindHelp => ModeOwnership::ClientOnly,
 
         // Chrome navigation: entering needs nothing, but the actions dispatched
         // from it act on whichever server owns the selection at the time.
@@ -60,7 +57,9 @@ pub fn ownership(mode: Mode) -> ModeOwnership {
         // `App::execute_tui_navigate_action`; `GlobalMenu` sets
         // `request_reload_config` and `request_detach`; `Prefix` captures a key
         // and then dispatches like `Navigate`.
-        Mode::Navigate | Mode::GlobalMenu | Mode::Prefix => ModeOwnership::CommitsToSelectedServer,
+        Mode::Navigate | Mode::GlobalMenu | Mode::Prefix | Mode::Settings | Mode::Navigator => {
+            ModeOwnership::CommitsToSelectedServer
+        }
 
         // A dialog the client draws and drives; only the confirmation becomes a
         // request, aimed at whichever server owns the thing being renamed,
@@ -72,7 +71,8 @@ pub fn ownership(mode: Mode) -> ModeOwnership {
         | Mode::OpenExistingWorktree
         | Mode::ConfirmRemoveWorktree
         | Mode::Resize
-        | Mode::ConfirmClose => ModeOwnership::CommitsToOwningServer,
+        | Mode::ConfirmClose
+        | Mode::ContextMenu => ModeOwnership::CommitsToOwningServer,
 
         // Held against one server for their whole duration: Terminal forwards
         // every keystroke to a pane and Copy reads that pane's scrollback.
@@ -180,47 +180,144 @@ mod tests {
         assert_eq!(ALL_MODES.len(), HIGHEST_MODE_INDEX + 1);
     }
 
-    /// Every mode's classification, pinned individually.
-    ///
-    /// Aggregate counts are what let three wrong arms ship: `Navigate` was
-    /// `ClientOnly` while issuing every `*_via_api` call, and a test asserting
-    /// only "how many are client-only" stayed green. Each mode is named here so
-    /// changing one has to be done on purpose.
-    #[test]
-    fn every_mode_is_classified_deliberately() {
-        use ModeOwnership::*;
-        let expected: &[(Mode, ModeOwnership)] = &[
-            (Mode::Onboarding, ClientOnly),
-            (Mode::ColorPicker, ClientOnly),
-            (Mode::ReleaseNotes, ClientOnly),
-            (Mode::ProductAnnouncement, ClientOnly),
-            (Mode::ContextMenu, ClientOnly),
-            (Mode::Settings, ClientOnly),
-            (Mode::KeybindHelp, ClientOnly),
-            (Mode::Navigator, ClientOnly),
-            (Mode::Navigate, CommitsToSelectedServer),
-            (Mode::GlobalMenu, CommitsToSelectedServer),
-            (Mode::Prefix, CommitsToSelectedServer),
-            (Mode::RenameWorkspace, CommitsToOwningServer),
-            (Mode::RenameTab, CommitsToOwningServer),
-            (Mode::RenamePane, CommitsToOwningServer),
-            (Mode::NewLinkedWorktree, CommitsToOwningServer),
-            (Mode::OpenExistingWorktree, CommitsToOwningServer),
-            (Mode::ConfirmRemoveWorktree, CommitsToOwningServer),
-            (Mode::Resize, CommitsToOwningServer),
-            (Mode::ConfirmClose, CommitsToOwningServer),
-            (Mode::Terminal, BoundToFocusedServer),
-            (Mode::Copy, BoundToFocusedServer),
-        ];
-        assert_eq!(
-            expected.len(),
-            ALL_MODES.len(),
-            "every mode needs a pinned classification"
-        );
-        for (mode, want) in expected {
-            assert_eq!(ownership(*mode), *want, "{mode:?} is classified wrongly");
-        }
+    // One content test per mode. Aggregate-count tests let wrong arms trade
+    // places without failing; these names and messages pin the handler effect
+    // from which each classification was derived.
+    macro_rules! pins_mode_ownership {
+        ($name:ident, $mode:expr, $ownership:ident, $handler_effect:literal) => {
+            #[test]
+            fn $name() {
+                assert_eq!(ownership($mode), ModeOwnership::$ownership, $handler_effect);
+            }
+        };
     }
+
+    pins_mode_ownership!(
+        onboarding_writes_client_config_and_opens_client_settings,
+        Mode::Onboarding,
+        ClientOnly,
+        "handle_onboarding_key only completes onboarding and opens client settings"
+    );
+    pins_mode_ownership!(
+        color_picker_changes_client_owned_presentation,
+        Mode::ColorPicker,
+        ClientOnly,
+        "handle_color_picker_key changes the client-owned workspace/tab accent"
+    );
+    pins_mode_ownership!(
+        release_notes_only_scroll_or_dismiss_client_chrome,
+        Mode::ReleaseNotes,
+        ClientOnly,
+        "handle_release_notes_key only scrolls or dismisses release notes"
+    );
+    pins_mode_ownership!(
+        product_announcement_only_scrolls_or_dismisses_client_chrome,
+        Mode::ProductAnnouncement,
+        ClientOnly,
+        "handle_product_announcement_key only scrolls or dismisses the announcement"
+    );
+    pins_mode_ownership!(
+        keybind_help_only_edits_client_search_and_scroll,
+        Mode::KeybindHelp,
+        ClientOnly,
+        "handle_keybind_help_key only edits client-side search, scroll, and modal state"
+    );
+    pins_mode_ownership!(
+        navigate_dispatches_actions_to_the_current_selection,
+        Mode::Navigate,
+        CommitsToSelectedServer,
+        "handle_navigate_key resolves API actions from the current chrome selection"
+    );
+    pins_mode_ownership!(
+        prefix_dispatches_captured_navigation_actions,
+        Mode::Prefix,
+        CommitsToSelectedServer,
+        "handle_prefix_key captures one key and dispatches its selected navigation action"
+    );
+    pins_mode_ownership!(
+        global_menu_commits_reload_or_detach_from_the_current_selection,
+        Mode::GlobalMenu,
+        CommitsToSelectedServer,
+        "handle_global_menu_key can request reload or detach without an entry-time binding"
+    );
+    pins_mode_ownership!(
+        settings_keeps_preferences_local_and_targets_selected_machine_actions,
+        Mode::Settings,
+        CommitsToSelectedServer,
+        "handle_settings_key mixes client preferences with selected-machine integration install"
+    );
+    pins_mode_ownership!(
+        navigator_commits_to_its_selected_workspace,
+        Mode::Navigator,
+        CommitsToSelectedServer,
+        "handle_navigator_key accepts whichever workspace is selected at commit time"
+    );
+    pins_mode_ownership!(
+        rename_workspace_commits_to_the_workspace_that_opened_it,
+        Mode::RenameWorkspace,
+        CommitsToOwningServer,
+        "handle_rename_key_via_api commits against the workspace target captured on entry"
+    );
+    pins_mode_ownership!(
+        rename_tab_commits_to_the_tab_that_opened_it,
+        Mode::RenameTab,
+        CommitsToOwningServer,
+        "handle_rename_key_via_api commits against the tab target captured on entry"
+    );
+    pins_mode_ownership!(
+        rename_pane_commits_to_the_pane_that_opened_it,
+        Mode::RenamePane,
+        CommitsToOwningServer,
+        "handle_rename_key_via_api uses rename_pane_target captured on entry"
+    );
+    pins_mode_ownership!(
+        new_worktree_commits_to_its_source_workspace,
+        Mode::NewLinkedWorktree,
+        CommitsToOwningServer,
+        "handle_worktree_create_key submits the source workspace stored by the dialog"
+    );
+    pins_mode_ownership!(
+        open_worktree_commits_to_its_source_workspace,
+        Mode::OpenExistingWorktree,
+        CommitsToOwningServer,
+        "handle_worktree_open_key submits the source workspace stored by the dialog"
+    );
+    pins_mode_ownership!(
+        remove_worktree_commits_to_its_workspace,
+        Mode::ConfirmRemoveWorktree,
+        CommitsToOwningServer,
+        "handle_worktree_remove_key submits the workspace stored by the dialog"
+    );
+    pins_mode_ownership!(
+        resize_streams_requests_to_the_focused_pane_owner,
+        Mode::Resize,
+        CommitsToOwningServer,
+        "handle_resize_key_via_api resizes the pane that owned the mode on entry"
+    );
+    pins_mode_ownership!(
+        confirm_close_commits_to_its_armed_target,
+        Mode::ConfirmClose,
+        CommitsToOwningServer,
+        "handle_confirm_close_key_via_api consumes the target armed when the dialog opened"
+    );
+    pins_mode_ownership!(
+        context_menu_commits_to_the_item_that_opened_it,
+        Mode::ContextMenu,
+        CommitsToOwningServer,
+        "handle_context_menu_key_via_api dispatches mutations using its captured item indices"
+    );
+    pins_mode_ownership!(
+        terminal_forwards_every_key_to_the_focused_server,
+        Mode::Terminal,
+        BoundToFocusedServer,
+        "handle_terminal_key forwards a live byte stream to the focused pane runtime"
+    );
+    pins_mode_ownership!(
+        copy_reads_the_focused_server_for_its_duration,
+        Mode::Copy,
+        BoundToFocusedServer,
+        "handle_copy_mode_key continuously reads and scrolls the focused pane runtime"
+    );
 
     /// Only the two modes that carry a live keystroke or read stream are held
     /// against a server for their duration. `Prefix` is not one: it *captures*
@@ -259,7 +356,6 @@ mod tests {
             Mode::GlobalMenu,
             Mode::KeybindHelp,
             Mode::Navigator,
-            Mode::ContextMenu,
         ] {
             assert!(
                 !needs_a_server(mode),
@@ -274,6 +370,7 @@ mod tests {
             Mode::RenameWorkspace,
             Mode::ConfirmClose,
             Mode::Resize,
+            Mode::ContextMenu,
             Mode::Terminal,
             Mode::Copy,
         ] {
