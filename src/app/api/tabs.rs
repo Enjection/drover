@@ -293,12 +293,50 @@ impl App {
         self.emit_event(EventEnvelope {
             event: EventKind::TabMoved,
             data: EventData::TabMoved {
-                tab_id,
+                tab_id: tab_id.clone(),
                 workspace_id,
                 insert_index: landed,
                 tabs: tabs.clone(),
             },
         });
+
+        // A move across workspaces changes two of them, and the event above
+        // describes only the destination. A client folding these events into
+        // its own model — rather than mutating state directly as the TUI does —
+        // is left with the tab still listed under its old workspace, and with
+        // every pane still pointing at the old tab id. It then renders a dead
+        // tab in the source and none in the destination, because a projected
+        // tab with no panes is skipped entirely.
+        if dest_idx != ws_idx {
+            let source_tabs = self.tab_list_info(ws_idx);
+            let source_workspace_id = self
+                .public_workspace_id(ws_idx)
+                .unwrap_or_else(|| params.tab_id.clone());
+            self.emit_event(EventEnvelope {
+                event: EventKind::TabMoved,
+                data: EventData::TabMoved {
+                    tab_id,
+                    workspace_id: source_workspace_id,
+                    insert_index: landed,
+                    tabs: source_tabs,
+                },
+            });
+
+            // Re-address the panes that travelled with the tab. `pane_info`
+            // derives `tab_id`/`workspace_id` from where the pane is now, so
+            // this is what tells a client the panes moved at all.
+            let moved_panes: Vec<crate::layout::PaneId> = self
+                .state
+                .workspaces
+                .get(dest_idx)
+                .and_then(|ws| ws.tabs.get(landed))
+                .map(|tab| tab.panes.keys().copied().collect())
+                .unwrap_or_default();
+            for pane_id in moved_panes {
+                self.emit_pane_updated(dest_idx, pane_id);
+            }
+        }
+
         encode_success(id, ResponseResult::TabList { tabs })
     }
 
@@ -386,6 +424,73 @@ mod tests {
         config::{Config, ShellModeConfig},
         workspace::Workspace,
     };
+
+    /// A cross-workspace move must describe both workspaces and re-address the
+    /// panes that travelled.
+    ///
+    /// The event carried only the destination's tab list. The TUI never
+    /// noticed, because it mutates its own state directly — but a client that
+    /// folds these events into a model was left with the tab still listed
+    /// under its old workspace and every pane still pointing at the old tab id.
+    /// It then drew a dead tab in the source and none in the destination,
+    /// since a projected tab whose panes cannot be found is skipped entirely.
+    #[test]
+    fn api_tab_move_across_workspaces_reports_both_sides() {
+        let event_hub = crate::api::EventHub::default();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(&Config::default(), true, None, api_rx, event_hub.clone());
+        let mut source = Workspace::test_new("source");
+        source.test_add_tab(Some("travelling"));
+        app.state.workspaces = vec![source, Workspace::test_new("destination")];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.ensure_test_terminals();
+
+        let moved_id = app.public_tab_id(0, 1).unwrap();
+        let source_id = app.public_workspace_id(0).unwrap();
+        let dest_id = app.public_workspace_id(1).unwrap();
+
+        let response = app.handle_tab_move(
+            "req".into(),
+            TabMoveParams {
+                tab_id: moved_id,
+                insert_index: 1,
+                workspace_id: Some(dest_id.clone()),
+            },
+        );
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(
+            matches!(success.result, ResponseResult::TabList { .. }),
+            "the move itself must succeed"
+        );
+
+        let events = event_hub.events_after(0);
+        let moved_for = |workspace: &str| {
+            events.iter().any(|(_, event)| {
+                matches!(
+                    &event.data,
+                    EventData::TabMoved { workspace_id, .. } if workspace_id == workspace
+                )
+            })
+        };
+        assert!(moved_for(&dest_id), "the destination must be reported");
+        assert!(
+            moved_for(&source_id),
+            "the source workspace must be reported too, or a client keeps a \
+             tab that is no longer there"
+        );
+
+        // The panes must be re-addressed, or nothing points them at the new tab.
+        assert!(
+            events.iter().any(|(_, event)| matches!(
+                &event.data,
+                EventData::PaneUpdated { pane } if pane.workspace_id == dest_id
+            )),
+            "the travelling panes must be re-addressed to their new tab"
+        );
+
+        shutdown_test_runtimes(&mut app);
+    }
 
     #[test]
     fn api_tab_move_reorders_tabs_in_target_workspace() {
