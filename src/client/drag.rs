@@ -12,6 +12,44 @@
 
 #![allow(dead_code)]
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragSurface {
+    WorkspaceReorder,
+    TabReorder,
+    WorkspaceListScrollbar,
+    AgentPanelScrollbar,
+    PaneSplit,
+    PaneScrollbar,
+    ReleaseNotesScrollbar,
+    ProductAnnouncementScrollbar,
+    KeybindHelpScrollbar,
+    SidebarDivider,
+    SidebarSectionDivider,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DragRoute {
+    Client,
+    Server(String),
+    Excluded,
+}
+
+pub fn route_surface(surface: DragSurface, owner: &str) -> DragRoute {
+    match surface {
+        DragSurface::WorkspaceReorder | DragSurface::TabReorder | DragSurface::PaneSplit => {
+            DragRoute::Server(owner.to_string())
+        }
+        DragSurface::WorkspaceListScrollbar
+        | DragSurface::AgentPanelScrollbar
+        | DragSurface::ReleaseNotesScrollbar
+        | DragSurface::ProductAnnouncementScrollbar
+        | DragSurface::KeybindHelpScrollbar
+        | DragSurface::SidebarDivider
+        | DragSurface::SidebarSectionDivider => DragRoute::Client,
+        DragSurface::PaneScrollbar => DragRoute::Excluded,
+    }
+}
+
 /// A drag in progress, or none.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DragState {
@@ -247,5 +285,44 @@ mod tests {
                 to: "box3".into(),
             }
         );
+    }
+
+    #[test]
+    fn ten_supported_drag_surfaces_route_for_local_and_remote_owners() {
+        let surfaces = [
+            DragSurface::WorkspaceReorder,
+            DragSurface::TabReorder,
+            DragSurface::WorkspaceListScrollbar,
+            DragSurface::AgentPanelScrollbar,
+            DragSurface::PaneSplit,
+            DragSurface::ReleaseNotesScrollbar,
+            DragSurface::ProductAnnouncementScrollbar,
+            DragSurface::KeybindHelpScrollbar,
+            DragSurface::SidebarDivider,
+            DragSurface::SidebarSectionDivider,
+        ];
+        for handle in ["local", "remote"] {
+            for surface in surfaces {
+                let route = route_surface(surface, handle);
+                match surface {
+                    DragSurface::WorkspaceReorder
+                    | DragSurface::TabReorder
+                    | DragSurface::PaneSplit => {
+                        assert_eq!(route, DragRoute::Server(handle.to_string()))
+                    }
+                    _ => assert_eq!(route, DragRoute::Client),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pane_scrollbar_is_the_single_pinned_exclusion() {
+        for handle in ["local", "remote"] {
+            assert_eq!(
+                route_surface(DragSurface::PaneScrollbar, handle),
+                DragRoute::Excluded
+            );
+        }
     }
 }
