@@ -520,6 +520,50 @@ mod tests {
     }
 
     #[test]
+    fn priority_sort_keeps_absent_sequence_distinct_from_zero() {
+        let mut state = state_with_agents();
+        state.agent_panel_sort = crate::app::state::AgentPanelSort::Priority;
+        let mut terminal_ids = Vec::new();
+        for workspace in &state.workspaces {
+            let pane_id = workspace.tabs[0].root_pane;
+            terminal_ids.push(
+                workspace.tabs[0].panes[&pane_id]
+                    .attached_terminal_id
+                    .clone(),
+            );
+        }
+        for terminal_id in &terminal_ids {
+            state.terminals.get_mut(terminal_id).unwrap().state = AgentState::Working;
+        }
+        state
+            .terminals
+            .get_mut(&terminal_ids[0])
+            .unwrap()
+            .last_agent_state_change_seq = None;
+        state
+            .terminals
+            .get_mut(&terminal_ids[1])
+            .unwrap()
+            .last_agent_state_change_seq = Some(0);
+
+        let none_key = std::cmp::Reverse(None::<u64>);
+        let zero_key = std::cmp::Reverse(Some(0));
+        assert_ne!(none_key, zero_key);
+        assert!(
+            zero_key < none_key,
+            "Some(0) sorts ahead of None when reversed"
+        );
+
+        let entries = crate::ui::agent_panel_entries(&state);
+        assert_eq!(
+            entries.iter().map(|entry| entry.ws_idx).collect::<Vec<_>>(),
+            vec![1, 0]
+        );
+        assert_eq!(entries[0].last_agent_state_change_seq, Some(0));
+        assert_eq!(entries[1].last_agent_state_change_seq, None);
+    }
+
+    #[test]
     fn agent_filter_matches_custom_lifecycle_agent_label() {
         let mut state = state_with_agents();
         let pane_id = state.workspaces[0].tabs[0].root_pane;

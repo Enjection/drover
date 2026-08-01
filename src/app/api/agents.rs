@@ -478,6 +478,47 @@ mod tests {
     }
 
     #[test]
+    fn agent_info_preserves_absent_state_change_sequence() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Pi), AgentState::Idle);
+        let target = app.public_pane_id(0, pane_id).unwrap();
+
+        let absent = app.handle_agent_get(
+            "absent".into(),
+            AgentTarget {
+                target: target.clone(),
+            },
+        );
+        assert!(!absent.contains("state_change_seq"));
+        let absent: SuccessResponse = serde_json::from_str(&absent).unwrap();
+        let ResponseResult::AgentInfo { agent } = absent.result else {
+            panic!("expected agent info response");
+        };
+        assert_eq!(agent.state_change_seq, None);
+
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .last_agent_state_change_seq = Some(0);
+        let zero = app.handle_agent_get("zero".into(), AgentTarget { target });
+        assert!(zero.contains("\"state_change_seq\":0"));
+        let zero: SuccessResponse = serde_json::from_str(&zero).unwrap();
+        let ResponseResult::AgentInfo { agent } = zero.result else {
+            panic!("expected agent info response");
+        };
+        assert_eq!(agent.state_change_seq, Some(0));
+    }
+
+    #[test]
     fn agent_rename_does_not_replace_the_pane_label() {
         let mut app = app_with_agent();
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;

@@ -328,7 +328,9 @@ struct ResolvedAgentWait {
     timeout_ms: Option<u64>,
     initial: crate::api::schema::AgentInfo,
     last_event_sequence: u64,
-    after_state_change_seq: Option<u64>,
+    /// `None` disables the activity fence. `Some(None)` fences an agent that
+    /// has never changed state; `Some(Some(n))` waits for a sequence above n.
+    after_state_change_seq: Option<Option<u64>>,
     accept_transient_status: bool,
     timeout_kind: AgentWaitTimeoutKind,
 }
@@ -336,7 +338,10 @@ struct ResolvedAgentWait {
 #[derive(Clone, Copy)]
 enum AgentWaitTimeoutKind {
     Status,
-    PromptStalled { baseline: u64, timeout_ms: u64 },
+    PromptStalled {
+        baseline: Option<u64>,
+        timeout_ms: u64,
+    },
 }
 
 enum AgentWaitOutcome {
@@ -539,10 +544,16 @@ fn agent_wait_identity_matches(
 fn agent_wait_matches(
     agent: &crate::api::schema::AgentInfo,
     until: &[crate::api::schema::AgentStatus],
-    after_state_change_seq: Option<u64>,
+    after_state_change_seq: Option<Option<u64>>,
 ) -> bool {
-    until.contains(&agent.agent_status)
-        && after_state_change_seq.is_none_or(|baseline| agent.state_change_seq > baseline)
+    let changed_after_baseline = match after_state_change_seq {
+        None => true,
+        Some(None) => agent.state_change_seq.is_some(),
+        Some(Some(baseline)) => agent
+            .state_change_seq
+            .is_some_and(|sequence| sequence > baseline),
+    };
+    until.contains(&agent.agent_status) && changed_after_baseline
 }
 
 fn agent_get(
@@ -621,6 +632,7 @@ fn agent_wait_timeout(
             timeout_ms,
         } => {
             let status = format!("{:?}", current.agent_status).to_ascii_lowercase();
+            let baseline = baseline.map_or_else(|| "absent".to_string(), |value| value.to_string());
             (
                 "agent_prompt_stalled",
                 format!(
