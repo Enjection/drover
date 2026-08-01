@@ -229,20 +229,47 @@ impl DerefMut for Workspace {
 }
 
 impl Workspace {
-    /// Build a one-tab client-side projection without probing Git or spawning a PTY.
+    /// Build a client-side projection without probing Git or spawning a PTY.
+    ///
+    /// A workspace is rejected when its payload has no tabs. An out-of-date or
+    /// otherwise invalid active-tab index falls back to the first available
+    /// tab, preserving the invariant relied on by `Deref` and `DerefMut`.
     // Phase 0 lands the constructor before Phase 1 wires the production projection caller.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn projected(
         id: String,
         custom_name: Option<String>,
         identity_cwd: PathBuf,
-        tab: Tab,
-    ) -> Self {
-        let root_pane = tab.root_pane;
-        let next_public_tab_number = tab.number.saturating_add(1);
+        tabs: Vec<Tab>,
+        active_tab: usize,
+    ) -> Option<Self> {
+        if tabs.is_empty() {
+            return None;
+        }
+
+        let next_public_tab_number = tabs
+            .iter()
+            .map(|tab| tab.number)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         let mut public_pane_numbers = HashMap::new();
-        public_pane_numbers.insert(root_pane, 1);
-        Self {
+        for tab in &tabs {
+            let mut pane_ids: Vec<_> = tab.panes.keys().copied().collect();
+            pane_ids.sort_by_key(|pane_id| (*pane_id != tab.root_pane, pane_id.raw()));
+            for pane_id in pane_ids {
+                let number = public_pane_numbers.len().saturating_add(1);
+                public_pane_numbers.entry(pane_id).or_insert(number);
+            }
+        }
+        let next_public_pane_number = public_pane_numbers.len().saturating_add(1);
+        let active_tab = if active_tab < tabs.len() {
+            active_tab
+        } else {
+            0
+        };
+
+        Some(Self {
             id,
             custom_name,
             color: None,
@@ -257,13 +284,13 @@ impl Workspace {
             metadata_tokens: crate::metadata_tokens::MetadataTokens::default(),
             metadata_token_sequences: HashMap::new(),
             public_pane_numbers,
-            next_public_pane_number: 2,
+            next_public_pane_number,
             next_public_tab_number,
-            tabs: vec![tab],
-            active_tab: 0,
+            tabs,
+            active_tab,
             #[cfg(test)]
             test_runtimes: HashMap::new(),
-        }
+        })
     }
 
     fn adjust_active_tab_after_removal(&mut self, removed_idx: usize) {
@@ -1624,6 +1651,39 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn projected_tab(number: usize) -> Tab {
+        Tab::projected(number, PaneId::alloc(), TerminalId::alloc())
+    }
+
+    #[test]
+    fn tabless_projected_workspace_is_rejected_without_panicking() {
+        let workspace = Workspace::projected(
+            "tabless".to_string(),
+            None,
+            PathBuf::from("/tabless"),
+            Vec::new(),
+            0,
+        );
+
+        assert!(workspace.is_none());
+    }
+
+    #[test]
+    fn partial_projected_workspace_falls_back_to_an_existing_active_tab() {
+        let workspace = Workspace::projected(
+            "partial".to_string(),
+            None,
+            PathBuf::from("/partial"),
+            vec![projected_tab(7), projected_tab(11)],
+            usize::MAX,
+        )
+        .expect("a projection with tabs is usable");
+
+        assert_eq!(workspace.active_tab_index(), 0);
+        assert_eq!(workspace.number, 7);
+        workspace.assert_invariants_for_test();
+    }
 
     #[test]
     fn generated_workspace_ids_are_short_base32_handles() {

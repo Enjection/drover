@@ -97,8 +97,10 @@ mod tests {
             "projected-workspace".to_string(),
             Some("projected".to_string()),
             std::path::PathBuf::from("/projected"),
-            tab,
-        );
+            vec![tab],
+            0,
+        )
+        .expect("a projected workspace with one tab is valid");
         let mut state = AppState::projected();
         state.workspaces.push(workspace);
         state.active = Some(0);
@@ -109,6 +111,15 @@ mod tests {
             frame.iter().any(|row| row.contains("projected")),
             "a PTY-free projected workspace should be visible in the rendered chrome"
         );
+    }
+
+    #[test]
+    fn empty_projected_payload_renders_without_panicking() {
+        let mut state = AppState::projected();
+
+        let frame = snapshot(&mut state, 100, 30);
+
+        assert_eq!(frame.len(), 30);
     }
 
     /// The result that decides whether criterion 10 is affordable: with
