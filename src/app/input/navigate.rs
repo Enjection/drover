@@ -417,6 +417,12 @@ impl App {
         let Some(workspace_id) = self.public_workspace_id(ws_idx) else {
             return;
         };
+        // The chrome cursor is client-owned, so it moves now rather than
+        // waiting for the answer. Federated, it is also what decides which
+        // server is focused: leaving it behind meant clicking a space on an
+        // unfocused server asked that server to focus it and then kept showing
+        // the other one, so the click looked like it did nothing at all.
+        self.state.selected = ws_idx;
         self.runtime_workspace_focus("tui.workspace.focus", workspace_id);
     }
 

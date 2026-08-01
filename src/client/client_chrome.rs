@@ -1179,6 +1179,99 @@ mod tests {
         );
     }
 
+    /// Clicking a space on a server that is not focused must move to it.
+    ///
+    /// The click asked that server to focus the space and stopped there. The
+    /// client decides which server it is showing from its own selection, and
+    /// the selection had not moved — so the request succeeded, the picture did
+    /// not change, and the click looked dead. A right click first worked only
+    /// because a context menu sets the selection on its way past.
+    #[test]
+    fn clicking_a_space_on_an_unfocused_server_moves_to_that_server() {
+        fn seed(model: &mut crate::client::session_model::SessionModel, ws: &str) {
+            model.reset_to_snapshot(
+                vec![serde_json::from_value(serde_json::json!({
+                    "workspace_id": ws, "number": 1, "label": ws, "focused": true,
+                    "pane_count": 1, "tab_count": 1, "active_tab_id": format!("{ws}:t"),
+                    "agent_status": "unknown"
+                }))
+                .expect("workspace fixture")],
+                vec![serde_json::from_value(serde_json::json!({
+                    "tab_id": format!("{ws}:t"), "workspace_id": ws, "number": 1,
+                    "label": "1", "focused": true, "pane_count": 1, "agent_status": "unknown"
+                }))
+                .expect("tab fixture")],
+                vec![serde_json::from_value(serde_json::json!({
+                    "pane_id": "1", "terminal_id": format!("{ws}-term"), "workspace_id": ws,
+                    "tab_id": format!("{ws}:t"), "focused": true, "agent_status": "unknown",
+                    "revision": 0
+                }))
+                .expect("pane fixture")],
+                Vec::new(),
+            );
+        }
+
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut chrome = ClientChrome::connect_interactive(
+            &[
+                PeerSpec {
+                    handle: "home".into(),
+                    api_socket: "/nonexistent/a.sock".into(),
+                    origin: ServerOrigin::local(None),
+                },
+                PeerSpec {
+                    handle: "box3".into(),
+                    api_socket: "/nonexistent/b.sock".into(),
+                    origin: ServerOrigin::local(None),
+                },
+            ],
+            Box::new(app),
+            (120, 40),
+        )
+        .expect("unreachable peers are not an error");
+
+        seed(
+            &mut chrome.federation.server_mut("home").unwrap().model,
+            "home-ws",
+        );
+        seed(
+            &mut chrome.federation.server_mut("box3").unwrap().model,
+            "box3-ws",
+        );
+        chrome.rebuild_projection();
+        chrome.state_mut().mode = crate::app::Mode::Terminal;
+        chrome.compute_view();
+        assert_eq!(chrome.focused_handle(), "home", "starts on the first peer");
+
+        let remote = chrome
+            .state()
+            .workspaces
+            .iter()
+            .position(|ws| crate::client::federation::split(&ws.id).map(|(h, _)| h) == Some("box3"))
+            .expect("the remote workspace is projected");
+
+        // Exactly what a click on that row produces.
+        chrome
+            .input_app
+            .as_mut()
+            .expect("interactive")
+            .focus_workspace_idx_via_api(remote);
+        chrome.apply_client_input(Vec::new());
+
+        assert_eq!(
+            chrome.focused_handle(),
+            "box3",
+            "clicking a space on an unfocused server must move to it"
+        );
+    }
+
     /// Focus must be able to come back from a remote, not only go out to one.
     #[test]
     fn focus_returns_to_the_local_server_after_visiting_a_remote() {
