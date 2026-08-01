@@ -287,6 +287,49 @@ impl ClientChrome {
         self.input_router.destination(mode, selected.as_deref())
     }
 
+    /// Takes a pending detach, if the chrome asked for one.
+    ///
+    /// Detach is a `request_*` flag whose only consumer is the server
+    /// (`headless.rs`), which sets it while handling the input itself and then
+    /// tells that client to shut down. A client drawing its own chrome handles
+    /// the global menu locally, so the flag lands here instead — and with
+    /// nothing reading it, choosing Detach did nothing at all.
+    ///
+    /// The client does not need to be told: detaching *is* the client
+    /// disconnecting, so it exits down the same path a server-sent shutdown
+    /// takes.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "Windows input dispatch has its own loop")
+    )]
+    pub(crate) fn take_detach_request(&mut self) -> bool {
+        let state = self.state_mut();
+        let detaching = state.detach_requested || state.should_quit;
+        state.detach_requested = false;
+        state.should_quit = false;
+        detaching
+    }
+
+    /// Takes a pending config reload, if the chrome asked for one.
+    ///
+    /// Same shape as [`Self::take_detach_request`]. `flush_projected_client_actions`
+    /// turns the menu's `request_reload_config` into `request_client_config_reload`,
+    /// but the only thing that drains *that* is the server
+    /// (`headless.rs::drain_client_config_reload_request`), which reaches its
+    /// clients by sending them `ReloadSoundConfig`. A client drawing its own
+    /// chrome never asked the server anything, so the flag sat set and Reload
+    /// config did nothing.
+    #[cfg_attr(
+        not(unix),
+        allow(dead_code, reason = "Windows input dispatch has its own loop")
+    )]
+    pub(crate) fn take_config_reload_request(&mut self) -> bool {
+        let state = self.state_mut();
+        let reloading = state.request_client_config_reload;
+        state.request_client_config_reload = false;
+        reloading
+    }
+
     pub(crate) fn apply_client_input(&mut self, events: Vec<crate::raw_input::RawInputEvent>) {
         let mode = self.state().mode;
         let selected = self.selected_server_handle().map(str::to_owned);
@@ -642,6 +685,72 @@ mod tests {
                 RoutedInput::Client(_)
             ),
             "the drag must keep going once the pointer is over the pane"
+        );
+    }
+
+    /// The client must observe a detach it performed itself.
+    ///
+    /// `request_detach` sets a flag whose only consumer is the server
+    /// (`headless.rs:2714`), which normally sets it while handling the input
+    /// and then tells that client to shut down. A client drawing its own
+    /// chrome handles the global menu locally, so the flag landed on the
+    /// client's own state and nothing read it — choosing Detach did nothing.
+    ///
+    /// This covers the accessor. The loop wiring that calls it lives in
+    /// `run_client_loop`, which has no unit-test harness; both `Detach` menu
+    /// paths there are exercised only end to end.
+    #[test]
+    fn a_client_side_detach_request_is_observed_once() {
+        let mut chrome = chrome_with_state(interaction_state(), (120, 40));
+        assert!(
+            !chrome.take_detach_request(),
+            "nothing has asked to detach yet"
+        );
+
+        chrome.state_mut().detach_requested = true;
+        assert!(
+            chrome.take_detach_request(),
+            "the client must see its own detach request"
+        );
+        assert!(
+            !chrome.take_detach_request(),
+            "taking it must clear it, or the client would detach forever"
+        );
+
+        // `detach_exits` turns the same menu action into a quit instead, which
+        // for a client also means this client stops.
+        chrome.state_mut().should_quit = true;
+        assert!(
+            chrome.take_detach_request(),
+            "a quit must stop the client too"
+        );
+        assert!(!chrome.take_detach_request());
+    }
+
+    /// Reload config from the client-drawn menu must reach the client.
+    ///
+    /// `flush_projected_client_actions` converts the menu's request into
+    /// `request_client_config_reload`, and the only thing that drains that is
+    /// the server — which reaches its clients by *sending* them a message. A
+    /// client drawing its own chrome asked no server, so the flag sat set and
+    /// the menu item did nothing. Same defect as Detach; found by auditing the
+    /// rest of the family rather than by waiting to hit it.
+    #[test]
+    fn a_client_side_config_reload_request_is_observed_once() {
+        let mut chrome = chrome_with_state(interaction_state(), (120, 40));
+        assert!(
+            !chrome.take_config_reload_request(),
+            "nothing has asked to reload yet"
+        );
+
+        chrome.state_mut().request_client_config_reload = true;
+        assert!(
+            chrome.take_config_reload_request(),
+            "the client must see its own reload request"
+        );
+        assert!(
+            !chrome.take_config_reload_request(),
+            "taking it must clear it, or the client would reload every tick"
         );
     }
 

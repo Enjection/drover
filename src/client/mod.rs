@@ -1952,9 +1952,25 @@ async fn run_client_loop(
                     match chrome.route_host_input(data) {
                         input_routing::RoutedInput::Client(events) => {
                             chrome.apply_client_input(events);
+                            if chrome.take_detach_request() {
+                                return Err(ClientError::ServerShutdown {
+                                    reason: Some("detached".to_owned()),
+                                });
+                            }
+                            let reload_config = chrome.take_config_reload_request();
                             let focused = chrome.focused_handle().to_owned();
                             if let Some(runner) = state.federation.as_mut() {
                                 runner.client_mut().focus(&focused);
+                            }
+                            if reload_config {
+                                reload_local_client_config(
+                                    &mut state.sound_config,
+                                    &mut state.redraw_on_focus_gained,
+                                    &mut state.draw_host_cursor,
+                                    state.chrome.as_deref_mut(),
+                                    #[cfg(unix)]
+                                    &mut state.remote_image_paste_key,
+                                );
                             }
                             state.request_repaint();
                             queue_chrome_repaint(&state, &mut pending_events, &focused);
@@ -2013,9 +2029,25 @@ async fn run_client_loop(
                     match chrome.input_destination() {
                         input_routing::InputDestination::Client => {
                             chrome.apply_client_input(raw_events);
+                            if chrome.take_detach_request() {
+                                return Err(ClientError::ServerShutdown {
+                                    reason: Some("detached".to_owned()),
+                                });
+                            }
+                            let reload_config = chrome.take_config_reload_request();
                             let focused = chrome.focused_handle().to_owned();
                             if let Some(runner) = state.federation.as_mut() {
                                 runner.client_mut().focus(&focused);
+                            }
+                            if reload_config {
+                                reload_local_client_config(
+                                    &mut state.sound_config,
+                                    &mut state.redraw_on_focus_gained,
+                                    &mut state.draw_host_cursor,
+                                    state.chrome.as_deref_mut(),
+                                    #[cfg(unix)]
+                                    &mut state.remote_image_paste_key,
+                                );
                             }
                             state.request_repaint();
                             queue_chrome_repaint(&state, &mut pending_events, &focused);
