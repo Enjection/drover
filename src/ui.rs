@@ -436,6 +436,58 @@ fn compute_mobile_view(
     app.sync_copy_mode_search_geometry();
 }
 
+/// Server-rendered pane content for a client that owns no PTYs.
+///
+/// A client drawing its own chrome has two halves of one picture: chrome it
+/// rendered locally and pane content the server sent with its chrome cropped
+/// away. Passing the pane half *into* the render, instead of compositing it
+/// over the finished frame, is what preserves z-order — overlays, dialogs and
+/// dimming all draw after panes and must stay above them.
+#[derive(Clone, Copy)]
+pub struct PaneBackdrop<'a> {
+    /// Pane content, sized to `area`.
+    pub frame: &'a crate::protocol::FrameData,
+    /// Where this content sits in the composed frame.
+    pub area: Rect,
+}
+
+impl PaneBackdrop<'_> {
+    /// Copies the part of the backdrop covering `target` into the frame.
+    ///
+    /// `target` is in composed-frame coordinates; the backdrop's own origin is
+    /// `area`, so the two are offset by it. Cells outside either rectangle are
+    /// skipped rather than wrapped, which is what a stale size would otherwise
+    /// cause.
+    pub(crate) fn blit_into(&self, frame: &mut Frame, target: Rect) {
+        let buffer = frame.buffer_mut();
+        for y in target.y..target.y.saturating_add(target.height) {
+            let Some(source_y) = y.checked_sub(self.area.y) else {
+                continue;
+            };
+            if source_y >= self.frame.height {
+                continue;
+            }
+            for x in target.x..target.x.saturating_add(target.width) {
+                let Some(source_x) = x.checked_sub(self.area.x) else {
+                    continue;
+                };
+                if source_x >= self.frame.width {
+                    continue;
+                }
+                let index =
+                    usize::from(source_y) * usize::from(self.frame.width) + usize::from(source_x);
+                let Some(source) = self.frame.cells.get(index) else {
+                    continue;
+                };
+                if !buffer.area.contains(ratatui::layout::Position::new(x, y)) {
+                    continue;
+                }
+                source.apply_to(&mut buffer[(x, y)]);
+            }
+        }
+    }
+}
+
 /// Render the UI — reads AppState but does not mutate it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn render(app: &AppState, frame: &mut Frame) {
@@ -447,6 +499,19 @@ pub fn render_with_runtime_registry(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     frame: &mut Frame,
+) {
+    render_with_pane_backdrop(app, terminal_runtimes, frame, None)
+}
+
+/// Renders with server-supplied pane content laid in where PTYs would be.
+///
+/// Identical to [`render_with_runtime_registry`] when `backdrop` is `None`, so
+/// the server path is unchanged.
+pub fn render_with_pane_backdrop(
+    app: &AppState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    frame: &mut Frame,
+    backdrop: Option<PaneBackdrop<'_>>,
 ) {
     let sidebar_area = app.view.sidebar_rect;
     let tab_bar_area = app.view.tab_bar_rect;
@@ -469,7 +534,13 @@ pub fn render_with_runtime_registry(
         .and_then(|ws_idx| app.workspaces.get(ws_idx))
         .is_some()
     {
-        render_tab_surface(app, terminal_runtimes, app.view.tab_surface(), frame);
+        render_tab_surface(
+            app,
+            terminal_runtimes,
+            app.view.tab_surface(),
+            frame,
+            backdrop,
+        );
     } else {
         render_empty(app, frame, terminal_area);
     }

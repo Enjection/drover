@@ -29,7 +29,7 @@
 use ratatui::layout::Rect;
 
 use super::api_chrome::ApiChromeSource;
-use super::compositor::{compose, ComposedCursor};
+use super::compositor::{finish_frame, ComposedCursor};
 pub use super::federation::ServerOrigin;
 use super::federation::{FederatedModel, ServerHealth};
 use super::projection::{merge_sessions_with_state, project_session, ProjectionIds};
@@ -221,12 +221,33 @@ impl ClientChrome {
     ///
     /// Keys are unaffected: they have no coordinates, and a keystroke while a
     /// pane is focused belongs to that pane.
+    /// Whether a chrome gesture is mid-flight and still owns the pointer.
+    ///
+    /// A drag that begins on chrome must keep receiving motion after the
+    /// pointer leaves it — dragging the sidebar divider wider means moving
+    /// *into* the pane, and resizing a pane means moving across it. Deciding
+    /// per event on position alone drops the gesture the instant it crosses the
+    /// boundary, which reads as the drag dying halfway.
+    ///
+    /// This is the usual pointer-capture rule: whoever handled the press keeps
+    /// the pointer until release. Only gestures the client itself started set
+    /// these, so a selection dragged inside a pane is unaffected.
+    #[cfg(unix)]
+    fn holds_a_chrome_gesture(&self) -> bool {
+        let state = self.state();
+        state.drag.is_some() || state.workspace_press.is_some() || state.tab_press.is_some()
+    }
+
     #[cfg(unix)]
     fn all_events_land_on_chrome(&self, events: &[crate::raw_input::RawInputEvent]) -> bool {
         let pane = self.pane_area();
+        let captured = self.holds_a_chrome_gesture();
         !events.is_empty()
             && events.iter().all(|event| match event {
                 crate::raw_input::RawInputEvent::Mouse(mouse) => {
+                    if captured {
+                        return true;
+                    }
                     let inside_pane = mouse.column >= pane.x
                         && mouse.column < pane.x.saturating_add(pane.width)
                         && mouse.row >= pane.y
@@ -434,13 +455,17 @@ impl ClientChrome {
         Ok(changed)
     }
 
-    /// Draws the sidebar and lays the server's pane content over it.
+    /// Draws the chrome around the server's pane content.
+    ///
+    /// The pane is handed to the renderer rather than painted over its result,
+    /// so overlays and dimming — which draw after panes — survive.
     pub fn compose_frame(&mut self, pane: &FrameData) -> FrameData {
         let area = Rect::new(0, 0, self.terminal.0, self.terminal.1);
-        let buffer = super::render::render_client_frame(
+        let buffer = super::render::render_client_frame_over(
             self.state_mut(),
             &crate::terminal::TerminalRuntimeRegistry::new(),
             area,
+            Some(pane),
         );
 
         // The server already cropped its chrome away, so its cursor is
@@ -449,7 +474,7 @@ impl ClientChrome {
             Some(cursor) => ComposedCursor::Pane(cursor),
             None => ComposedCursor::None,
         };
-        compose(&buffer, pane, self.pane_area(), cursor)
+        finish_frame(&buffer, pane, self.pane_area(), cursor)
     }
 
     fn rebuild_projection(&mut self) {
@@ -571,6 +596,52 @@ mod tests {
                 RoutedInput::Forward { .. } | RoutedInput::Refused { .. }
             ),
             "a click inside the pane must not be stolen by the chrome"
+        );
+    }
+
+    /// A drag started on chrome must keep the pointer once it crosses the pane.
+    ///
+    /// Widening the sidebar means dragging the divider *into* the pane, so
+    /// deciding per event on position alone hands the motion to the server the
+    /// moment it crosses — and the drag stops dead halfway. Pointer capture is
+    /// the standard rule: whoever took the press keeps it until release.
+    #[cfg(unix)]
+    #[test]
+    fn a_chrome_drag_keeps_the_pointer_after_it_crosses_into_the_pane() {
+        use super::super::input_routing::RoutedInput;
+
+        let mut chrome = chrome_with_state(interaction_state(), (120, 40));
+        chrome.state_mut().mode = crate::app::Mode::Terminal;
+        chrome.compute_view();
+        let pane = chrome.pane_area();
+        assert!(pane.x > 1, "fixture needs a sidebar left of the pane");
+
+        // `on_sidebar_divider` puts it at the sidebar's last column, and the
+        // row must be inside the sidebar but clear of its toggle.
+        let sidebar = chrome.state().view.sidebar_rect;
+        let divider_col = sidebar.x + sidebar.width - 1;
+        let divider_row = sidebar.y + sidebar.height / 2;
+
+        // Press on the sidebar divider, which starts a chrome drag. Routing
+        // only classifies; the loop applies what it hands back.
+        let press = format!("\x1b[<0;{};{}M", divider_col + 1, divider_row + 1);
+        let RoutedInput::Client(events) = chrome.route_host_input(press.into_bytes()) else {
+            panic!("the press must be handled by the client");
+        };
+        chrome.apply_client_input(events);
+        assert!(
+            chrome.holds_a_chrome_gesture(),
+            "pressing the divider must start a gesture, or this pins nothing"
+        );
+
+        // Now drag well inside the pane. Button 32 is button-1-held motion.
+        let across = format!("\x1b[<32;{};{}M", pane.x + 10, divider_row + 1);
+        assert!(
+            matches!(
+                chrome.route_host_input(across.into_bytes()),
+                RoutedInput::Client(_)
+            ),
+            "the drag must keep going once the pointer is over the pane"
         );
     }
 

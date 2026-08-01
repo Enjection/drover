@@ -68,6 +68,7 @@ pub(crate) fn render_tab_surface(
     terminal_runtimes: &TerminalRuntimeRegistry,
     surface: TabSurfaceView<'_>,
     frame: &mut Frame,
+    backdrop: Option<crate::ui::PaneBackdrop<'_>>,
 ) {
     render_panes(
         app,
@@ -75,6 +76,7 @@ pub(crate) fn render_tab_surface(
         frame,
         surface.pane_infos,
         surface.split_borders,
+        backdrop,
     );
 }
 
@@ -217,7 +219,13 @@ mod tests {
             Terminal::new(TestBackend::new(full_area.width, full_area.height)).unwrap();
         terminal
             .draw(|frame| {
-                render_tab_surface(&app, &TerminalRuntimeRegistry::new(), surface_view, frame)
+                render_tab_surface(
+                    &app,
+                    &TerminalRuntimeRegistry::new(),
+                    surface_view,
+                    frame,
+                    None,
+                )
             })
             .unwrap();
 

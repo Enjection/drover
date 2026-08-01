@@ -462,6 +462,21 @@ pub struct CellData {
     pub hyperlink: Option<u32>,
 }
 
+impl CellData {
+    /// Writes this cell into a ratatui buffer cell.
+    ///
+    /// The per-cell half of [`FrameData::to_ratatui_buffer`], for callers
+    /// placing part of a frame into a larger buffer rather than converting a
+    /// whole one.
+    pub fn apply_to(&self, cell: &mut ratatui::buffer::Cell) {
+        cell.set_symbol(&self.symbol);
+        cell.fg = u32_to_color(self.fg);
+        cell.bg = u32_to_color(self.bg);
+        cell.modifier = u16_to_modifier(self.modifier);
+        cell.skip = self.skip;
+    }
+}
+
 /// Cursor shape encoded as a DECSCUSR parameter.
 ///
 /// 0 = terminal default, 1 = blinking block, 2 = steady block,
@@ -760,8 +775,10 @@ pub(crate) fn color_to_u32(color: ratatui::style::Color) -> u32 {
 }
 
 /// Converts a packed u32 back to a ratatui `Color`.
-#[cfg(test)]
-fn u32_to_color(val: u32) -> ratatui::style::Color {
+///
+/// No longer test-only: a client drawing its own chrome decodes server pane
+/// cells into its own buffer through `CellData::apply_to`.
+pub(crate) fn u32_to_color(val: u32) -> ratatui::style::Color {
     match val >> 24 {
         0x00 => match val & 0xFF {
             0x00 => ratatui::style::Color::Reset,
@@ -815,8 +832,7 @@ pub(crate) fn modifier_with_underline_style(
 }
 
 /// Converts a u16 back to a ratatui `Modifier`.
-#[cfg(test)]
-fn u16_to_modifier(val: u16) -> ratatui::style::Modifier {
+pub(crate) fn u16_to_modifier(val: u16) -> ratatui::style::Modifier {
     ratatui::style::Modifier::from_bits_truncate(val & !UNDERLINE_STYLE_MASK)
 }
 

@@ -5,19 +5,29 @@ use ratatui::layout::Rect;
 use crate::app::AppState;
 use crate::terminal::TerminalRuntimeRegistry;
 
-/// Compute client-owned geometry and render a full local frame.
-pub fn render_client_frame(
+/// Renders the client's chrome with the server's pane content laid in.
+///
+/// The pane goes *into* the render rather than over the finished frame. Order
+/// matters and is not cosmetic: `render_panes` runs before notifications,
+/// popups and every modal overlay, so compositing the pane afterwards painted
+/// over context menus, dialogs and inactive-pane dimming — they were drawn,
+/// then erased.
+pub fn render_client_frame_over(
     state: &mut AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     area: Rect,
+    pane: Option<&crate::protocol::FrameData>,
 ) -> ratatui::buffer::Buffer {
     crate::ui::compute_view_without_resizing_panes(state, terminal_runtimes, area);
+    let backdrop = pane.map(|frame| crate::ui::PaneBackdrop {
+        frame,
+        area: state.view.terminal_area,
+    });
     let backend = ratatui::backend::TestBackend::new(area.width, area.height);
     let mut terminal = infallible(ratatui::Terminal::new(backend));
-    infallible(
-        terminal
-            .draw(|frame| crate::ui::render_with_runtime_registry(state, terminal_runtimes, frame)),
-    );
+    infallible(terminal.draw(|frame| {
+        crate::ui::render_with_pane_backdrop(state, terminal_runtimes, frame, backdrop)
+    }));
     terminal.backend().buffer().clone()
 }
 
@@ -72,10 +82,11 @@ mod tests {
     }
 
     fn client_snapshot(state: &mut AppState, width: u16, height: u16) -> SemanticFrame {
-        let buffer = render_client_frame(
+        let buffer = render_client_frame_over(
             state,
             &TerminalRuntimeRegistry::new(),
             Rect::new(0, 0, width, height),
+            None,
         );
         (0..height)
             .map(|y| {
@@ -316,7 +327,7 @@ mod tests {
             let mut shared_state = state();
             crate::ui::compute_view_with_runtime_registry(&mut shared_state, &runtimes, area);
             let server_view = shared_state.view.clone();
-            let buffer = render_client_frame(&mut shared_state, &runtimes, area);
+            let buffer = render_client_frame_over(&mut shared_state, &runtimes, area, None);
 
             assert_eq!(
                 shared_state.view, server_view,
@@ -711,6 +722,143 @@ mod tests {
         assert!(frame_text(&frame).contains("alpha"));
     }
 
+    /// An overlay drawn over the pane must survive the pane content.
+    ///
+    /// The client has no PTYs, so pane cells arrive from the server as a
+    /// finished frame. Compositing that frame *over* the rendered chrome put it
+    /// above everything the client had drawn inside the pane rectangle —
+    /// context menus, dialogs and dimming were rendered and then erased, which
+    /// is why they never appeared. The pane now goes in as a backdrop at the
+    /// point panes are drawn, leaving every later overlay on top.
+    #[test]
+    fn an_overlay_survives_the_pane_backdrop() {
+        let mut state = overlay_state(crate::app::Mode::ContextMenu);
+        let area = Rect::new(0, 0, 120, 36);
+
+        // A backdrop that would obliterate anything it is painted over.
+        let mut server_pane = AppState::projected();
+        crate::ui::compute_view_without_resizing_panes(
+            &mut state,
+            &TerminalRuntimeRegistry::new(),
+            area,
+        );
+        let pane_area = state.view.terminal_area;
+        let _ = &mut server_pane;
+        let mut filled =
+            ratatui::buffer::Buffer::empty(Rect::new(0, 0, pane_area.width, pane_area.height));
+        for y in 0..pane_area.height {
+            for x in 0..pane_area.width {
+                filled[(x, y)].set_symbol("\u{2588}");
+            }
+        }
+        let backdrop =
+            crate::protocol::FrameData::from_ratatui_buffer_with_hyperlinks(&filled, None, &[]);
+
+        let with_backdrop = super::render_client_frame_over(
+            &mut state,
+            &TerminalRuntimeRegistry::new(),
+            area,
+            Some(&backdrop),
+        );
+
+        // The menu is drawn inside the pane rectangle, so if the backdrop won
+        // there would be nothing but block characters there.
+        let mut menu_cells = 0usize;
+        for y in pane_area.y..pane_area.y + pane_area.height {
+            for x in pane_area.x..pane_area.x + pane_area.width {
+                if with_backdrop[(x, y)].symbol() != "\u{2588}" {
+                    menu_cells += 1;
+                }
+            }
+        }
+        assert!(
+            menu_cells > 0,
+            "the context menu was completely painted over by the pane backdrop"
+        );
+
+        // And the backdrop must still be visible where no overlay covers it,
+        // or this would pass by simply ignoring the pane.
+        let mut backdrop_cells = 0usize;
+        for y in pane_area.y..pane_area.y + pane_area.height {
+            for x in pane_area.x..pane_area.x + pane_area.width {
+                if with_backdrop[(x, y)].symbol() == "\u{2588}" {
+                    backdrop_cells += 1;
+                }
+            }
+        }
+        assert!(
+            backdrop_cells > 0,
+            "the pane backdrop never reached the frame at all"
+        );
+    }
+
+    /// Unfocused panes must dim on a client that owns no PTYs.
+    ///
+    /// The dim was applied inside the `if let Some(runtime)` arm of
+    /// `render_panes`, so a client with no runtimes skipped it entirely and
+    /// every pane looked focused. It now applies to the backdrop on the same
+    /// terms the server uses.
+    #[test]
+    fn an_unfocused_pane_dims_over_the_backdrop() {
+        let mut state = state();
+        state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        state.ensure_test_terminals();
+        // Dimming is for when the terminal is not the active surface.
+        state.mode = crate::app::Mode::Navigate;
+
+        let area = Rect::new(0, 0, 120, 36);
+        crate::ui::compute_view_without_resizing_panes(
+            &mut state,
+            &TerminalRuntimeRegistry::new(),
+            area,
+        );
+        let pane_area = state.view.terminal_area;
+        let mut filled =
+            ratatui::buffer::Buffer::empty(Rect::new(0, 0, pane_area.width, pane_area.height));
+        for y in 0..pane_area.height {
+            for x in 0..pane_area.width {
+                filled[(x, y)].set_symbol("x");
+            }
+        }
+        let backdrop =
+            crate::protocol::FrameData::from_ratatui_buffer_with_hyperlinks(&filled, None, &[]);
+
+        let rendered = super::render_client_frame_over(
+            &mut state,
+            &TerminalRuntimeRegistry::new(),
+            area,
+            Some(&backdrop),
+        );
+
+        let unfocused = state
+            .view
+            .pane_infos
+            .iter()
+            .find(|info| !info.is_focused)
+            .expect("the split produced a second pane");
+        let probe = (unfocused.inner_rect.x, unfocused.inner_rect.y);
+        assert!(
+            rendered[probe]
+                .modifier
+                .contains(ratatui::style::Modifier::DIM),
+            "an unfocused pane's backdrop must be dimmed"
+        );
+
+        let focused = state
+            .view
+            .pane_infos
+            .iter()
+            .find(|info| info.is_focused)
+            .expect("a focused pane exists");
+        let focused_probe = (focused.inner_rect.x, focused.inner_rect.y);
+        assert!(
+            !rendered[focused_probe]
+                .modifier
+                .contains(ratatui::style::Modifier::DIM),
+            "the focused pane must not be dimmed"
+        );
+    }
+
     #[test]
     fn terminal_mode_renders_no_overlay() {
         let (_, frame) =
@@ -777,7 +925,12 @@ mod tests {
         let render_started = Instant::now();
         let mut full_buffer = ratatui::buffer::Buffer::empty(area);
         for _ in 0..iterations {
-            full_buffer = black_box(render_client_frame(&mut benchmark_state, &runtimes, area));
+            full_buffer = black_box(render_client_frame_over(
+                &mut benchmark_state,
+                &runtimes,
+                area,
+                None,
+            ));
         }
         let render_elapsed = render_started.elapsed();
         let pane_area = benchmark_state.view.terminal_area;

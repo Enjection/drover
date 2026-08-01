@@ -293,12 +293,27 @@ pub(super) fn compute_pane_infos(
     pane_infos
 }
 
+/// Dims one pane's interior, marking it as not the focused one.
+///
+/// Shared by the runtime path and the backdrop path so a client drawing its own
+/// chrome dims exactly as the server does, rather than not at all.
+fn dim_rect(frame: &mut Frame, inner: Rect) {
+    let buf = frame.buffer_mut();
+    for y in inner.y..inner.y.saturating_add(inner.height) {
+        for x in inner.x..inner.x.saturating_add(inner.width) {
+            let cell = &mut buf[(x, y)];
+            cell.set_style(cell.style().add_modifier(Modifier::DIM));
+        }
+    }
+}
+
 pub(super) fn render_panes(
     app: &AppState,
     terminal_runtimes: &TerminalRuntimeRegistry,
     frame: &mut Frame,
     pane_infos: &[PaneInfo],
     split_borders: &[crate::layout::SplitBorder],
+    backdrop: Option<crate::ui::PaneBackdrop<'_>>,
 ) {
     let Some(ws_idx) = app.active else {
         return;
@@ -311,6 +326,23 @@ pub(super) fn render_panes(
     let terminal_active = app.mode == Mode::Terminal;
 
     for info in pane_infos {
+        // A client drawing its own chrome owns no PTY, so its pane content
+        // arrives from the server as a finished frame. Laying it in *here*,
+        // rather than over the completed picture, is what keeps the z-order
+        // honest: dimming below applies to it, and every overlay drawn after
+        // `render_panes` still lands on top of it. Compositing afterwards
+        // erased context menus, modals and dimming alike.
+        if app
+            .runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id)
+            .is_none()
+        {
+            if let Some(backdrop) = backdrop {
+                backdrop.blit_into(frame, info.inner_rect);
+                if !info.is_focused && multi_pane && !terminal_active {
+                    dim_rect(frame, info.inner_rect);
+                }
+            }
+        }
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id) {
             let show_cursor = info.is_focused
                 && terminal_active
@@ -321,14 +353,7 @@ pub(super) fn render_panes(
 
             let should_dim = !info.is_focused && multi_pane && !terminal_active;
             if should_dim {
-                let inner = info.inner_rect;
-                let buf = frame.buffer_mut();
-                for y in inner.y..inner.y + inner.height {
-                    for x in inner.x..inner.x + inner.width {
-                        let cell = &mut buf[(x, y)];
-                        cell.set_style(cell.style().add_modifier(Modifier::DIM));
-                    }
-                }
+                dim_rect(frame, info.inner_rect);
             }
 
             let (copy_search_top, copy_search_bottom, copy_search_matches) =
