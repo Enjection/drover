@@ -126,7 +126,12 @@ mod tests {
         let snapshot = app.session_snapshot();
 
         let mut model = crate::client::session_model::SessionModel::new();
-        model.reset_to_snapshot(snapshot.workspaces, snapshot.tabs, snapshot.panes);
+        model.reset_to_snapshot(
+            snapshot.workspaces,
+            snapshot.tabs,
+            snapshot.panes,
+            Vec::new(),
+        );
         let projected = crate::client::projection::project_session(
             "local",
             &model,

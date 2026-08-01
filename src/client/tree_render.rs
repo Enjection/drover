@@ -421,7 +421,7 @@ mod tests {
                 .server_mut(handle)
                 .expect("just added")
                 .model
-                .reset_to_snapshot(workspaces.clone(), Vec::new(), Vec::new());
+                .reset_to_snapshot(workspaces.clone(), Vec::new(), Vec::new(), Vec::new());
         }
         model
     }
@@ -751,6 +751,7 @@ mod tests {
                     vec![workspace("w1", "alpha", "idle", None)],
                     Vec::new(),
                     Vec::new(),
+                    Vec::new(),
                 );
         }
         model
@@ -837,6 +838,7 @@ mod tests {
             .model
             .reset_to_snapshot(
                 vec![workspace("w1", "alpha", "idle", None)],
+                Vec::new(),
                 Vec::new(),
                 Vec::new(),
             );

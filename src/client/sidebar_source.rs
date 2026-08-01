@@ -126,6 +126,7 @@ mod tests {
             }))
             .expect("tab")],
             vec![serde_json::from_value(pane).expect("pane")],
+            Vec::new(),
         );
         model
     }
@@ -226,7 +227,7 @@ mod tests {
         workspaces.push(second);
         let tabs = model.tabs().to_vec();
         let panes = model.panes().to_vec();
-        model.reset_to_snapshot(workspaces, tabs, panes);
+        model.reset_to_snapshot(workspaces, tabs, panes, Vec::new());
 
         let rows = space_row_sources(&model);
         let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
@@ -319,7 +320,7 @@ mod server_equivalence {
         // The client side: nothing but what crosses the API.
         let info = app.workspace_info(0);
         let mut model = SessionModel::new();
-        model.reset_to_snapshot(vec![info], Vec::new(), Vec::new());
+        model.reset_to_snapshot(vec![info], Vec::new(), Vec::new(), Vec::new());
         let row = space_row_source(&model, &app.state.workspaces[0].id)
             .or_else(|| space_row_sources(&model).into_iter().next())
             .expect("the API must describe the workspace");
@@ -451,7 +452,7 @@ mod agent_row_tests {
             .map(|pane| serde_json::from_value(pane).expect("pane"))
             .collect();
         let mut model = SessionModel::new();
-        model.reset_to_snapshot(vec![workspace], vec![tab], panes);
+        model.reset_to_snapshot(vec![workspace], vec![tab], panes, Vec::new());
         model
     }
 

@@ -82,6 +82,33 @@ impl Tab {
         focused_pane: PaneId,
         zoomed: bool,
     ) -> Self {
+        Self::projected_with_layout(
+            number,
+            custom_name,
+            first_pane,
+            other_panes,
+            focused_pane,
+            zoomed,
+            None,
+        )
+    }
+
+    /// Builds a projected tab, using the server's own split tree when it has
+    /// reported one.
+    ///
+    /// `layout` is `None` only when the server did not report geometry. The
+    /// fallback below — panes chained into half-and-half horizontal splits — is
+    /// a guess, and a guess draws splits that are not there and gives every
+    /// pane a viewport the server disagrees with.
+    pub(crate) fn projected_with_layout(
+        number: usize,
+        custom_name: Option<String>,
+        first_pane: (PaneId, TerminalId, bool),
+        other_panes: Vec<(PaneId, TerminalId, bool)>,
+        focused_pane: PaneId,
+        zoomed: bool,
+        layout: Option<Node>,
+    ) -> Self {
         let root_pane = first_pane.0;
         let (events, _) = mpsc::channel(64);
         let mut panes = HashMap::new();
@@ -92,16 +119,18 @@ impl Tab {
         }
         let mut pane_ids = panes.keys().copied().collect::<Vec<_>>();
         pane_ids.sort_by_key(|pane_id| (pane_id != &root_pane, pane_id.raw()));
-        let root = pane_ids
-            .into_iter()
-            .map(Node::Pane)
-            .reduce(|first, second| Node::Split {
-                direction: Direction::Horizontal,
-                ratio: 0.5,
-                first: Box::new(first),
-                second: Box::new(second),
-            })
-            .unwrap_or(Node::Pane(root_pane));
+        let root = layout.unwrap_or_else(|| {
+            pane_ids
+                .into_iter()
+                .map(Node::Pane)
+                .reduce(|first, second| Node::Split {
+                    direction: Direction::Horizontal,
+                    ratio: 0.5,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                })
+                .unwrap_or(Node::Pane(root_pane))
+        });
         let focus = if panes.contains_key(&focused_pane) {
             focused_pane
         } else {

@@ -18,8 +18,7 @@ use interprocess::local_socket::traits::Stream as _;
 
 use super::session_model::SessionModel;
 use crate::api::schema::{
-    EmptyParams, EventEnvelope, EventsSubscribeParams, Method, PaneListParams, Request,
-    Subscription, TabListParams,
+    EmptyParams, EventEnvelope, EventsSubscribeParams, Method, Request, Subscription,
 };
 use crate::ipc::LocalStream;
 
@@ -73,25 +72,34 @@ impl ApiChromeSource {
     /// The recovery path for a suspected gap, and the only sound one while
     /// events carry no sequence.
     pub fn resnapshot(&mut self, model: &mut SessionModel) -> std::io::Result<()> {
-        let workspaces = match self.call(Method::WorkspaceList(EmptyParams::default()), "ws")? {
-            crate::api::schema::ResponseResult::WorkspaceList { workspaces } => workspaces,
-            other => return Err(unexpected("workspace.list", &other)),
+        // One call rather than three lists: it carries the split geometry the
+        // client cannot infer, and it is a single point in time. Three separate
+        // lists can disagree with each other, which shows up as panes belonging
+        // to tabs that no longer exist.
+        let snapshot = match self.call(Method::SessionSnapshot(EmptyParams::default()), "snap")? {
+            crate::api::schema::ResponseResult::SessionSnapshot { snapshot } => snapshot,
+            other => return Err(unexpected("session.snapshot", &other)),
         };
-        let tabs = match self.call(
-            Method::TabList(TabListParams { workspace_id: None }),
-            "tabs",
-        )? {
-            crate::api::schema::ResponseResult::TabList { tabs } => tabs,
-            other => return Err(unexpected("tab.list", &other)),
-        };
-        let panes = match self.call(
-            Method::PaneList(PaneListParams { workspace_id: None }),
-            "panes",
-        )? {
-            crate::api::schema::ResponseResult::PaneList { panes } => panes,
-            other => return Err(unexpected("pane.list", &other)),
-        };
-        model.reset_to_snapshot(workspaces, tabs, panes);
+        // Destructured exhaustively on purpose: no `..`. Adding a field to the
+        // session payload then fails to compile here until someone decides
+        // whether the chrome needs it. Three of these were being dropped in
+        // silence — the split geometry among them, which is why a projected
+        // client drew splits that did not exist.
+        let crate::api::schema::SessionSnapshot {
+            version: _,
+            protocol: _,
+            focused_workspace_id: _,
+            focused_tab_id: _,
+            focused_pane_id: _,
+            workspaces,
+            tabs,
+            panes,
+            layouts,
+            // Agent state reaches the chrome through `PaneInfo::agent_status`,
+            // which every pane above already carries.
+            agents: _,
+        } = *snapshot;
+        model.reset_to_snapshot(workspaces, tabs, panes, layouts);
         Ok(())
     }
 
@@ -257,7 +265,13 @@ fn chrome_subscriptions() -> Vec<Subscription> {
         Subscription::WorkspaceMoved {},
         Subscription::WorkspaceClosed {},
         Subscription::WorkspaceFocused {},
+        // The model folds these, so not subscribing left every worktree change
+        // invisible to the sidebar that groups by repository.
+        Subscription::WorktreeCreated {},
+        Subscription::WorktreeOpened {},
+        Subscription::WorktreeRemoved {},
         Subscription::TabCreated {},
+        Subscription::TabUpdated {},
         Subscription::TabClosed {},
         Subscription::TabRenamed {},
         Subscription::TabMoved {},
@@ -269,6 +283,13 @@ fn chrome_subscriptions() -> Vec<Subscription> {
         Subscription::PaneMoved {},
         Subscription::PaneExited {},
         Subscription::PaneAgentDetected {},
+        // Without this the split geometry is correct exactly once, at the
+        // snapshot, and wrong from the next tab or split onward.
+        //
+        // Agent status has no global subscription — `pane.agent_status_changed`
+        // is per pane — so it rides on `pane.updated` above, which the server
+        // now emits for it too.
+        Subscription::LayoutUpdated {},
     ]
 }
 
@@ -309,6 +330,79 @@ fn unexpected(method: &str, got: &crate::api::schema::ResponseResult) -> std::io
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
+
+    /// Every event the server can publish is either watched by the chrome or
+    /// explicitly declared irrelevant to it.
+    ///
+    /// This exists because the same defect landed four times: the model
+    /// consumed a subset of what the server published, and the gap was always
+    /// silent. `layout.updated` was folded but never subscribed, so the split
+    /// geometry was right at the snapshot and wrong from the next split onward.
+    /// Nothing failed; the picture was just quietly wrong.
+    ///
+    /// Adding an event kind now fails here until someone classifies it. That
+    /// is the point: the decision becomes deliberate rather than accidental.
+    #[test]
+    fn every_event_kind_is_either_watched_or_deliberately_ignored() {
+        use crate::api::schema::events::KNOWN_EVENT_KINDS;
+
+        /// Events a sidebar has no use for. Each needs a reason, because a
+        /// wrong entry here is exactly how the chrome goes stale in silence.
+        const NOT_CHROME: &[(&str, &str)] = &[
+            (
+                "pane.agent_status_changed",
+                "has no session-wide form — it is subscribed per pane — so the \
+                 server also reports the change on pane.updated",
+            ),
+            (
+                "pane.output_changed",
+                "output is pane content, which arrives on the wire; it changes \
+                 nothing about the shape of the session",
+            ),
+        ];
+
+        let subscribed: std::collections::HashSet<String> = chrome_subscriptions()
+            .iter()
+            .map(|subscription| {
+                let value = serde_json::to_value(subscription).expect("subscriptions serialize");
+                value
+                    .get("type")
+                    .and_then(|tag| tag.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| panic!("no tag on {value}"))
+            })
+            .collect();
+
+        let mut unclassified = Vec::new();
+        for kind in KNOWN_EVENT_KINDS {
+            let name = kind.dot_name();
+            let excused = NOT_CHROME.iter().any(|(excused, _)| *excused == name);
+            if !subscribed.contains(name) && !excused {
+                unclassified.push(name);
+            }
+        }
+        assert!(
+            unclassified.is_empty(),
+            "these events are neither watched by the chrome nor listed as \
+             irrelevant, so a client drawing its own chrome would silently go \
+             stale on them: {unclassified:?}"
+        );
+
+        // And the excuse list must not outlive its events.
+        let known: std::collections::HashSet<&str> = KNOWN_EVENT_KINDS
+            .iter()
+            .map(|kind| kind.dot_name())
+            .collect();
+        let stale: Vec<&str> = NOT_CHROME
+            .iter()
+            .map(|(name, _)| *name)
+            .filter(|name| !known.contains(name))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "these excuses name events that no longer exist: {stale:?}"
+        );
+    }
     use super::*;
 
     #[test]
@@ -320,7 +414,7 @@ mod tests {
             "active_tab_id": "stale:tab", "agent_status": "unknown"
         }))
         .expect("stale workspace");
-        model.reset_to_snapshot(vec![stale], Vec::new(), Vec::new());
+        model.reset_to_snapshot(vec![stale], Vec::new(), Vec::new(), Vec::new());
 
         assert!(event_sequence_gap(1, 3), "sequence 2 was dropped");
         let authoritative = serde_json::from_value(serde_json::json!({
@@ -329,7 +423,7 @@ mod tests {
             "active_tab_id": "fresh:tab", "agent_status": "unknown"
         }))
         .expect("authoritative workspace");
-        model.reset_to_snapshot(vec![authoritative], Vec::new(), Vec::new());
+        model.reset_to_snapshot(vec![authoritative], Vec::new(), Vec::new(), Vec::new());
 
         assert!(model.workspace("stale").is_none());
         assert_eq!(

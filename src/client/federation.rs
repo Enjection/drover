@@ -314,12 +314,22 @@ mod tests {
             .server_mut("work")
             .expect("just added")
             .model
-            .reset_to_snapshot(vec![workspace("w1", "api")], Vec::new(), Vec::new());
+            .reset_to_snapshot(
+                vec![workspace("w1", "api")],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
         federation
             .server_mut("box3")
             .expect("just added")
             .model
-            .reset_to_snapshot(vec![workspace("w1", "infra")], Vec::new(), Vec::new());
+            .reset_to_snapshot(
+                vec![workspace("w1", "infra")],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
         federation
     }
 

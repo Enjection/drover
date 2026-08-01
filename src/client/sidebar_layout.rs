@@ -156,7 +156,7 @@ mod tests {
             })
             .collect();
         let mut model = SessionModel::new();
-        model.reset_to_snapshot(workspaces, Vec::new(), Vec::new());
+        model.reset_to_snapshot(workspaces, Vec::new(), Vec::new(), Vec::new());
         model
     }
 
@@ -491,7 +491,7 @@ mod end_to_end_tests {
             .expect("workspace"),
         ];
         let mut model = SessionModel::new();
-        model.reset_to_snapshot(workspaces, Vec::new(), Vec::new());
+        model.reset_to_snapshot(workspaces, Vec::new(), Vec::new(), Vec::new());
         model
     }
 
@@ -683,7 +683,7 @@ mod span_tests {
         }))
         .expect("workspace")];
         let mut model = SessionModel::new();
-        model.reset_to_snapshot(workspaces, Vec::new(), Vec::new());
+        model.reset_to_snapshot(workspaces, Vec::new(), Vec::new(), Vec::new());
         model
     }
 
@@ -851,7 +851,7 @@ mod hit_test_tests {
             })
             .collect();
         let mut model = SessionModel::new();
-        model.reset_to_snapshot(workspaces, Vec::new(), Vec::new());
+        model.reset_to_snapshot(workspaces, Vec::new(), Vec::new(), Vec::new());
         model
     }
 

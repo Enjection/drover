@@ -308,7 +308,12 @@ mod tests {
         }))
         .expect("pane fixture");
         let mut model = SessionModel::new();
-        model.reset_to_snapshot(vec![workspace_info], vec![tab_info], vec![pane_info]);
+        model.reset_to_snapshot(
+            vec![workspace_info],
+            vec![tab_info],
+            vec![pane_info],
+            Vec::new(),
+        );
 
         for (width, height) in [(80, 24), (120, 36), (200, 55)] {
             let server_pane = PaneId::alloc();

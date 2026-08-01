@@ -1124,6 +1124,7 @@ mod tests {
                 serde_json::from_value(pane("one")).unwrap(),
                 serde_json::from_value(pane("two")).unwrap(),
             ],
+            Vec::new(),
         );
         chrome.rebuild_projection();
         chrome.state_mut().mode = crate::app::Mode::Terminal;
@@ -1199,7 +1200,7 @@ mod tests {
                 "revision": 0
             }))
             .expect("pane fixture");
-            model.reset_to_snapshot(vec![workspace], vec![tab], vec![pane]);
+            model.reset_to_snapshot(vec![workspace], vec![tab], vec![pane], Vec::new());
         }
 
         let mut chrome = ClientChrome::connect(

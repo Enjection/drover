@@ -45,6 +45,9 @@ pub struct SessionModel {
     workspaces: Vec<WorkspaceInfo>,
     tabs: Vec<TabInfo>,
     panes: Vec<PaneInfo>,
+    /// The server's split geometry per tab. Dropped on the floor until now,
+    /// which is why a projected client drew splits that were not there.
+    layouts: Vec<crate::api::schema::PaneLayoutSnapshot>,
 }
 
 impl SessionModel {
@@ -60,7 +63,12 @@ impl SessionModel {
         workspaces: Vec<WorkspaceInfo>,
         tabs: Vec<TabInfo>,
         panes: Vec<PaneInfo>,
+        layouts: Vec<crate::api::schema::PaneLayoutSnapshot>,
     ) {
+        self.layouts = layouts
+            .into_iter()
+            .map(super::trust::sanitize_schema)
+            .collect();
         self.workspaces = workspaces
             .into_iter()
             .map(super::trust::sanitize_schema)
@@ -73,6 +81,15 @@ impl SessionModel {
             .into_iter()
             .map(super::trust::sanitize_schema)
             .collect();
+    }
+
+    /// The server's own split geometry for a tab, if it has reported one.
+    ///
+    /// Without this the client invents a layout from the pane list — a chain of
+    /// half-and-half horizontal splits — which draws splits that do not exist
+    /// and gives every pane the wrong viewport.
+    pub fn layout_of(&self, tab_id: &str) -> Option<&crate::api::schema::PaneLayoutSnapshot> {
+        self.layouts.iter().find(|layout| layout.tab_id == tab_id)
     }
 
     pub fn workspaces(&self) -> &[WorkspaceInfo] {
@@ -295,7 +312,24 @@ impl SessionModel {
 
             // Pane geometry is not part of this model: it describes one
             // workspace's split tree, which the consumer asks for directly.
-            EventData::LayoutUpdated { .. } => Applied::Ignored,
+            EventData::LayoutUpdated { layout } => {
+                let layout = layout.clone();
+                match self
+                    .layouts
+                    .iter_mut()
+                    .find(|known| known.tab_id == layout.tab_id)
+                {
+                    Some(known) if *known == layout => Applied::Unchanged,
+                    Some(known) => {
+                        *known = layout;
+                        Applied::Changed
+                    }
+                    None => {
+                        self.layouts.push(layout);
+                        Applied::Changed
+                    }
+                }
+            }
         }
     }
 
@@ -611,6 +645,7 @@ mod tests {
                 pane("w1:p2", "w1", "w1:t2", false),
                 pane("w2:p1", "w2", "w2:t1", true),
             ],
+            Vec::new(),
         );
         model
     }
@@ -633,7 +668,7 @@ mod tests {
         let mut initial = workspace("w1", &malicious, true);
         initial.cwd = Some(malicious.clone());
         let mut model = SessionModel::new();
-        model.reset_to_snapshot(vec![initial], Vec::new(), Vec::new());
+        model.reset_to_snapshot(vec![initial], Vec::new(), Vec::new(), Vec::new());
 
         let stored = model.workspace("w1").expect("workspace");
         assert!(!stored.label.contains('\x1b'));
@@ -868,7 +903,12 @@ mod tests {
     #[test]
     fn resync_replaces_rather_than_merges() {
         let mut model = seeded();
-        model.reset_to_snapshot(vec![workspace("w9", "only", true)], vec![], vec![]);
+        model.reset_to_snapshot(
+            vec![workspace("w9", "only", true)],
+            vec![],
+            vec![],
+            Vec::new(),
+        );
         assert_eq!(model.workspaces().len(), 1);
         assert!(
             model.tabs().is_empty(),

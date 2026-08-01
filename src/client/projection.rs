@@ -3,16 +3,17 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use crate::api::schema::{AgentStatus, PaneInfo};
+use crate::api::schema::{AgentStatus, PaneInfo, PaneLayoutRect};
 use crate::app::AppState;
 use crate::client::federation::qualify;
 #[cfg(test)]
 use crate::client::federation::split;
 use crate::client::session_model::SessionModel;
 use crate::detect::AgentState;
-use crate::layout::PaneId;
+use crate::layout::{Node, PaneId};
 use crate::terminal::{TerminalId, TerminalState};
 use crate::workspace::{Tab, Workspace, WorktreeSpaceMembership};
+use ratatui::layout::Direction;
 
 /// Collision-safe translation between public per-server pane ids and the
 /// process-local numeric ids consumed by `AppState` and `TileLayout`.
@@ -130,13 +131,29 @@ pub fn project_session(
             let Some((first_pane, other_panes)) = panes_and_terminals.split_first() else {
                 continue;
             };
-            let mut tab = Tab::projected_many(
+            // The server's own geometry, rebuilt into the tree the rest of the
+            // code expects. Falling back to the invented chain only when it
+            // reported none.
+            let mut server_layout = None;
+            let mut zoomed = false;
+            if let Some(snapshot) = model.layout_of(&tab_info.tab_id) {
+                zoomed = snapshot.zoomed;
+                let area = snapshot.area;
+                let placed: Vec<(PaneId, PaneLayoutRect)> = snapshot
+                    .panes
+                    .iter()
+                    .map(|pane| (ids.pane(handle, &pane.pane_id), pane.rect))
+                    .collect();
+                server_layout = layout_tree(&placed, area);
+            }
+            let mut tab = Tab::projected_with_layout(
                 tab_info.number,
                 tab_info.custom_name.clone(),
                 first_pane.clone(),
                 other_panes.to_vec(),
                 focused_id,
-                false,
+                zoomed,
+                server_layout,
             );
             tab.color = tab_info
                 .color
@@ -266,6 +283,91 @@ pub fn merge_sessions_with_state(
     projection
 }
 
+/// Rebuilds a split tree from the flat rectangles a server reports.
+///
+/// The wire format lists panes and splits as rectangles, not as a tree, but
+/// everything downstream — resizing, directional focus, border drawing —
+/// expects a tree. Inferring it back is what lets a projected tab behave like
+/// any other instead of being a special case in the renderer.
+///
+/// Without this the client invented a layout: the panes sorted by id and folded
+/// into a chain of half-and-half horizontal splits. That drew splits that did
+/// not exist, gave every pane a viewport the server disagreed with, and sent
+/// input to whichever pane happened to occupy the guessed rectangle.
+///
+/// Returns `None` when the rectangles do not tile their area, rather than
+/// guessing: a wrong tree is worse than the caller knowing it has none.
+fn layout_tree(panes: &[(PaneId, PaneLayoutRect)], area: PaneLayoutRect) -> Option<Node> {
+    if panes.is_empty() {
+        return None;
+    }
+    if panes.len() == 1 {
+        return Some(Node::Pane(panes[0].0));
+    }
+
+    // A cut is a coordinate where every rectangle lies wholly on one side.
+    let vertical = panes
+        .iter()
+        .map(|(_, rect)| rect.x)
+        .filter(|x| *x > area.x)
+        .find(|cut| {
+            panes
+                .iter()
+                .all(|(_, rect)| rect.x >= *cut || rect.x.saturating_add(rect.width) <= *cut)
+        });
+    if let Some(cut) = vertical {
+        let (left, right): (Vec<_>, Vec<_>) =
+            panes.iter().copied().partition(|(_, rect)| rect.x < cut);
+        if !left.is_empty() && !right.is_empty() {
+            let first_area = PaneLayoutRect {
+                width: cut - area.x,
+                ..area
+            };
+            let second_area = PaneLayoutRect {
+                x: cut,
+                width: area.width.saturating_sub(cut - area.x),
+                ..area
+            };
+            return Some(Node::Split {
+                direction: Direction::Horizontal,
+                ratio: f32::from(cut - area.x) / f32::from(area.width.max(1)),
+                first: Box::new(layout_tree(&left, first_area)?),
+                second: Box::new(layout_tree(&right, second_area)?),
+            });
+        }
+    }
+
+    let horizontal = panes
+        .iter()
+        .map(|(_, rect)| rect.y)
+        .filter(|y| *y > area.y)
+        .find(|cut| {
+            panes
+                .iter()
+                .all(|(_, rect)| rect.y >= *cut || rect.y.saturating_add(rect.height) <= *cut)
+        });
+    let cut = horizontal?;
+    let (top, bottom): (Vec<_>, Vec<_>) = panes.iter().copied().partition(|(_, rect)| rect.y < cut);
+    if top.is_empty() || bottom.is_empty() {
+        return None;
+    }
+    let first_area = PaneLayoutRect {
+        height: cut - area.y,
+        ..area
+    };
+    let second_area = PaneLayoutRect {
+        y: cut,
+        height: area.height.saturating_sub(cut - area.y),
+        ..area
+    };
+    Some(Node::Split {
+        direction: Direction::Vertical,
+        ratio: f32::from(cut - area.y) / f32::from(area.height.max(1)),
+        first: Box::new(layout_tree(&top, first_area)?),
+        second: Box::new(layout_tree(&bottom, second_area)?),
+    })
+}
+
 fn projected_terminal(id: TerminalId, pane: &PaneInfo) -> TerminalState {
     let cwd = pane
         .foreground_cwd
@@ -317,6 +419,96 @@ fn projected_terminal(id: TerminalId, pane: &PaneInfo) -> TerminalState {
 
 #[cfg(test)]
 mod tests {
+
+    /// The server's split geometry must be rebuilt, not guessed.
+    ///
+    /// The wire format lists rectangles rather than a tree, and the client used
+    /// to invent one: panes sorted by id, folded into half-and-half horizontal
+    /// splits. That drew splits that did not exist and gave every pane a
+    /// viewport the server disagreed with, so input landed in the wrong place.
+    #[test]
+    fn a_reported_layout_is_rebuilt_rather_than_invented() {
+        use crate::api::schema::PaneLayoutRect;
+        use crate::layout::{Node, PaneId};
+
+        let rect = |x, y, width, height| PaneLayoutRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let area = rect(0, 0, 100, 40);
+        let (a, b, c) = (PaneId::alloc(), PaneId::alloc(), PaneId::alloc());
+
+        // Left half is one pane; right half is split top/bottom. The invented
+        // chain could never produce this shape.
+        let tree = super::layout_tree(
+            &[
+                (a, rect(0, 0, 50, 40)),
+                (b, rect(50, 0, 50, 20)),
+                (c, rect(50, 20, 50, 20)),
+            ],
+            area,
+        )
+        .expect("a tiling layout is rebuildable");
+
+        let Node::Split {
+            direction,
+            ratio,
+            first,
+            second,
+        } = tree
+        else {
+            panic!("the top level is a split");
+        };
+        assert_eq!(direction, ratatui::layout::Direction::Horizontal);
+        assert!((ratio - 0.5).abs() < f32::EPSILON, "ratio was {ratio}");
+        assert!(
+            matches!(*first, Node::Pane(id) if id == a),
+            "the left half is one pane"
+        );
+        let Node::Split {
+            direction,
+            first: top,
+            second: bottom,
+            ..
+        } = *second
+        else {
+            panic!("the right half is split again");
+        };
+        assert_eq!(direction, ratatui::layout::Direction::Vertical);
+        assert!(matches!(*top, Node::Pane(id) if id == b));
+        assert!(matches!(*bottom, Node::Pane(id) if id == c));
+    }
+
+    /// A single pane is a single pane, not a split.
+    #[test]
+    fn one_pane_is_not_drawn_as_a_split() {
+        use crate::api::schema::PaneLayoutRect;
+        use crate::layout::{Node, PaneId};
+        let only = PaneId::alloc();
+        let tree = super::layout_tree(
+            &[(
+                only,
+                PaneLayoutRect {
+                    x: 0,
+                    y: 0,
+                    width: 80,
+                    height: 24,
+                },
+            )],
+            PaneLayoutRect {
+                x: 0,
+                y: 0,
+                width: 80,
+                height: 24,
+            },
+        );
+        assert!(
+            matches!(tree, Some(Node::Pane(id)) if id == only),
+            "no split where there is none"
+        );
+    }
     use super::*;
     use crate::client::session_model::SessionModel;
     use serde_json::json;
@@ -370,7 +562,7 @@ mod tests {
         }))
         .expect("pane fixture");
         let mut model = SessionModel::new();
-        model.reset_to_snapshot(vec![workspace], vec![tab], vec![pane]);
+        model.reset_to_snapshot(vec![workspace], vec![tab], vec![pane], Vec::new());
         model
     }
 
@@ -447,7 +639,7 @@ mod tests {
         tab.label = "1".into();
         tab.custom_name = Some("1".into());
         let pane = source.panes().first().expect("pane").clone();
-        source.reset_to_snapshot(vec![workspace], vec![tab], vec![pane]);
+        source.reset_to_snapshot(vec![workspace], vec![tab], vec![pane], Vec::new());
 
         let mut ids = ProjectionIds::default();
         let projection = project_session("alpha", &source, &mut ids);
@@ -473,7 +665,7 @@ mod tests {
         workspaces[0].color = Some("teal".into());
         let mut tabs = coloured.tabs().to_vec();
         tabs[0].color = Some("peach".into());
-        coloured.reset_to_snapshot(workspaces, tabs, coloured.panes().to_vec());
+        coloured.reset_to_snapshot(workspaces, tabs, coloured.panes().to_vec(), Vec::new());
 
         let mut first = merge_sessions(
             vec![(
@@ -552,6 +744,7 @@ mod tests {
             broken.workspaces().to_vec(),
             Vec::new(),
             broken.panes().to_vec(),
+            Vec::new(),
         );
         let projection = project_session("alpha", &broken, &mut ProjectionIds::default());
         assert!(projection.workspaces.is_empty());
