@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::api::schema::{AgentStatus, PaneInfo};
+use crate::app::AppState;
 use crate::client::federation::{qualify, split};
 use crate::client::session_model::SessionModel;
 use crate::detect::AgentState;
@@ -46,9 +47,47 @@ impl ProjectionIds {
 pub struct ProjectedSession {
     pub workspaces: Vec<Workspace>,
     pub terminals: HashMap<TerminalId, TerminalState>,
-    /// Stable, qualified id. It is resolved to a merged index only after all
-    /// workspaces have been assembled.
-    pub active_workspace_id: Option<String>,
+    pub facts: PerServerFacts,
+}
+
+/// Stable qualified workspace identity used by federation facts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WorkspaceId(String);
+
+impl WorkspaceId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Per-server scalar facts that must survive merged-list reordering.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PerServerFacts {
+    /// Never an index: merged workspace positions can change independently of
+    /// the server that reported focus.
+    pub active: Option<WorkspaceId>,
+}
+
+/// Renderable federation state plus the stable facts used to resolve indices.
+pub struct FederatedProjection {
+    pub merged: AppState,
+    pub facts: HashMap<String, PerServerFacts>,
+    pub focused: String,
+}
+
+impl FederatedProjection {
+    pub fn resolve_active(&self) -> Option<usize> {
+        let active = self.facts.get(&self.focused)?.active.as_ref()?;
+        self.merged
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.id == active.0)
+    }
+
+    pub fn sync_active(&mut self) {
+        self.merged.active = self.resolve_active();
+        self.merged.selected = self.merged.active.unwrap_or(0);
+    }
 }
 
 /// Project every structurally valid workspace in one server model.
@@ -154,18 +193,39 @@ pub fn project_session(
         workspaces.push(workspace);
     }
 
-    let active_workspace_id = model.focused_workspace().and_then(|focused| {
+    let active = model.focused_workspace().and_then(|focused| {
         let id = qualify(handle, &focused.workspace_id);
         workspaces
             .iter()
             .any(|workspace| workspace.id == id)
-            .then_some(id)
+            .then_some(WorkspaceId(id))
     });
     ProjectedSession {
         workspaces,
         terminals,
-        active_workspace_id,
+        facts: PerServerFacts { active },
     }
+}
+
+/// Merge per-server projections and resolve focus by stable id.
+pub fn merge_sessions(
+    sessions: Vec<(String, ProjectedSession)>,
+    focused: impl Into<String>,
+) -> FederatedProjection {
+    let mut merged = AppState::projected();
+    let mut facts = HashMap::new();
+    for (handle, session) in sessions {
+        merged.terminals.extend(session.terminals);
+        merged.workspaces.extend(session.workspaces);
+        facts.insert(handle, session.facts);
+    }
+    let mut projection = FederatedProjection {
+        merged,
+        facts,
+        focused: focused.into(),
+    };
+    projection.sync_active();
+    projection
 }
 
 fn projected_terminal(id: TerminalId, pane: &PaneInfo) -> TerminalState {
@@ -277,7 +337,10 @@ mod tests {
         let mut ids = ProjectionIds::default();
         let projection = project_session("alpha", &model("ws", "1", "projected"), &mut ids);
 
-        assert_eq!(projection.active_workspace_id.as_deref(), Some("alpha/ws"));
+        assert_eq!(
+            projection.facts.active.as_ref().map(WorkspaceId::as_str),
+            Some("alpha/ws")
+        );
         assert_eq!(projection.workspaces.len(), 1);
         assert_eq!(projection.workspaces[0].id, "alpha/ws");
         assert_eq!(
@@ -350,6 +413,30 @@ mod tests {
         );
         let projection = project_session("alpha", &broken, &mut ProjectionIds::default());
         assert!(projection.workspaces.is_empty());
-        assert_eq!(projection.active_workspace_id, None);
+        assert_eq!(projection.facts.active, None);
+    }
+
+    #[test]
+    fn merged_focus_follows_stable_workspace_id_after_reorder() {
+        let mut ids = ProjectionIds::default();
+        let alpha = project_session("alpha", &model("ws", "1", "alpha"), &mut ids);
+        let beta = project_session("beta", &model("ws", "1", "beta"), &mut ids);
+        let mut projection =
+            merge_sessions(vec![("alpha".into(), alpha), ("beta".into(), beta)], "beta");
+
+        assert_eq!(projection.merged.active, Some(1));
+        projection.merged.workspaces.swap(0, 1);
+        projection.sync_active();
+
+        assert_eq!(projection.merged.active, Some(0));
+        assert_eq!(projection.merged.workspaces[0].id, "beta/ws");
+        assert_eq!(
+            projection
+                .facts
+                .get("beta")
+                .and_then(|facts| facts.active.as_ref())
+                .map(WorkspaceId::as_str),
+            Some("beta/ws")
+        );
     }
 }
