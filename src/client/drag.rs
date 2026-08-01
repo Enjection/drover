@@ -18,6 +18,7 @@ pub enum DragState {
     #[default]
     Idle,
     Dragging {
+        kind: DraggedRowKind,
         /// Server whose row is being dragged.
         handle: String,
         /// Index within that server's rows.
@@ -25,6 +26,12 @@ pub enum DragState {
         /// Where the pointer currently is, if it is over a droppable row.
         over: Option<DropTarget>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraggedRowKind {
+    Workspace,
+    Tab,
 }
 
 /// Where the pointer is hovering.
@@ -46,17 +53,23 @@ pub enum DropOutcome {
     NoOp,
     /// Reorder within one server.
     Reorder {
+        kind: DraggedRowKind,
         handle: String,
         from: usize,
         to: usize,
     },
     /// Refused: this would move a workspace between machines.
-    CrossServerRefused { from: String, to: String },
+    CrossServerRefused {
+        kind: DraggedRowKind,
+        from: String,
+        to: String,
+    },
 }
 
 impl DragState {
-    pub fn begin(handle: impl Into<String>, from: usize) -> Self {
+    pub fn begin(kind: DraggedRowKind, handle: impl Into<String>, from: usize) -> Self {
         Self::Dragging {
+            kind,
             handle: handle.into(),
             from,
             over: None,
@@ -85,12 +98,14 @@ impl DragState {
             Self::Idle => DropOutcome::NoOp,
             Self::Dragging { over: None, .. } => DropOutcome::NoOp,
             Self::Dragging {
+                kind,
                 handle,
                 from,
                 over: Some(target),
             } => {
                 if *handle != target.handle {
                     DropOutcome::CrossServerRefused {
+                        kind: *kind,
                         from: handle.clone(),
                         to: target.handle.clone(),
                     }
@@ -98,6 +113,7 @@ impl DragState {
                     DropOutcome::NoOp
                 } else {
                     DropOutcome::Reorder {
+                        kind: *kind,
                         handle: handle.clone(),
                         from: *from,
                         to: target.index,
@@ -123,11 +139,12 @@ mod tests {
 
     #[test]
     fn a_drag_reorders_within_its_own_server() {
-        let mut drag = DragState::begin("work", 0);
+        let mut drag = DragState::begin(DraggedRowKind::Workspace, "work", 0);
         drag.hover(Some(target("work", 2)));
         assert_eq!(
             drag.release(),
             DropOutcome::Reorder {
+                kind: DraggedRowKind::Workspace,
                 handle: "work".into(),
                 from: 0,
                 to: 2,
@@ -140,14 +157,14 @@ mod tests {
     /// and returns would write an invisible edit to a server.
     #[test]
     fn dropping_on_its_own_position_does_nothing() {
-        let mut drag = DragState::begin("work", 1);
+        let mut drag = DragState::begin(DraggedRowKind::Workspace, "work", 1);
         drag.hover(Some(target("work", 1)));
         assert_eq!(drag.release(), DropOutcome::NoOp);
     }
 
     #[test]
     fn dropping_outside_any_row_does_nothing() {
-        let mut drag = DragState::begin("work", 1);
+        let mut drag = DragState::begin(DraggedRowKind::Workspace, "work", 1);
         drag.hover(Some(target("work", 3)));
         drag.hover(None);
         assert_eq!(drag.release(), DropOutcome::NoOp);
@@ -158,11 +175,12 @@ mod tests {
     /// silently appearing to work.
     #[test]
     fn dropping_onto_another_server_is_refused() {
-        let mut drag = DragState::begin("work", 0);
+        let mut drag = DragState::begin(DraggedRowKind::Workspace, "work", 0);
         drag.hover(Some(target("box3", 0)));
         assert_eq!(
             drag.release(),
             DropOutcome::CrossServerRefused {
+                kind: DraggedRowKind::Workspace,
                 from: "work".into(),
                 to: "box3".into(),
             }
@@ -173,7 +191,7 @@ mod tests {
     /// cross-machine move — indices are per server and mean nothing across them.
     #[test]
     fn the_same_index_on_another_server_is_still_cross_server() {
-        let mut drag = DragState::begin("work", 2);
+        let mut drag = DragState::begin(DraggedRowKind::Workspace, "work", 2);
         drag.hover(Some(target("box3", 2)));
         assert!(matches!(
             drag.release(),
@@ -183,7 +201,7 @@ mod tests {
 
     #[test]
     fn cancelling_changes_nothing() {
-        let mut drag = DragState::begin("work", 0);
+        let mut drag = DragState::begin(DraggedRowKind::Workspace, "work", 0);
         drag.hover(Some(target("work", 3)));
         drag.cancel();
         assert!(!drag.is_dragging());
@@ -200,7 +218,7 @@ mod tests {
     /// only release produces an outcome.
     #[test]
     fn hovering_alone_decides_nothing() {
-        let mut drag = DragState::begin("work", 0);
+        let mut drag = DragState::begin(DraggedRowKind::Workspace, "work", 0);
         for index in 0..5 {
             drag.hover(Some(target("work", index)));
             assert!(drag.is_dragging(), "hovering must not end the drag");
@@ -208,11 +226,26 @@ mod tests {
         assert_eq!(
             drag.release(),
             DropOutcome::Reorder {
+                kind: DraggedRowKind::Workspace,
                 handle: "work".into(),
                 from: 0,
                 to: 4,
             },
             "only the last hover matters"
+        );
+    }
+
+    #[test]
+    fn a_tab_drop_onto_another_server_is_refused_too() {
+        let mut drag = DragState::begin(DraggedRowKind::Tab, "work", 0);
+        drag.hover(Some(target("box3", 1)));
+        assert_eq!(
+            drag.release(),
+            DropOutcome::CrossServerRefused {
+                kind: DraggedRowKind::Tab,
+                from: "work".into(),
+                to: "box3".into(),
+            }
         );
     }
 }
