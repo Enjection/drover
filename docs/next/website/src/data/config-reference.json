@@ -681,6 +681,19 @@
           ]
         },
         {
+          "key": "ui.sidebar.fold_glyphs",
+          "type": "enum",
+          "default": "\"plus-minus\"",
+          "description": "Glyph pair used for foldable rows in worktree groups, the navigator, and federated server trees.",
+          "values": [
+            "plus-minus",
+            "chevron",
+            "boxed",
+            "caret",
+            "square"
+          ]
+        },
+        {
           "key": "ui.sidebar.agents.row_gap",
           "type": "integer",
           "default": "0",
@@ -1022,6 +1035,12 @@
           "type": "boolean",
           "default": "true",
           "description": "Resume supported AI-agent panes into their native conversation sessions when restoring a Herdr session."
+        },
+        {
+          "key": "session.agent_resume_args",
+          "type": "table of string lists",
+          "default": "{}",
+          "description": "Extra arguments appended to restored agent resume commands, keyed by canonical agent name."
         }
       ]
     },
@@ -1082,6 +1101,18 @@
           "type": "boolean",
           "default": "false",
           "description": "Persist pane screen history to session-history.json."
+        },
+        {
+          "key": "experimental.client_chrome",
+          "type": "boolean",
+          "default": "false",
+          "description": "Draw session chrome in the client from JSON API state and request pane-only frames from the server."
+        },
+        {
+          "key": "experimental.federate",
+          "type": "table of strings",
+          "default": "{}",
+          "description": "Additional servers shown by client-side chrome, keyed by display handle. Values are local API socket paths or SSH destinations. Requires experimental.client_chrome."
         },
         {
           "key": "experimental.reveal_hidden_cursor_for_cjk_ime",
