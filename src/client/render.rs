@@ -640,6 +640,38 @@ mod tests {
     }
 
     #[test]
+    fn animation_compares_equal_at_a_fixed_tick_and_differs_across_ticks() {
+        let spinner_state = |tick| {
+            let mut state = state();
+            let pane = state.workspaces[0].tabs[0].root_pane;
+            let terminal_id = state.workspaces[0].tabs[0].panes[&pane]
+                .attached_terminal_id
+                .clone();
+            let terminal = state
+                .terminals
+                .get_mut(&terminal_id)
+                .expect("spinner terminal");
+            terminal.detected_agent = Some(Agent::Codex);
+            terminal.state = AgentState::Working;
+            state.mode = crate::app::Mode::Navigator;
+            state
+                .navigator
+                .expanded_workspaces
+                .insert(state.workspaces[0].id.clone());
+            state.spinner_tick = tick;
+            state
+        };
+
+        let (_, fixed) = assert_full_frame_contract(|| spinner_state(3), 120, 36);
+        let mut next = spinner_state(11);
+        let next = client_snapshot(&mut next, 120, 36);
+        assert!(
+            !crate::ui::determinism::differing_rows(&fixed, &next).is_empty(),
+            "the working-agent spinner should advance"
+        );
+    }
+
+    #[test]
     #[ignore = "manual Phase 2 transport benchmark"]
     fn benchmark_full_frame_against_pane_only_at_sixteen_panes() {
         // This reproduces the D11 decision gate. Keep it ignored because it is
