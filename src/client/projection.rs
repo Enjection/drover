@@ -1,0 +1,355 @@
+//! Projects one server's API session model into renderable application state.
+
+// Phase 1 lands the projection before Phase 2 switches the production renderer
+// over to it. Retire this allowance with that caller.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crate::api::schema::{AgentStatus, PaneInfo};
+use crate::client::federation::{qualify, split};
+use crate::client::session_model::SessionModel;
+use crate::detect::AgentState;
+use crate::layout::PaneId;
+use crate::terminal::{TerminalId, TerminalState};
+use crate::workspace::{Tab, Workspace, WorktreeSpaceMembership};
+
+/// Collision-safe translation between public per-server pane ids and the
+/// process-local numeric ids consumed by `AppState` and `TileLayout`.
+#[derive(Default)]
+pub struct ProjectionIds {
+    panes: HashMap<String, PaneId>,
+    public_panes: HashMap<PaneId, String>,
+}
+
+impl ProjectionIds {
+    fn pane(&mut self, handle: &str, public_id: &str) -> PaneId {
+        let qualified = qualify(handle, public_id);
+        if let Some(id) = self.panes.get(&qualified) {
+            return *id;
+        }
+        let id = PaneId::alloc();
+        self.panes.insert(qualified.clone(), id);
+        self.public_panes.insert(id, qualified);
+        id
+    }
+
+    pub fn public_pane(&self, pane_id: PaneId) -> Option<(&str, &str)> {
+        self.public_panes
+            .get(&pane_id)
+            .and_then(|qualified| split(qualified))
+    }
+}
+
+/// The state contributed by one server before federation merges all servers.
+pub struct ProjectedSession {
+    pub workspaces: Vec<Workspace>,
+    pub terminals: HashMap<TerminalId, TerminalState>,
+    /// Stable, qualified id. It is resolved to a merged index only after all
+    /// workspaces have been assembled.
+    pub active_workspace_id: Option<String>,
+}
+
+/// Project every structurally valid workspace in one server model.
+pub fn project_session(
+    handle: &str,
+    model: &SessionModel,
+    ids: &mut ProjectionIds,
+) -> ProjectedSession {
+    let mut terminals = HashMap::new();
+    let mut workspaces = Vec::new();
+
+    for workspace_info in model.workspaces() {
+        let mut tabs = Vec::new();
+        for tab_info in model.tabs_of(&workspace_info.workspace_id) {
+            let pane_infos = model.panes_of(&tab_info.tab_id).collect::<Vec<_>>();
+            let Some(first_pane) = pane_infos.first() else {
+                continue;
+            };
+            let focused = pane_infos
+                .iter()
+                .find(|pane| pane.focused)
+                .copied()
+                .unwrap_or(first_pane);
+            let focused_id = ids.pane(handle, &focused.pane_id);
+            let mut panes_and_terminals = Vec::with_capacity(pane_infos.len());
+            for pane_info in pane_infos {
+                let pane_id = ids.pane(handle, &pane_info.pane_id);
+                let terminal_id = TerminalId::projected(qualify(handle, &pane_info.terminal_id));
+                let terminal = projected_terminal(terminal_id.clone(), pane_info);
+                terminals.insert(terminal_id.clone(), terminal);
+                panes_and_terminals.push((
+                    pane_id,
+                    terminal_id,
+                    pane_info.agent_status != AgentStatus::Done,
+                ));
+            }
+            let Some((first_pane, other_panes)) = panes_and_terminals.split_first() else {
+                continue;
+            };
+            let tab = Tab::projected_many(
+                tab_info.number,
+                Some(tab_info.label.clone()),
+                first_pane.clone(),
+                other_panes.to_vec(),
+                focused_id,
+                false,
+            );
+            tabs.push(tab);
+        }
+
+        let active_tab = tabs
+            .iter()
+            .position(|tab| {
+                model
+                    .tabs()
+                    .iter()
+                    .find(|candidate| {
+                        candidate.workspace_id == workspace_info.workspace_id
+                            && candidate.number == tab.number
+                    })
+                    .is_some_and(|candidate| candidate.tab_id == workspace_info.active_tab_id)
+            })
+            .unwrap_or(0);
+        let identity_cwd = workspace_info
+            .cwd
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let Some(mut workspace) = Workspace::projected(
+            qualify(handle, &workspace_info.workspace_id),
+            None,
+            identity_cwd,
+            tabs,
+            active_tab,
+        ) else {
+            continue;
+        };
+        let branch = workspace_info
+            .git
+            .as_ref()
+            .and_then(|git| git.branch.clone());
+        let ahead_behind = workspace_info
+            .git
+            .as_ref()
+            .and_then(|git| Some((git.ahead?, git.behind?)));
+        let worktree = workspace_info
+            .worktree
+            .as_ref()
+            .map(|worktree| WorktreeSpaceMembership {
+                key: worktree.repo_key.clone(),
+                label: worktree.repo_name.clone(),
+                repo_root: PathBuf::from(&worktree.repo_root),
+                checkout_path: PathBuf::from(&worktree.checkout_path),
+                is_linked_worktree: worktree.is_linked_worktree,
+            });
+        workspace.apply_projected_chrome(
+            workspace_info.label.clone(),
+            branch,
+            ahead_behind,
+            worktree,
+            workspace_info.tokens.clone(),
+        );
+        workspaces.push(workspace);
+    }
+
+    let active_workspace_id = model.focused_workspace().and_then(|focused| {
+        let id = qualify(handle, &focused.workspace_id);
+        workspaces
+            .iter()
+            .any(|workspace| workspace.id == id)
+            .then_some(id)
+    });
+    ProjectedSession {
+        workspaces,
+        terminals,
+        active_workspace_id,
+    }
+}
+
+fn projected_terminal(id: TerminalId, pane: &PaneInfo) -> TerminalState {
+    let cwd = pane
+        .foreground_cwd
+        .as_deref()
+        .or(pane.cwd.as_deref())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let mut terminal = TerminalState::new(id, cwd);
+    terminal.manual_label = pane.label.clone();
+    terminal.agent_name = pane.agent.clone();
+    terminal.detected_agent = pane
+        .agent
+        .as_deref()
+        .and_then(crate::detect::parse_agent_label);
+    terminal.state = match pane.agent_status {
+        AgentStatus::Idle | AgentStatus::Done => AgentState::Idle,
+        AgentStatus::Working => AgentState::Working,
+        AgentStatus::Blocked => AgentState::Blocked,
+        AgentStatus::Unknown => AgentState::Unknown,
+    };
+    terminal.terminal_title = pane.terminal_title.clone();
+    terminal.revision = pane.revision;
+    terminal.metadata_tokens.patch(
+        pane.tokens
+            .iter()
+            .map(|(key, value)| (key.clone(), Some(value.clone())))
+            .collect(),
+        None,
+        std::time::Instant::now(),
+    );
+    if pane.title.is_some() || pane.display_agent.is_some() || !pane.state_labels.is_empty() {
+        let _ = terminal.set_agent_metadata(crate::terminal::AgentMetadataReport {
+            source: "client-projection".into(),
+            agent_label: pane.agent.clone(),
+            applies_to_source: None,
+            title: pane.title.clone(),
+            display_agent: pane.display_agent.clone(),
+            state_labels: pane.state_labels.clone(),
+            clear_title: false,
+            clear_display_agent: false,
+            clear_state_labels: false,
+            ttl: None,
+            seq: None,
+        });
+    }
+    terminal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::session_model::SessionModel;
+    use serde_json::json;
+
+    fn model(workspace_id: &str, pane_id: &str, label: &str) -> SessionModel {
+        let workspace = serde_json::from_value(json!({
+            "workspace_id": workspace_id,
+            "number": 1,
+            "label": label,
+            "focused": true,
+            "pane_count": 1,
+            "tab_count": 1,
+            "active_tab_id": format!("{workspace_id}:tab"),
+            "agent_status": "working",
+            "tokens": {"ticket": "HERDR-42"},
+            "git": {"branch": "projection", "ahead": 2, "behind": 1},
+            "cwd": "/repo/projected"
+        }))
+        .expect("workspace fixture");
+        let tab = serde_json::from_value(json!({
+            "tab_id": format!("{workspace_id}:tab"),
+            "workspace_id": workspace_id,
+            "number": 1,
+            "label": "build",
+            "focused": true,
+            "pane_count": 1,
+            "agent_status": "working"
+        }))
+        .expect("tab fixture");
+        let pane = serde_json::from_value(json!({
+            "pane_id": pane_id,
+            "terminal_id": "terminal-1",
+            "workspace_id": workspace_id,
+            "tab_id": format!("{workspace_id}:tab"),
+            "focused": true,
+            "cwd": "/repo/projected",
+            "foreground_cwd": "/repo/projected",
+            "label": "compiler",
+            "agent": "codex",
+            "title": "implementing projection",
+            "terminal_title": "cargo test",
+            "terminal_title_stripped": "cargo test",
+            "display_agent": "Codex",
+            "agent_status": "working",
+            "state_labels": {"working": "coding"},
+            "tokens": {"model": "gpt"},
+            "revision": 9
+        }))
+        .expect("pane fixture");
+        let mut model = SessionModel::new();
+        model.reset_to_snapshot(vec![workspace], vec![tab], vec![pane]);
+        model
+    }
+
+    #[test]
+    fn projects_model_fields_without_a_runtime() {
+        let mut ids = ProjectionIds::default();
+        let projection = project_session("alpha", &model("ws", "1", "projected"), &mut ids);
+
+        assert_eq!(projection.active_workspace_id.as_deref(), Some("alpha/ws"));
+        assert_eq!(projection.workspaces.len(), 1);
+        assert_eq!(projection.workspaces[0].id, "alpha/ws");
+        assert_eq!(
+            projection.workspaces[0].display_name_from_terminals(&projection.terminals),
+            "projected"
+        );
+        assert_eq!(
+            projection.workspaces[0].branch().as_deref(),
+            Some("projection")
+        );
+        assert_eq!(projection.workspaces[0].git_ahead_behind(), Some((2, 1)));
+        assert_eq!(
+            projection.workspaces[0]
+                .metadata_tokens
+                .values()
+                .get("ticket")
+                .map(String::as_str),
+            Some("HERDR-42")
+        );
+        let tab = &projection.workspaces[0].tabs[0];
+        assert_eq!(tab.custom_name.as_deref(), Some("build"));
+        assert_eq!(tab.panes.len(), 1);
+        let terminal = projection
+            .terminals
+            .values()
+            .next()
+            .expect("projected terminal");
+        assert_eq!(terminal.cwd, std::path::PathBuf::from("/repo/projected"));
+        assert_eq!(terminal.manual_label.as_deref(), Some("compiler"));
+        assert_eq!(terminal.terminal_title.as_deref(), Some("cargo test"));
+        assert_eq!(terminal.revision, 9);
+        assert_eq!(
+            terminal.effective_presentation().title.as_deref(),
+            Some("implementing projection")
+        );
+        assert_eq!(
+            terminal.effective_presentation().display_agent.as_deref(),
+            Some("Codex")
+        );
+        assert_eq!(
+            terminal
+                .effective_presentation()
+                .state_labels
+                .get("working")
+                .map(String::as_str),
+            Some("coding")
+        );
+    }
+
+    #[test]
+    fn colliding_server_pane_ids_get_distinct_internal_ids() {
+        let mut ids = ProjectionIds::default();
+        let alpha = project_session("alpha", &model("ws", "1", "alpha"), &mut ids);
+        let beta = project_session("beta", &model("ws", "1", "beta"), &mut ids);
+
+        let alpha_id = alpha.workspaces[0].tabs[0].root_pane;
+        let beta_id = beta.workspaces[0].tabs[0].root_pane;
+        assert_ne!(alpha_id, beta_id);
+        assert_eq!(ids.public_pane(alpha_id), Some(("alpha", "1")));
+        assert_eq!(ids.public_pane(beta_id), Some(("beta", "1")));
+    }
+
+    #[test]
+    fn malformed_tabless_workspaces_are_omitted_instead_of_panicking() {
+        let mut broken = model("ws", "1", "broken");
+        broken.reset_to_snapshot(
+            broken.workspaces().to_vec(),
+            Vec::new(),
+            broken.panes().to_vec(),
+        );
+        let projection = project_session("alpha", &broken, &mut ProjectionIds::default());
+        assert!(projection.workspaces.is_empty());
+        assert_eq!(projection.active_workspace_id, None);
+    }
+}

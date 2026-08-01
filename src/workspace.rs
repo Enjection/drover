@@ -293,6 +293,27 @@ impl Workspace {
         })
     }
 
+    /// Apply server-reported display facts without probing the local machine.
+    pub(crate) fn apply_projected_chrome(
+        &mut self,
+        label: String,
+        branch: Option<String>,
+        ahead_behind: Option<(usize, usize)>,
+        worktree_space: Option<WorktreeSpaceMembership>,
+        tokens: HashMap<String, String>,
+    ) {
+        self.cached_auto_label = label;
+        self.cached_git_branch = branch;
+        self.cached_git_ahead_behind = ahead_behind;
+        self.worktree_space = worktree_space;
+        let patch = tokens
+            .into_iter()
+            .map(|(key, value)| (key, Some(value)))
+            .collect();
+        self.metadata_tokens
+            .patch(patch, None, std::time::Instant::now());
+    }
+
     fn adjust_active_tab_after_removal(&mut self, removed_idx: usize) {
         if self.tabs.is_empty() {
             self.active_tab = 0;

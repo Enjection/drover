@@ -20,6 +20,14 @@ impl TerminalId {
         let counter = NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed);
         Self(format!("term_{micros:x}{counter:x}"))
     }
+
+    /// Reconstruct a client-local identity from a qualified server identity.
+    ///
+    /// The qualification is what prevents two federated servers that both use
+    /// `terminal-1` from aliasing in the merged terminal map.
+    pub(crate) fn projected(qualified_id: String) -> Self {
+        Self(qualified_id)
+    }
 }
 
 impl fmt::Display for TerminalId {

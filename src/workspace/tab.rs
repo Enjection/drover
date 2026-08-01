@@ -58,19 +58,65 @@ impl Tab {
     // Phase 0 lands the constructor before Phase 1 wires the production projection caller.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn projected(number: usize, root_pane: PaneId, terminal_id: TerminalId) -> Self {
+        Self::projected_many(
+            number,
+            None,
+            (root_pane, terminal_id, true),
+            Vec::new(),
+            root_pane,
+            false,
+        )
+    }
+
+    /// Build a PTY-free tab containing every pane reported by a remote model.
+    ///
+    /// `SessionModel` does not yet carry the server's split tree, so this uses
+    /// a deterministic horizontal chain. The missing topology and zoom facts
+    /// are an explicit API-model gap; preserving every pane here prevents the
+    /// chrome projection from silently dropping agent rows in the meantime.
+    pub(crate) fn projected_many(
+        number: usize,
+        custom_name: Option<String>,
+        first_pane: (PaneId, TerminalId, bool),
+        other_panes: Vec<(PaneId, TerminalId, bool)>,
+        focused_pane: PaneId,
+        zoomed: bool,
+    ) -> Self {
+        let root_pane = first_pane.0;
         let (events, _) = mpsc::channel(64);
         let mut panes = HashMap::new();
-        panes.insert(root_pane, PaneState::new(terminal_id));
+        for (pane_id, terminal_id, seen) in std::iter::once(first_pane).chain(other_panes) {
+            let mut pane = PaneState::new(terminal_id);
+            pane.seen = seen;
+            panes.insert(pane_id, pane);
+        }
+        let mut pane_ids = panes.keys().copied().collect::<Vec<_>>();
+        pane_ids.sort_by_key(|pane_id| (pane_id != &root_pane, pane_id.raw()));
+        let root = pane_ids
+            .into_iter()
+            .map(Node::Pane)
+            .reduce(|first, second| Node::Split {
+                direction: Direction::Horizontal,
+                ratio: 0.5,
+                first: Box::new(first),
+                second: Box::new(second),
+            })
+            .unwrap_or(Node::Pane(root_pane));
+        let focus = if panes.contains_key(&focused_pane) {
+            focused_pane
+        } else {
+            root_pane
+        };
         Self {
-            custom_name: None,
+            custom_name,
             color: None,
             number,
             root_pane,
-            layout: TileLayout::from_saved(Node::Pane(root_pane), root_pane),
+            layout: TileLayout::from_saved(root, focus),
             panes,
             #[cfg(test)]
             runtimes: HashMap::new(),
-            zoomed: false,
+            zoomed,
             events,
             render_notify: Arc::new(Notify::new()),
             render_dirty: Arc::new(AtomicBool::new(false)),
