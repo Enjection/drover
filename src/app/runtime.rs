@@ -72,6 +72,9 @@ impl App {
             self.sync_prefix_input_source(previous_mode);
             return changed | deferred_changed;
         }
+        // Socket ingress has already reached its owning server. It deliberately
+        // stays local instead of re-entering the projected client's outbound
+        // per-handle transport seam.
         let response = self.handle_api_request(msg.request);
         if !skip_default_workspace {
             changed |= self.ensure_default_workspace();

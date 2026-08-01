@@ -21,6 +21,18 @@ use crate::events::AppEvent;
 const API_NOTIFICATION_RATE_LIMIT: Duration = Duration::from_secs(1);
 #[cfg(windows)]
 const WINDOWS_POWERSHELL_AGENT_EXIT_RESPAWN_GRACE: Duration = Duration::from_secs(2);
+const LOCAL_API_SERVER_HANDLE: &str = "local";
+
+/// Outbound semantic API requests from a projected client, keyed by server handle.
+pub(crate) trait ApiRequestTransport: Send {
+    fn dispatch(&mut self, handle: &str, request: crate::api::schema::Request) -> String;
+
+    fn dispatch_deferred(
+        &mut self,
+        handle: &str,
+        request: crate::api::schema::Request,
+    ) -> Option<String>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuntimeExitAction {
@@ -48,15 +60,49 @@ impl WorkspaceGitFacts {
 }
 
 impl App {
+    fn unavailable_api_transport_response(id: String, handle: &str) -> String {
+        let response = crate::api::schema::ErrorResponse {
+            id,
+            error: crate::api::schema::ErrorBody {
+                code: "server_transport_unavailable".to_string(),
+                message: format!("no API transport is installed for server handle {handle:?}"),
+            },
+        };
+        serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    // Phase 0 lands the seam before Phase 3 installs the production client transport.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn install_api_request_transport(
+        &mut self,
+        transport: Box<dyn ApiRequestTransport>,
+    ) {
+        self.api_request_transport = Some(transport);
+    }
+
     pub(crate) fn dispatch_api_request(
         &mut self,
         id: &'static str,
         method: crate::api::schema::Method,
     ) -> String {
-        self.handle_api_request(crate::api::schema::Request {
+        self.dispatch_api_request_to(LOCAL_API_SERVER_HANDLE, id, method)
+    }
+
+    pub(crate) fn dispatch_api_request_to(
+        &mut self,
+        handle: &str,
+        id: &'static str,
+        method: crate::api::schema::Method,
+    ) -> String {
+        let request = crate::api::schema::Request {
             id: id.to_string(),
             method,
-        })
+        };
+        match self.api_request_transport.as_mut() {
+            Some(transport) => transport.dispatch(handle, request),
+            None if handle == LOCAL_API_SERVER_HANDLE => self.handle_api_request(request),
+            None => Self::unavailable_api_transport_response(request.id, handle),
+        }
     }
 
     pub(crate) fn dispatch_deferred_api_request(
@@ -64,14 +110,28 @@ impl App {
         id: &'static str,
         method: crate::api::schema::Method,
     ) -> Option<String> {
+        self.dispatch_deferred_api_request_to(LOCAL_API_SERVER_HANDLE, id, method)
+    }
+
+    pub(crate) fn dispatch_deferred_api_request_to(
+        &mut self,
+        handle: &str,
+        id: &'static str,
+        method: crate::api::schema::Method,
+    ) -> Option<String> {
+        let request = crate::api::schema::Request {
+            id: id.to_string(),
+            method,
+        };
+        if let Some(transport) = self.api_request_transport.as_mut() {
+            return transport.dispatch_deferred(handle, request);
+        }
+        if handle != LOCAL_API_SERVER_HANDLE {
+            return Some(Self::unavailable_api_transport_response(request.id, handle));
+        }
+
         let (respond_to, response_rx) = std::sync::mpsc::channel();
-        if !self.handle_deferred_worktree_api_request(
-            crate::api::schema::Request {
-                id: id.to_string(),
-                method,
-            },
-            respond_to,
-        ) {
+        if !self.handle_deferred_worktree_api_request(request, respond_to) {
             return None;
         }
 
@@ -1398,6 +1458,161 @@ pub(super) mod test_support {
 mod tests {
     use super::*;
     use crate::detect::{Agent, AgentState};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug)]
+    struct RecordedDispatch {
+        handle: String,
+        request: crate::api::schema::Request,
+        deferred: bool,
+    }
+
+    struct RecordingApiTransport {
+        calls: Arc<Mutex<Vec<RecordedDispatch>>>,
+    }
+
+    impl ApiRequestTransport for RecordingApiTransport {
+        fn dispatch(&mut self, handle: &str, request: crate::api::schema::Request) -> String {
+            self.calls
+                .lock()
+                .expect("recording transport lock")
+                .push(RecordedDispatch {
+                    handle: handle.to_string(),
+                    request,
+                    deferred: false,
+                });
+            format!("dispatched:{handle}")
+        }
+
+        fn dispatch_deferred(
+            &mut self,
+            handle: &str,
+            request: crate::api::schema::Request,
+        ) -> Option<String> {
+            self.calls
+                .lock()
+                .expect("recording transport lock")
+                .push(RecordedDispatch {
+                    handle: handle.to_string(),
+                    request,
+                    deferred: true,
+                });
+            Some(format!("deferred:{handle}"))
+        }
+    }
+
+    fn empty_app() -> App {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        )
+    }
+
+    #[test]
+    fn default_runtime_dispatch_stays_inside_the_local_app() {
+        let mut app = empty_app();
+
+        let response = app.dispatch_api_request(
+            "local-server-stop",
+            crate::api::schema::Method::ServerStop(crate::api::schema::EmptyParams::default()),
+        );
+
+        let response: crate::api::schema::SuccessResponse =
+            serde_json::from_str(&response).expect("server.stop response");
+        assert_eq!(response.id, "local-server-stop");
+        assert!(app.state.should_quit);
+    }
+
+    #[test]
+    fn both_runtime_dispatch_seams_preserve_the_designated_server_handle() {
+        let mut app = empty_app();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        app.install_api_request_transport(Box::new(RecordingApiTransport {
+            calls: Arc::clone(&calls),
+        }));
+
+        let immediate = app.dispatch_api_request_to(
+            "work",
+            "workspace-focus",
+            crate::api::schema::Method::WorkspaceFocus(crate::api::schema::WorkspaceTarget {
+                workspace_id: "w1".to_string(),
+            }),
+        );
+        let create = app.dispatch_deferred_api_request_to(
+            "box3",
+            "worktree-create",
+            crate::api::schema::Method::WorktreeCreate(
+                crate::api::schema::WorktreeCreateParams::default(),
+            ),
+        );
+        let remove = app.dispatch_deferred_api_request_to(
+            "work",
+            "worktree-remove",
+            crate::api::schema::Method::WorktreeRemove(crate::api::schema::WorktreeRemoveParams {
+                workspace_id: "w2".to_string(),
+                force: false,
+            }),
+        );
+
+        assert_eq!(immediate, "dispatched:work");
+        assert_eq!(create.as_deref(), Some("deferred:box3"));
+        assert_eq!(remove.as_deref(), Some("deferred:work"));
+        let calls = calls.lock().expect("recording transport lock");
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].handle, "work");
+        assert!(!calls[0].deferred);
+        assert!(matches!(
+            calls[0].request.method,
+            crate::api::schema::Method::WorkspaceFocus(_)
+        ));
+        assert_eq!(calls[1].handle, "box3");
+        assert!(calls[1].deferred);
+        assert!(matches!(
+            calls[1].request.method,
+            crate::api::schema::Method::WorktreeCreate(_)
+        ));
+        assert_eq!(calls[2].handle, "work");
+        assert!(calls[2].deferred);
+        assert!(matches!(
+            calls[2].request.method,
+            crate::api::schema::Method::WorktreeRemove(_)
+        ));
+    }
+
+    #[test]
+    fn nonlocal_dispatch_without_a_transport_fails_instead_of_mutating_local_state() {
+        let mut app = empty_app();
+
+        let immediate = app.dispatch_api_request_to(
+            "missing",
+            "remote-stop",
+            crate::api::schema::Method::ServerStop(crate::api::schema::EmptyParams::default()),
+        );
+        let deferred = app
+            .dispatch_deferred_api_request_to(
+                "missing",
+                "remote-remove",
+                crate::api::schema::Method::WorktreeRemove(
+                    crate::api::schema::WorktreeRemoveParams {
+                        workspace_id: "w1".to_string(),
+                        force: false,
+                    },
+                ),
+            )
+            .expect("missing transport should respond immediately");
+
+        for response in [immediate, deferred] {
+            let response: crate::api::schema::ErrorResponse =
+                serde_json::from_str(&response).expect("transport error response");
+            assert_eq!(response.error.code, "server_transport_unavailable");
+            assert!(response.error.message.contains("missing"));
+        }
+        assert!(!app.state.should_quit);
+    }
 
     #[cfg(unix)]
     fn init_repo(path: &std::path::Path) {
