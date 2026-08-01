@@ -43,6 +43,7 @@ pub struct ApiChromeSource {
     /// socket; dropping them would corrupt every event after it. Held here so a
     /// timeout is genuinely a no-op.
     pending: String,
+    last_sequence: u64,
 }
 
 impl ApiChromeSource {
@@ -57,6 +58,7 @@ impl ApiChromeSource {
             socket,
             next_id: 0,
             pending: String::new(),
+            last_sequence: 0,
         };
         source.resnapshot(model)?;
         source.subscribe()?;
@@ -192,15 +194,16 @@ impl ApiChromeSource {
             }
             Ok(_) => {
                 let line = std::mem::take(&mut self.pending);
-                Ok(Some(Self::apply_line(model, &line)?))
+                Ok(Some(self.apply_line(model, &line)?))
             }
             Err(err) if timed_out(&err) => Ok(None),
             Err(err) => Err(err),
         }
     }
 
-    fn apply_line(model: &mut SessionModel, line: &str) -> std::io::Result<bool> {
+    fn apply_line(&mut self, model: &mut SessionModel, line: &str) -> std::io::Result<bool> {
         let value: serde_json::Value = serde_json::from_str(line)?;
+        let sequence = value.get("sequence").and_then(serde_json::Value::as_u64);
 
         // Events arrive unwrapped — `{"event": ..., "data": ...}` — while
         // replies to requests, including the subscription acknowledgement, are
@@ -220,8 +223,26 @@ impl ApiChromeSource {
         let Some(envelope) = envelope else {
             return Ok(false);
         };
+        if let Some(sequence) = sequence {
+            let expected = self.last_sequence.wrapping_add(1);
+            if event_sequence_gap(self.last_sequence, sequence) {
+                tracing::warn!(
+                    expected,
+                    received = sequence,
+                    "chrome event gap; resnapshotting"
+                );
+                self.resnapshot(model)?;
+                self.last_sequence = sequence;
+                return Ok(true);
+            }
+            self.last_sequence = sequence;
+        }
         Ok(model.apply(&envelope) == super::session_model::Applied::Changed)
     }
+}
+
+fn event_sequence_gap(last_sequence: u64, received: u64) -> bool {
+    received != last_sequence.wrapping_add(1)
 }
 
 /// Everything client-drawn chrome needs to stay current.
@@ -291,6 +312,33 @@ fn unexpected(method: &str, got: &crate::api::schema::ResponseResult) -> std::io
 #[cfg(unix)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn injected_event_gap_is_detected_and_recovery_converges() {
+        let mut model = SessionModel::new();
+        let stale = serde_json::from_value(serde_json::json!({
+            "workspace_id": "stale", "number": 1, "label": "stale",
+            "focused": true, "pane_count": 0, "tab_count": 0,
+            "active_tab_id": "stale:tab", "agent_status": "unknown"
+        }))
+        .expect("stale workspace");
+        model.reset_to_snapshot(vec![stale], Vec::new(), Vec::new());
+
+        assert!(event_sequence_gap(1, 3), "sequence 2 was dropped");
+        let authoritative = serde_json::from_value(serde_json::json!({
+            "workspace_id": "fresh", "number": 1, "label": "fresh",
+            "focused": true, "pane_count": 0, "tab_count": 0,
+            "active_tab_id": "fresh:tab", "agent_status": "unknown"
+        }))
+        .expect("authoritative workspace");
+        model.reset_to_snapshot(vec![authoritative], Vec::new(), Vec::new());
+
+        assert!(model.workspace("stale").is_none());
+        assert_eq!(
+            model.workspace("fresh").map(|ws| ws.label.as_str()),
+            Some("fresh")
+        );
+    }
 
     /// Exercises the whole chain against a real herdr: snapshot, subscribe,
     /// apply. The pieces are unit-tested elsewhere; what this catches is the

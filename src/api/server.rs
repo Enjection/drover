@@ -681,13 +681,18 @@ fn stream_subscriptions(
         return Err(err);
     }
 
+    let mut delivery_sequence = 0u64;
     loop {
         if should_stop_connection(&mut stream, running)? {
             return Ok(());
         }
 
         for subscription in &mut subscriptions {
-            if let Some(event) = subscription.poll(api_tx, event_hub) {
+            if let Some(mut event) = subscription.poll(api_tx, event_hub) {
+                delivery_sequence = delivery_sequence.wrapping_add(1);
+                if let serde_json::Value::Object(fields) = &mut event {
+                    fields.insert("sequence".into(), delivery_sequence.into());
+                }
                 if let Err(err) = write_json_line(&mut stream, &event) {
                     if is_connection_closed_error(&err) {
                         return Ok(());
