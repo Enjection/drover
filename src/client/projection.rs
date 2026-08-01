@@ -127,9 +127,14 @@ pub fn project_session(
             let Some((first_pane, other_panes)) = panes_and_terminals.split_first() else {
                 continue;
             };
+            // The API exposes the effective label but not whether it was
+            // user-set. Preserve the ordinary auto-number case; Phase 5 adds
+            // the provenance needed for a user explicitly naming a tab "1".
+            let custom_name =
+                (tab_info.label != tab_info.number.to_string()).then(|| tab_info.label.clone());
             let tab = Tab::projected_many(
                 tab_info.number,
-                Some(tab_info.label.clone()),
+                custom_name,
                 first_pane.clone(),
                 other_panes.to_vec(),
                 focused_id,

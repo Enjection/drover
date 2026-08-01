@@ -5,7 +5,6 @@ use ratatui::{
     Frame,
 };
 
-#[cfg(test)]
 pub(crate) mod determinism;
 mod dialogs;
 mod keybind_help;

@@ -15,7 +15,26 @@
 //! What *is* needed is knowing which fields vary, because those are exactly the
 //! allowlist criterion 10 asks for.
 
+// Phase 1 deliberately compiles this gate in production before Phase 2 makes
+// the client-render comparison its first production caller.
+#![allow(dead_code)]
+
 use crate::app::AppState;
+use crate::terminal::TerminalRuntimeRegistry;
+use ratatui::style::{Color, Modifier};
+
+/// One cell's complete semantic render identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticCell {
+    pub symbol: String,
+    pub fg: Color,
+    pub bg: Color,
+    pub modifiers: Modifier,
+}
+
+/// A fixed-size frame. Rows retain trailing blank cells so width and height
+/// mismatches cannot be hidden by text normalisation.
+pub type SemanticFrame = Vec<Vec<SemanticCell>>;
 
 /// State that changes on its own between otherwise identical frames.
 ///
@@ -33,39 +52,69 @@ pub fn pin(state: &mut AppState, values: TimeVarying) {
     state.spinner_tick = values.spinner_tick;
 }
 
-/// Renders to a fixed-size buffer and returns it as text rows.
+/// Renders with an empty runtime registry.
 ///
 /// Computes layout first. `render` only draws — it reads geometry that
 /// `compute_view` produced — so rendering a state that has never been laid out
 /// yields a blank frame. A baseline built that way would compare empty buffers
 /// and pass no matter what changed, which is how this was found.
-pub fn snapshot(state: &mut AppState, width: u16, height: u16) -> Vec<String> {
-    let terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
+pub fn snapshot(state: &mut AppState, width: u16, height: u16) -> SemanticFrame {
+    let terminal_runtimes = TerminalRuntimeRegistry::new();
+    snapshot_with_runtimes(state, &terminal_runtimes, width, height)
+}
+
+/// Renders to a fixed-size semantic buffer with the supplied server runtimes.
+pub fn snapshot_with_runtimes(
+    state: &mut AppState,
+    terminal_runtimes: &TerminalRuntimeRegistry,
+    width: u16,
+    height: u16,
+) -> SemanticFrame {
     super::compute_view_without_resizing_panes(
         state,
-        &terminal_runtimes,
+        terminal_runtimes,
         ratatui::layout::Rect::new(0, 0, width, height),
     );
 
     let backend = ratatui::backend::TestBackend::new(width, height);
-    let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
-    terminal
-        .draw(|frame| super::render(state, frame))
-        .expect("render");
+    let mut terminal = infallible(ratatui::Terminal::new(backend));
+    infallible(
+        terminal.draw(|frame| super::render_with_runtime_registry(state, terminal_runtimes, frame)),
+    );
     let buffer = terminal.backend().buffer();
     (0..height)
         .map(|y| {
             (0..width)
-                .map(|x| buffer[(x, y)].symbol())
-                .collect::<String>()
-                .trim_end()
-                .to_string()
+                .map(|x| {
+                    let cell = &buffer[(x, y)];
+                    SemanticCell {
+                        symbol: cell.symbol().to_string(),
+                        fg: cell.fg,
+                        bg: cell.bg,
+                        modifiers: cell.modifier,
+                    }
+                })
+                .collect()
         })
         .collect()
 }
 
+fn infallible<T>(result: Result<T, std::convert::Infallible>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(never) => match never {},
+    }
+}
+
 /// Row indices where two snapshots differ.
-pub fn differing_rows(left: &[String], right: &[String]) -> Vec<usize> {
+pub fn differing_rows(left: &SemanticFrame, right: &SemanticFrame) -> Vec<usize> {
+    assert_eq!(
+        left.len(),
+        right.len(),
+        "snapshot heights differ: left={}, right={}",
+        left.len(),
+        right.len()
+    );
     left.iter()
         .zip(right)
         .enumerate()
@@ -108,7 +157,11 @@ mod tests {
         let frame = snapshot(&mut state, 100, 30);
 
         assert!(
-            frame.iter().any(|row| row.contains("projected")),
+            frame.iter().any(|row| row
+                .iter()
+                .map(|cell| cell.symbol.as_str())
+                .collect::<String>()
+                .contains("projected")),
             "a PTY-free projected workspace should be visible in the rendered chrome"
         );
     }
@@ -194,5 +247,109 @@ mod tests {
         let mut state = session();
         let rows = snapshot(&mut state, 80, 24);
         assert_eq!(rows.len(), 24);
+        assert!(rows.iter().all(|row| row.len() == 80));
+    }
+
+    #[test]
+    #[should_panic(expected = "snapshot heights differ")]
+    fn differing_rows_rejects_height_mismatches() {
+        let mut state = session();
+        let short = snapshot(&mut state, 80, 23);
+        let tall = snapshot(&mut state, 80, 24);
+        differing_rows(&short, &tall);
+    }
+
+    #[test]
+    fn semantic_snapshot_captures_cell_styles() {
+        let mut state = session();
+        let frame = snapshot(&mut state, 100, 30);
+        assert!(frame.iter().flatten().any(|cell| {
+            cell.fg != Color::Reset
+                || cell.bg != Color::Reset
+                || cell.modifiers != Modifier::empty()
+        }));
+    }
+
+    #[test]
+    fn empty_registry_wrapper_matches_explicit_empty_registry() {
+        let mut wrapped_state = session();
+        let mut explicit_state = session();
+        let wrapped = snapshot(&mut wrapped_state, 100, 30);
+        let explicit = snapshot_with_runtimes(
+            &mut explicit_state,
+            &TerminalRuntimeRegistry::new(),
+            100,
+            30,
+        );
+        assert_eq!(wrapped, explicit);
+    }
+
+    #[test]
+    fn projected_and_server_chrome_match_outside_terminal_at_three_sizes() {
+        use crate::client::projection::{merge_sessions, project_session, ProjectionIds};
+        use crate::client::session_model::SessionModel;
+        use serde_json::json;
+
+        let workspace_info = serde_json::from_value(json!({
+            "workspace_id": "ws", "number": 1, "label": "alpha", "focused": true,
+            "pane_count": 1, "tab_count": 1, "active_tab_id": "ws:tab",
+            "agent_status": "unknown", "cwd": "/projected"
+        }))
+        .expect("workspace fixture");
+        let tab_info = serde_json::from_value(json!({
+            "tab_id": "ws:tab", "workspace_id": "ws", "number": 1, "label": "1",
+            "focused": true, "pane_count": 1, "agent_status": "unknown"
+        }))
+        .expect("tab fixture");
+        let pane_info = serde_json::from_value(json!({
+            "pane_id": "1", "terminal_id": "terminal-1", "workspace_id": "ws",
+            "tab_id": "ws:tab", "focused": true, "cwd": "/projected",
+            "agent_status": "unknown", "revision": 0
+        }))
+        .expect("pane fixture");
+        let mut model = SessionModel::new();
+        model.reset_to_snapshot(vec![workspace_info], vec![tab_info], vec![pane_info]);
+
+        for (width, height) in [(80, 24), (120, 36), (200, 55)] {
+            let server_pane = PaneId::alloc();
+            let server_tab = Tab::projected(1, server_pane, TerminalId::alloc());
+            let mut server_workspace =
+                Workspace::projected("ws".into(), None, "/projected".into(), vec![server_tab], 0)
+                    .expect("server workspace fixture");
+            server_workspace.apply_projected_chrome(
+                "alpha".into(),
+                None,
+                None,
+                None,
+                std::collections::HashMap::new(),
+            );
+            let mut server = AppState::projected();
+            server.workspaces.push(server_workspace);
+            server.active = Some(0);
+
+            let projected = project_session("local", &model, &mut ProjectionIds::default());
+            let mut client = merge_sessions(vec![("local".into(), projected)], "local").merged;
+            let server_frame =
+                snapshot_with_runtimes(&mut server, &TerminalRuntimeRegistry::new(), width, height);
+            let client_frame =
+                snapshot_with_runtimes(&mut client, &TerminalRuntimeRegistry::new(), width, height);
+            assert_eq!(server.view.terminal_area, client.view.terminal_area);
+            let terminal = server.view.terminal_area;
+            for y in 0..height {
+                for x in 0..width {
+                    let inside_terminal = x >= terminal.x
+                        && x < terminal.x.saturating_add(terminal.width)
+                        && y >= terminal.y
+                        && y < terminal.y.saturating_add(terminal.height);
+                    if !inside_terminal {
+                        assert_eq!(
+                            server_frame[usize::from(y)][usize::from(x)],
+                            client_frame[usize::from(y)][usize::from(x)],
+                            "chrome differs at ({x},{y}) for {width}x{height}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
