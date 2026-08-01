@@ -130,14 +130,9 @@ pub fn project_session(
             let Some((first_pane, other_panes)) = panes_and_terminals.split_first() else {
                 continue;
             };
-            // The API exposes the effective label but not whether it was
-            // user-set. Preserve the ordinary auto-number case; Phase 5 adds
-            // the provenance needed for a user explicitly naming a tab "1".
-            let custom_name =
-                (tab_info.label != tab_info.number.to_string()).then(|| tab_info.label.clone());
             let tab = Tab::projected_many(
                 tab_info.number,
-                custom_name,
+                tab_info.custom_name.clone(),
                 first_pane.clone(),
                 other_panes.to_vec(),
                 focused_id,
@@ -166,7 +161,7 @@ pub fn project_session(
             .unwrap_or_else(|| PathBuf::from("/"));
         let Some(mut workspace) = Workspace::projected(
             qualify(handle, &workspace_info.workspace_id),
-            None,
+            workspace_info.custom_name.clone(),
             identity_cwd,
             tabs,
             active_tab,
@@ -317,6 +312,7 @@ mod tests {
             "workspace_id": workspace_id,
             "number": 1,
             "label": label,
+            "custom_name": label,
             "focused": true,
             "pane_count": 1,
             "tab_count": 1,
@@ -332,6 +328,7 @@ mod tests {
             "workspace_id": workspace_id,
             "number": 1,
             "label": "build",
+            "custom_name": "build",
             "focused": true,
             "pane_count": 1,
             "agent_status": "working"
@@ -374,6 +371,10 @@ mod tests {
         );
         assert_eq!(projection.workspaces.len(), 1);
         assert_eq!(projection.workspaces[0].id, "alpha/ws");
+        assert_eq!(
+            projection.workspaces[0].custom_name.as_deref(),
+            Some("projected")
+        );
         assert_eq!(
             projection.workspaces[0].display_name_from_terminals(&projection.terminals),
             "projected"
@@ -419,6 +420,27 @@ mod tests {
                 .get("working")
                 .map(String::as_str),
             Some("coding")
+        );
+    }
+
+    #[test]
+    fn projection_preserves_rename_provenance_including_numeric_tab_names() {
+        let mut source = model("ws", "1", "automatic");
+        let mut workspace = source.workspaces()[0].clone();
+        workspace.label = "automatic".into();
+        workspace.custom_name = None;
+        let mut tab = source.tabs()[0].clone();
+        tab.label = "1".into();
+        tab.custom_name = Some("1".into());
+        let pane = source.panes().first().expect("pane").clone();
+        source.reset_to_snapshot(vec![workspace], vec![tab], vec![pane]);
+
+        let mut ids = ProjectionIds::default();
+        let projection = project_session("alpha", &source, &mut ids);
+        assert_eq!(projection.workspaces[0].custom_name, None);
+        assert_eq!(
+            projection.workspaces[0].tabs[0].custom_name.as_deref(),
+            Some("1")
         );
     }
 

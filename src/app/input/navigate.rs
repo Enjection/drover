@@ -2008,7 +2008,7 @@ mod tests {
     }
 
     #[test]
-    fn rename_workspace_prefills_live_terminal_cwd_label() {
+    fn rename_workspace_leaves_an_automatic_name_empty() {
         let mut state = state_with_workspaces(&["stale"]);
         let root = state.workspaces[0].tabs[0].root_pane;
         let terminal_id = state.workspaces[0].panes[&root]
@@ -2028,7 +2028,7 @@ mod tests {
         );
 
         assert_eq!(state.mode, Mode::RenameWorkspace);
-        assert_eq!(state.name_input, "__herdr_projects__");
+        assert_eq!(state.name_input, "");
         assert_eq!(state.workspaces[0].display_name(), "__herdr_original__");
     }
 

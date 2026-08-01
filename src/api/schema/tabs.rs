@@ -45,6 +45,9 @@ pub struct TabInfo {
     pub workspace_id: String,
     pub number: usize,
     pub label: String,
+    /// User-supplied name, distinct from the effective numeric label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<String>,
     pub focused: bool,
     pub pane_count: usize,
     pub agent_status: AgentStatus,

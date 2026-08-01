@@ -369,14 +369,16 @@ fn keybind_help_text_char(key: TerminalKey) -> Option<char> {
 
 pub(super) fn open_rename_workspace(
     state: &mut AppState,
-    terminal_runtimes: &crate::terminal::TerminalRuntimeRegistry,
+    _terminal_runtimes: &crate::terminal::TerminalRuntimeRegistry,
     ws_idx: usize,
 ) {
     state.pending_workspace_create_cwd = None;
     state.selected = ws_idx;
     state.rename_pane_target = None;
-    state.name_input =
-        state.workspaces[ws_idx].display_name_from(&state.terminals, terminal_runtimes);
+    state.name_input = state.workspaces[ws_idx]
+        .custom_name
+        .clone()
+        .unwrap_or_default();
     state.name_input_replace_on_type = false;
     state.mode = Mode::RenameWorkspace;
 }
@@ -398,8 +400,12 @@ pub(super) fn open_rename_active_tab(state: &mut AppState, replace_on_type: bool
     state.pending_workspace_create_cwd = None;
     state.rename_pane_target = None;
     if let Some(ws) = state.active.and_then(|i| state.workspaces.get(i)) {
-        if let Some(name) = ws.active_tab_display_name() {
-            state.name_input = name;
+        if let Some(tab) = ws.tabs.get(ws.active_tab) {
+            state.name_input = if replace_on_type {
+                ws.active_tab_display_name().unwrap_or_default()
+            } else {
+                tab.custom_name.clone().unwrap_or_default()
+            };
             state.name_input_replace_on_type = replace_on_type;
             state.mode = Mode::RenameTab;
         }
@@ -2125,6 +2131,18 @@ mod tests {
         assert_eq!(state.mode, Mode::RenameTab);
         assert_eq!(state.name_input, "2");
         assert!(state.name_input_replace_on_type);
+    }
+
+    #[test]
+    fn existing_tab_rename_uses_only_explicit_name_provenance() {
+        let mut state = state_with_workspaces(&["test"]);
+
+        open_rename_active_tab(&mut state, false);
+        assert_eq!(state.name_input, "");
+
+        state.workspaces[0].tabs[0].set_custom_name("1".into());
+        open_rename_active_tab(&mut state, false);
+        assert_eq!(state.name_input, "1");
     }
 
     #[test]
