@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use crate::app::ApiRequestTransport;
+use crate::client::per_server::TargetedRequest;
 
 const LOCAL_HANDLE: &str = "local";
 
@@ -60,12 +61,12 @@ impl ClientApiTransport {
         let request_id = request.id.clone();
         match self
             .resolve(requested_handle, request)
-            .and_then(|(handle, request)| {
+            .and_then(|targeted| {
                 let socket = self
                     .peers
-                    .get(&handle)
-                    .ok_or_else(|| format!("unknown server handle {handle:?}"))?;
-                call(socket, &request).map_err(|err| err.to_string())
+                    .get(&targeted.handle)
+                    .ok_or_else(|| format!("unknown server handle {:?}", targeted.handle))?;
+                call(socket, &targeted.request).map_err(|err| err.to_string())
             }) {
             Ok(response) => response,
             Err(message) => error_response(request_id, message),
@@ -76,7 +77,7 @@ impl ClientApiTransport {
         &self,
         requested_handle: &str,
         request: crate::api::schema::Request,
-    ) -> Result<(String, crate::api::schema::Request), String> {
+    ) -> Result<TargetedRequest<crate::api::schema::Request>, String> {
         let mut value = serde_json::to_value(&request).map_err(|err| err.to_string())?;
         let qualified = qualified_handle(&value, &self.peers);
         let handle = if requested_handle != LOCAL_HANDLE {
@@ -86,7 +87,7 @@ impl ClientApiTransport {
         };
         strip_qualified_ids(&mut value, &handle);
         let request = serde_json::from_value(value).map_err(|err| err.to_string())?;
-        Ok((handle, request))
+        Ok(TargetedRequest::new(handle, request))
     }
 }
 

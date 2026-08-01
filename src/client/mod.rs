@@ -29,6 +29,7 @@ mod input;
 pub(crate) mod input_routing;
 pub(crate) mod mode_ownership;
 pub(crate) mod mode_router;
+pub(crate) mod per_server;
 pub(crate) mod projection;
 pub(crate) mod render;
 pub(crate) mod session_model;

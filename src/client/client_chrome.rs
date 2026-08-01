@@ -29,7 +29,6 @@
 #![allow(dead_code)]
 
 use ratatui::layout::Rect;
-use std::collections::HashMap;
 
 use super::api_chrome::ApiChromeSource;
 use super::compositor::{compose, ComposedCursor};
@@ -68,7 +67,7 @@ pub struct ClientChrome {
     input_app: Option<Box<crate::app::App>>,
     api_route: Option<super::api_transport::ClientApiRoute>,
     focused_handle: String,
-    server_diagnostics: HashMap<String, String>,
+    server_diagnostics: super::per_server::ServerScoped<String>,
     terminal: (u16, u16),
 }
 
@@ -141,7 +140,7 @@ impl ClientChrome {
             input_app: None,
             api_route: None,
             focused_handle,
-            server_diagnostics: HashMap::new(),
+            server_diagnostics: crate::client::per_server::ServerScoped::default(),
             terminal,
         };
         chrome.rebuild_projection();
@@ -312,7 +311,7 @@ impl ClientChrome {
     fn sync_server_diagnostics(&mut self) {
         for server in self.federation.servers_mut() {
             server.modal_attention = server.handle != self.focused_handle
-                && self.server_diagnostics.contains_key(&server.handle);
+                && self.server_diagnostics.contains(&server.handle);
         }
         let focused = self.server_diagnostics.get(&self.focused_handle).cloned();
         self.state_mut().config_diagnostic = focused;
@@ -483,7 +482,7 @@ mod tests {
             input_app: None,
             api_route: None,
             focused_handle: String::new(),
-            server_diagnostics: HashMap::new(),
+            server_diagnostics: crate::client::per_server::ServerScoped::default(),
             terminal,
         };
         chrome.compute_view();
