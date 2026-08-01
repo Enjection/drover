@@ -67,22 +67,13 @@ pub fn forward_api_socket(destination: &str, session: Option<&str>) -> Result<Pa
     }
 
     let child = Command::new("ssh")
-        .arg("-N")
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg(format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"))
-        .arg("-o")
-        .arg("ExitOnForwardFailure=yes")
-        .arg("-L")
-        .arg(format!("{}:{remote_socket}", local_socket.display()))
-        .arg("-L")
-        .arg(format!(
-            "{}:{}",
-            local_client_socket.display(),
-            remote_client_socket.display()
+        .args(forward_args(
+            destination,
+            &local_socket,
+            &remote_socket,
+            &local_client_socket,
+            &remote_client_socket,
         ))
-        .arg(destination)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -110,6 +101,38 @@ pub fn forward_api_socket(destination: &str, session: Option<&str>) -> Result<Pa
         "ssh API and client forwards to {destination} did not appear within {}s",
         FORWARD_TIMEOUT.as_secs()
     ))
+}
+
+/// The argument list for the tunnel, kept separate so it can be asserted on.
+fn forward_args(
+    destination: &str,
+    local_socket: &std::path::Path,
+    remote_socket: &str,
+    local_client_socket: &std::path::Path,
+    remote_client_socket: &std::path::Path,
+) -> Vec<String> {
+    vec![
+        "-N".to_owned(),
+        // Frames are grids of cells and mostly repetition, and consecutive
+        // frames are nearly identical, so the stream compresses far better
+        // than its size suggests.
+        "-C".to_owned(),
+        "-o".to_owned(),
+        "BatchMode=yes".to_owned(),
+        "-o".to_owned(),
+        format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"),
+        "-o".to_owned(),
+        "ExitOnForwardFailure=yes".to_owned(),
+        "-L".to_owned(),
+        format!("{}:{remote_socket}", local_socket.display()),
+        "-L".to_owned(),
+        format!(
+            "{}:{}",
+            local_client_socket.display(),
+            remote_client_socket.display()
+        ),
+        destination.to_owned(),
+    ]
 }
 
 /// Explains why listing sessions on a remote failed.
@@ -220,6 +243,50 @@ pub fn shutdown_forwards() {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    /// The tunnel carries pane frames, which are grids of cells and mostly
+    /// repetition. Uncompressed they cost tens of kilobytes per redraw, which
+    /// is the difference between a federated pane feeling local and feeling
+    /// like a slideshow. ssh will do the compressing for free.
+    #[test]
+    fn the_forward_asks_ssh_to_compress() {
+        let args = super::forward_args(
+            "root@example",
+            Path::new("/tmp/api.sock"),
+            "/remote/api.sock",
+            Path::new("/tmp/client.sock"),
+            Path::new("/remote/client.sock"),
+        );
+        assert!(
+            args.iter().any(|arg| arg == "-C"),
+            "the forward must compress: {args:?}"
+        );
+    }
+
+    /// Compression must not cost the forward anything it already had.
+    #[test]
+    fn the_forward_keeps_both_tunnels_and_its_guards() {
+        let args = super::forward_args(
+            "root@example",
+            Path::new("/tmp/api.sock"),
+            "/remote/api.sock",
+            Path::new("/tmp/client.sock"),
+            Path::new("/remote/client.sock"),
+        );
+        assert_eq!(
+            args.iter().filter(|arg| *arg == "-L").count(),
+            2,
+            "both the API and client sockets are forwarded: {args:?}"
+        );
+        assert!(args.iter().any(|arg| arg == "ExitOnForwardFailure=yes"));
+        assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("root@example"),
+            "the destination stays last: {args:?}"
+        );
+    }
 
     /// A host that cannot be reached must not be reported as a missing install.
     ///
