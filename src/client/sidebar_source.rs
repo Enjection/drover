@@ -16,8 +16,6 @@
 //! order. `WorkspaceInfo.cwd` now reports it directly, so the approximation is
 //! gone.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
 use crate::api::schema::AgentStatus;

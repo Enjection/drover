@@ -4,8 +4,6 @@
 //! to projected render state. Keeping it executable prevents a newly added
 //! config assignment from silently inheriting the wrong machine's value.
 
-#![allow(dead_code)]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ownership {
     Client,

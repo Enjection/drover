@@ -32,8 +32,6 @@
 //! and change status, and a fold that was stored positionally would attach
 //! itself to whatever slid into the slot.
 
-#![allow(dead_code)]
-
 use std::collections::BTreeSet;
 
 use super::federation::{FederatedModel, ServerHealth, ServerOrigin};
@@ -139,6 +137,7 @@ impl TreeRow {
         }
     }
 
+    #[cfg(test)]
     pub fn depth(&self) -> u8 {
         match self {
             TreeRow::Server { .. } => 0,
@@ -147,6 +146,7 @@ impl TreeRow {
     }
 
     /// The fold this row toggles, or `None` when it is a leaf.
+    #[cfg(test)]
     pub fn fold_key(&self) -> Option<FoldKey> {
         match self {
             TreeRow::Server { handle, .. } => Some(FoldKey::server(handle)),
@@ -175,6 +175,7 @@ impl TreeState {
     }
 
     /// Folds or unfolds, returning the new state.
+    #[cfg(test)]
     pub fn toggle_fold(&mut self, key: FoldKey) -> bool {
         if self.folded.remove(&key) {
             false
@@ -184,12 +185,9 @@ impl TreeState {
         }
     }
 
+    #[cfg(test)]
     pub fn fold(&mut self, key: FoldKey) {
         self.folded.insert(key);
-    }
-
-    pub fn unfold(&mut self, key: &FoldKey) {
-        self.folded.remove(key);
     }
 
     pub fn selected(&self) -> Option<&RowKey> {
@@ -200,6 +198,7 @@ impl TreeState {
         self.selected = Some(key);
     }
 
+    #[cfg(test)]
     pub fn scroll_offset(&self) -> usize {
         self.scroll_offset
     }
@@ -215,14 +214,17 @@ impl TreeState {
     /// Folded-away rows are not skipped over so much as absent: they are not in
     /// `rows` at all, so a fold makes navigation shorter rather than making it
     /// pass through things the user cannot see.
+    #[cfg(test)]
     pub fn select_next(&mut self, rows: &[TreeRow]) -> bool {
         self.step(rows, 1)
     }
 
+    #[cfg(test)]
     pub fn select_previous(&mut self, rows: &[TreeRow]) -> bool {
         self.step(rows, -1)
     }
 
+    #[cfg(test)]
     fn step(&mut self, rows: &[TreeRow], delta: isize) -> bool {
         if rows.is_empty() {
             return false;
@@ -260,6 +262,7 @@ impl TreeState {
     }
 
     /// Keeps the selection inside a viewport of `viewport_rows`.
+    #[cfg(test)]
     pub fn ensure_visible(&mut self, rows: &[TreeRow], viewport_rows: usize) {
         let (Some(selected), true) = (self.selected_index(rows), viewport_rows > 0) else {
             self.scroll_offset = 0;
@@ -434,6 +437,7 @@ pub fn tree_rows(model: &FederatedModel, state: &TreeState) -> Vec<TreeRow> {
 /// `heights` is how many lines each row occupies, in row order — a workspace
 /// renders one line per configured token row, so rows are not uniformly tall.
 /// A click past the last row selects nothing: empty space is not a row.
+#[cfg(test)]
 pub fn hit_test(heights: &[usize], scroll_offset: usize, y_offset: usize) -> Option<usize> {
     let mut consumed = 0usize;
     for (index, height) in heights.iter().enumerate().skip(scroll_offset) {

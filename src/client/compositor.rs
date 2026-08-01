@@ -8,8 +8,6 @@
 //! way round. A pane is the thing whose exact cells matter — it is somebody's
 //! editor — so it must not be clipped by chrome that happens to overlap.
 
-#![allow(dead_code)]
-
 use ratatui::layout::Rect;
 
 use crate::protocol::{CursorState, FrameData};
@@ -20,6 +18,7 @@ pub enum ComposedCursor {
     /// The pane owns it; coordinates are pane-local and get translated.
     Pane(CursorState),
     /// The client's chrome owns it; coordinates are already absolute.
+    #[cfg(test)]
     Chrome(CursorState),
     None,
 }
@@ -71,6 +70,7 @@ pub fn compose(
             y: pane_area.y.saturating_add(cursor.y),
             ..cursor
         }),
+        #[cfg(test)]
         ComposedCursor::Chrome(cursor) => Some(cursor),
         ComposedCursor::None => None,
     };

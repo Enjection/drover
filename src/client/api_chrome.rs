@@ -11,8 +11,6 @@
 //! [`resnapshot`](ApiChromeSource::resnapshot) is cheap and callers who suspect
 //! a gap should take one. See the plan's open question 6.
 
-#![allow(dead_code)]
-
 use std::io::{BufRead, BufReader, Write};
 use std::time::Duration;
 

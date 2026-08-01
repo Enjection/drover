@@ -22,10 +22,6 @@
 // landed with its tests ahead of the drawing half so the two can be reviewed
 // separately, and so the event-application rules are pinned before any layout
 // code depends on them. Remove this allow once a renderer consumes it.
-#![allow(dead_code)]
-
-use std::collections::HashMap;
-
 use crate::api::schema::{EventData, EventEnvelope, PaneInfo, TabInfo, WorkspaceInfo};
 
 /// What applying an event did to the model.
@@ -87,10 +83,12 @@ impl SessionModel {
         &self.tabs
     }
 
+    #[cfg(test)]
     pub fn panes(&self) -> &[PaneInfo] {
         &self.panes
     }
 
+    #[cfg(test)]
     pub fn workspace(&self, workspace_id: &str) -> Option<&WorkspaceInfo> {
         self.workspaces
             .iter()
@@ -517,10 +515,6 @@ impl SessionModel {
         }
     }
 }
-
-/// Convenience for consumers that keep several servers side by side: the model
-/// itself is per-server, and federation namespaces them by handle.
-pub type SessionModels = HashMap<String, SessionModel>;
 
 #[cfg(test)]
 mod tests {

@@ -15,8 +15,6 @@
 //! changing where a cursor sits is a visible behaviour change and this should
 //! not smuggle one in.
 
-#![allow(dead_code)]
-
 /// What one server says about one pane's cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaneCursor {

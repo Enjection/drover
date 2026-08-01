@@ -93,6 +93,7 @@ impl ServerOrigin {
     /// rather than truncating — which would cut the host, the one part that
     /// says *which machine* — the label gives up whole pieces in order of how
     /// little they identify: the scheme first, then the user, leaving the host.
+    #[cfg(test)]
     pub fn location_labels(&self) -> Vec<String> {
         match &self.location {
             ServerLocation::Local => vec!["local".to_string()],
@@ -117,6 +118,7 @@ impl ServerOrigin {
     }
 
     /// Every way to describe this origin, longest first.
+    #[cfg(test)]
     pub fn labels(&self, handle: &str) -> Vec<String> {
         let named = match self.session.as_deref() {
             Some(session) if session != handle => Some(session.to_string()),
@@ -203,6 +205,7 @@ impl FederatedModel {
         &mut self.servers
     }
 
+    #[cfg(test)]
     pub fn server(&self, handle: &str) -> Option<&FederatedServer> {
         self.servers.iter().find(|server| server.handle == handle)
     }

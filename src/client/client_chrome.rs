@@ -26,8 +26,6 @@
 //! selection move currently does, and at 80ms RTT that is 80ms to move a cursor
 //! one row.
 
-#![allow(dead_code)]
-
 use ratatui::layout::Rect;
 
 use super::api_chrome::ApiChromeSource;
@@ -35,7 +33,9 @@ use super::compositor::{compose, ComposedCursor};
 pub use super::federation::ServerOrigin;
 use super::federation::{FederatedModel, ServerHealth};
 use super::projection::{merge_sessions_with_state, project_session, ProjectionIds};
-use super::tree::{tree_rows, TreeRow, TreeState};
+#[cfg(test)]
+use super::tree::TreeRow;
+use super::tree::{tree_rows, TreeState};
 use crate::protocol::FrameData;
 
 /// One server the sidebar is showing.
@@ -216,6 +216,13 @@ impl ClientChrome {
         self.input_router.route(mode, selected.as_deref(), data)
     }
 
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "Windows input dispatch queries the destination directly"
+        )
+    )]
     pub(crate) fn input_destination(&mut self) -> super::input_routing::InputDestination {
         let mode = self.state().mode;
         let selected = self.selected_server_handle().map(str::to_owned);
@@ -326,12 +333,9 @@ impl ClientChrome {
         super::federation::split(&workspace.id).map(|(handle, _)| handle)
     }
 
+    #[cfg(test)]
     pub fn rows(&self) -> Vec<TreeRow> {
         tree_rows(&self.federation, &self.tree)
-    }
-
-    pub fn tree_mut(&mut self) -> &mut TreeState {
-        &mut self.tree
     }
 
     /// Applies whatever every server has reported since the last call.
@@ -435,10 +439,6 @@ impl ClientChrome {
             &crate::terminal::TerminalRuntimeRegistry::new(),
             area,
         );
-    }
-
-    pub fn row_count(&self) -> usize {
-        tree_rows(&self.federation, &self.tree).len()
     }
 }
 

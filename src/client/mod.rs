@@ -17,8 +17,11 @@ pub(crate) mod api_transport;
 pub(crate) mod arbitration;
 pub(crate) mod client_chrome;
 pub(crate) mod compositor;
+#[cfg(test)]
 pub(crate) mod config_ownership;
+#[cfg(test)]
 pub(crate) mod cursor;
+#[cfg(test)]
 pub(crate) mod drag;
 pub(crate) mod federated_client;
 pub(crate) mod federated_runner;
@@ -33,9 +36,12 @@ pub(crate) mod per_server;
 pub(crate) mod projection;
 pub(crate) mod render;
 pub(crate) mod session_model;
+#[cfg(test)]
 pub(crate) mod sidebar_layout;
+#[cfg(test)]
 pub(crate) mod sidebar_source;
 pub(crate) mod tree;
+#[cfg(test)]
 pub(crate) mod tree_render;
 pub(crate) mod trust;
 

@@ -11,8 +11,6 @@
 //! representation in the token config because no server knows it is one of
 //! several, so its header is composed here.
 
-#![allow(dead_code)]
-
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 

@@ -14,8 +14,6 @@
 //! Row content comes from [`super::sidebar_source`]; this module only orders,
 //! selects and scrolls it.
 
-#![allow(dead_code)]
-
 use super::session_model::SessionModel;
 use super::sidebar_source::{space_row_sources, SpaceRowSource};
 

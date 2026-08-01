@@ -10,8 +10,6 @@
 //! machines, which the plan defers as a different problem — fd passing is
 //! same-host by construction. Refusing is better than appearing to work.
 
-#![allow(dead_code)]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragSurface {
     WorkspaceReorder,
