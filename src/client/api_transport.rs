@@ -68,8 +68,29 @@ impl ClientApiTransport {
                     .ok_or_else(|| format!("unknown server handle {:?}", targeted.handle))?;
                 call(socket, &targeted.request).map_err(|err| err.to_string())
             }) {
-            Ok(response) => response,
-            Err(message) => error_response(request_id, message),
+            Ok(response) => {
+                // Callers of the runtime mutations discard the response, so a
+                // refusal here is invisible: the click is hit-tested, the
+                // request is sent, nothing happens, and nothing says why.
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&response) {
+                    if let Some(error) = parsed.get("error") {
+                        tracing::warn!(
+                            handle = %requested_handle,
+                            %error,
+                            "a federated server refused a client action"
+                        );
+                    }
+                }
+                response
+            }
+            Err(message) => {
+                tracing::warn!(
+                    handle = %requested_handle,
+                    %message,
+                    "could not deliver a client action to its server"
+                );
+                error_response(request_id, message)
+            }
         }
     }
 
