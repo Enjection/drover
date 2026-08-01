@@ -227,6 +227,24 @@ pub fn merge_sessions_with_state(
     sessions: Vec<(String, ProjectedSession)>,
     focused: impl Into<String>,
 ) -> FederatedProjection {
+    // Workspace/tab colour is intentionally client presentation, not server
+    // session data. Carry it across authoritative API resnapshots by stable
+    // projected identity instead of adding a server API for a client choice.
+    let workspace_colors = merged
+        .workspaces
+        .iter()
+        .map(|workspace| (workspace.id.clone(), workspace.color))
+        .collect::<HashMap<_, _>>();
+    let tab_colors = merged
+        .workspaces
+        .iter()
+        .flat_map(|workspace| {
+            workspace
+                .tabs
+                .iter()
+                .map(|tab| ((workspace.id.clone(), tab.number), tab.color))
+        })
+        .collect::<HashMap<_, _>>();
     merged.terminals.clear();
     merged.workspaces.clear();
     merged.public_pane_id_aliases.clear();
@@ -242,6 +260,16 @@ pub fn merge_sessions_with_state(
             merged.projected_public_pane_ids.insert(pane_id, public_id);
         }
         facts.insert(handle, session.facts);
+    }
+    for workspace in &mut merged.workspaces {
+        if let Some(color) = workspace_colors.get(&workspace.id) {
+            workspace.color = *color;
+        }
+        for tab in &mut workspace.tabs {
+            if let Some(color) = tab_colors.get(&(workspace.id.clone(), tab.number)) {
+                tab.color = *color;
+            }
+        }
     }
     let mut projection = FederatedProjection {
         merged,
@@ -441,6 +469,38 @@ mod tests {
         assert_eq!(
             projection.workspaces[0].tabs[0].custom_name.as_deref(),
             Some("1")
+        );
+    }
+
+    #[test]
+    fn client_owned_colors_survive_authoritative_resnapshot() {
+        let mut ids = ProjectionIds::default();
+        let mut first = merge_sessions(
+            vec![(
+                "alpha".into(),
+                project_session("alpha", &model("ws", "1", "alpha"), &mut ids),
+            )],
+            "alpha",
+        );
+        first.merged.workspaces[0].color = Some(crate::app::state::AccentColor::Teal);
+        first.merged.workspaces[0].tabs[0].color = Some(crate::app::state::AccentColor::Peach);
+
+        let refreshed = merge_sessions_with_state(
+            first.merged,
+            vec![(
+                "alpha".into(),
+                project_session("alpha", &model("ws", "1", "alpha"), &mut ids),
+            )],
+            "alpha",
+        );
+
+        assert_eq!(
+            refreshed.merged.workspaces[0].color,
+            Some(crate::app::state::AccentColor::Teal)
+        );
+        assert_eq!(
+            refreshed.merged.workspaces[0].tabs[0].color,
+            Some(crate::app::state::AccentColor::Peach)
         );
     }
 

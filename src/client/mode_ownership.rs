@@ -42,7 +42,9 @@ pub enum ModeOwnership {
 pub fn ownership(mode: Mode) -> ModeOwnership {
     match mode {
         // Pure client presentation: help, announcements, and colour. None of
-        // these has a server counterpart at all.
+        // these has a server counterpart at all. In particular, ColorPicker
+        // deliberately has no API: projection carries its qualified
+        // workspace/tab colours across authoritative server resnapshots.
         Mode::Onboarding
         | Mode::ColorPicker
         | Mode::ReleaseNotes
@@ -203,7 +205,7 @@ mod tests {
         color_picker_changes_client_owned_presentation,
         Mode::ColorPicker,
         ClientOnly,
-        "handle_color_picker_key changes the client-owned workspace/tab accent"
+        "handle_color_picker_key changes client-owned colour, which projection preserves by qualified identity without a server API"
     );
     pins_mode_ownership!(
         release_notes_only_scroll_or_dismiss_client_chrome,
