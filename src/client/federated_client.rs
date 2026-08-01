@@ -108,7 +108,15 @@ impl FederatedClient {
         let message = super::trust::sanitize_server_message(message);
         match self.inboxes.get_mut(handle) {
             Some(inbox) => {
-                inbox.accept(message);
+                if !inbox.accept(message) {
+                    // Nothing is drawn and nothing is queued. The connection
+                    // stays up: the server sends a whole frame on its next
+                    // repaint and the stream resumes from there.
+                    tracing::warn!(
+                        %handle,
+                        "dropped a frame delta that did not fit this client's picture"
+                    );
+                }
                 true
             }
             None => false,

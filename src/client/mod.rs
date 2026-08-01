@@ -26,6 +26,7 @@ pub(crate) mod drag;
 pub(crate) mod federated_client;
 pub(crate) mod federated_runner;
 pub(crate) mod federation;
+pub(crate) mod frame_stream;
 pub(crate) mod graphics_ids;
 pub(crate) mod inbox;
 mod input;
@@ -1029,6 +1030,11 @@ impl Drop for TerminalGuard {
 fn requested_render_encoding() -> RenderEncoding {
     match std::env::var("HERDR_RENDER_ENCODING").ok().as_deref() {
         Some("terminal-ansi" | "terminal_ansi" | "ansi") => RenderEncoding::TerminalAnsi,
+        // Worth asking for over a network socket, where a whole frame per
+        // change is the difference between usable and not. The default stays
+        // whole frames because the usual connection is a unix socket, where
+        // the saving is invisible and the extra pass is not.
+        Some("semantic-delta" | "semantic_delta" | "delta") => RenderEncoding::SemanticDelta,
         _ => RenderEncoding::SemanticFrame,
     }
 }
@@ -2215,6 +2221,14 @@ async fn run_client_loop(
                         let _ = stdout.flush();
                         state.blit_encoder.commit(frame_data, encoded);
                         state.repaint_pending = false;
+                    }
+                    // Unreachable in practice: only federated peers negotiate
+                    // deltas, and those are resolved into whole frames as they
+                    // enter the connection inbox. A delta here means a server
+                    // sent an encoding this connection never asked for, which
+                    // is worth saying rather than drawing.
+                    ServerMessage::FrameDelta(_) => {
+                        warn!("ignoring a frame delta on a connection that asked for whole frames");
                     }
                     ServerMessage::Terminal(frame) => {
                         if state.kitty_graphics_enabled

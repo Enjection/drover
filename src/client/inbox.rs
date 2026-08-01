@@ -30,6 +30,12 @@ pub fn classify(message: &ServerMessage) -> MessageClass {
         ServerMessage::Frame(_) | ServerMessage::Terminal(_) | ServerMessage::Graphics { .. } => {
             MessageClass::Render
         }
+        // A delta describes the frame before it, so a chain of them cannot be
+        // thinned the way frames can. One never reaches here: `accept` resolves
+        // it into the frame it describes first, and that frame coalesces
+        // normally. Classifying it as a render would be the quiet way to lose
+        // a link in the chain, so it is named rather than left to fall through.
+        ServerMessage::FrameDelta(_) => MessageClass::Control,
         _ => MessageClass::Control,
     }
 }
@@ -52,6 +58,10 @@ pub enum ConnectionHealth {
 pub struct ConnectionInbox {
     control: VecDeque<ServerMessage>,
     render: Option<ServerMessage>,
+    /// The last whole frame from this connection, for a server that sends
+    /// deltas. One per connection because each server describes its own
+    /// picture; sharing one would rebuild a remote pane from a local frame.
+    baseline: Option<crate::protocol::FrameData>,
     #[cfg(test)]
     control_limit: usize,
     #[cfg(test)]
@@ -67,6 +77,7 @@ impl ConnectionInbox {
         Self {
             control: VecDeque::new(),
             render: None,
+            baseline: None,
             #[cfg(test)]
             control_limit,
             #[cfg(test)]
@@ -77,7 +88,17 @@ impl ConnectionInbox {
     }
 
     /// Accepts a message, superseding a pending render if this is one.
-    pub fn accept(&mut self, message: ServerMessage) {
+    ///
+    /// Returns `false` when a delta could not be placed on this connection's
+    /// baseline. Nothing is queued in that case: the picture here and the one
+    /// on that server have parted, and only a whole frame repairs it.
+    pub fn accept(&mut self, message: ServerMessage) -> bool {
+        // Before classification, because what a delta becomes decides which
+        // lane it belongs in.
+        let Some(message) = super::frame_stream::absorb_pane_render(&mut self.baseline, message)
+        else {
+            return false;
+        };
         match classify(&message) {
             MessageClass::Render => {
                 if self.render.replace(message).is_some() {
@@ -95,6 +116,7 @@ impl ConnectionInbox {
                 }
             }
         }
+        true
     }
 
     /// Takes the next message to process, control first.
@@ -145,6 +167,113 @@ impl ConnectionInbox {
 mod tests {
     use super::*;
     use crate::protocol::{FrameData, NotifyKind};
+
+    mod deltas {
+        use super::*;
+        use crate::protocol::{CellData, CellPatch, FrameDelta};
+
+        fn cell(symbol: &str) -> CellData {
+            CellData {
+                symbol: symbol.to_owned(),
+                fg: 0,
+                bg: 0,
+                modifier: 0,
+                skip: false,
+                hyperlink: None,
+            }
+        }
+
+        fn filled(fill: &str) -> ServerMessage {
+            ServerMessage::Frame(FrameData {
+                cells: vec![cell(fill); 6],
+                width: 3,
+                height: 2,
+                cursor: None,
+                hyperlinks: Vec::new(),
+                graphics: Vec::new(),
+            })
+        }
+
+        fn patch(x: u16, symbol: &str) -> ServerMessage {
+            ServerMessage::FrameDelta(FrameDelta {
+                width: 3,
+                height: 2,
+                scroll: 0,
+                cells: vec![CellPatch {
+                    x,
+                    y: 0,
+                    cell: cell(symbol),
+                }],
+                cursor: None,
+                hyperlinks: Vec::new(),
+                graphics: Vec::new(),
+            })
+        }
+
+        fn drained(inbox: &mut ConnectionInbox) -> FrameData {
+            match inbox.next() {
+                Some(ServerMessage::Frame(frame)) => frame,
+                other => panic!("expected one frame to draw, got {other:?}"),
+            }
+        }
+
+        /// The reason deltas are resolved on arrival rather than on the way
+        /// out. This inbox drops all but the newest render when the client
+        /// falls behind, which costs nothing when renders are whole frames and
+        /// would silently corrupt the picture if they were deltas: the dropped
+        /// one is the only description of a change that will never be repeated.
+        ///
+        /// Three renders arrive before anything is drained, exactly as they do
+        /// under load. What comes out has to carry all of them.
+        #[test]
+        fn coalescing_keeps_every_change_a_delta_described() {
+            let mut inbox = ConnectionInbox::new(8);
+            assert!(inbox.accept(filled("a")));
+            assert!(inbox.accept(patch(0, "X")));
+            assert!(inbox.accept(patch(1, "Y")));
+
+            let drawn = drained(&mut inbox);
+            assert_eq!(drawn.cells[0].symbol, "X", "the first change survived");
+            assert_eq!(drawn.cells[1].symbol, "Y", "so did the second");
+            assert_eq!(drawn.cells[2].symbol, "a", "and the rest is intact");
+            assert!(
+                inbox.next().is_none(),
+                "the three renders coalesced into one, as frames always have"
+            );
+        }
+
+        /// Each connection describes its own picture. One baseline between them
+        /// would rebuild a remote pane out of a local frame.
+        #[test]
+        fn one_connections_baseline_is_not_anothers() {
+            let mut local = ConnectionInbox::new(8);
+            let mut remote = ConnectionInbox::new(8);
+            assert!(local.accept(filled("l")));
+            assert!(remote.accept(filled("h")));
+
+            assert!(remote.accept(patch(0, "Z")));
+            let drawn = drained(&mut remote);
+            assert_eq!(drawn.cells[0].symbol, "Z");
+            assert_eq!(
+                drawn.cells[1].symbol, "h",
+                "the remote pane must not be rebuilt from the local one"
+            );
+
+            assert_eq!(drained(&mut local).cells[0].symbol, "l");
+        }
+
+        /// A delta this client cannot place must queue nothing at all, rather
+        /// than reach the screen as a frame built on a guess.
+        #[test]
+        fn a_delta_that_cannot_be_placed_is_reported_and_dropped() {
+            let mut inbox = ConnectionInbox::new(8);
+            assert!(
+                !inbox.accept(patch(0, "Z")),
+                "a delta with no baseline is refused"
+            );
+            assert!(inbox.is_empty(), "and nothing is left to draw");
+        }
+    }
 
     fn frame(width: u16) -> ServerMessage {
         ServerMessage::Frame(FrameData {

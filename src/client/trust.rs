@@ -47,6 +47,15 @@ pub fn sanitize_server_message(
                 .iter_mut()
                 .for_each(|link| *link = sanitize_text(link));
         }
+        ServerMessage::FrameDelta(delta) => {
+            for patch in &mut delta.cells {
+                patch.cell.symbol = sanitize_text(&patch.cell.symbol);
+            }
+            delta
+                .hyperlinks
+                .iter_mut()
+                .for_each(|link| *link = sanitize_text(link));
+        }
         ServerMessage::Notify { message, body, .. } => {
             *message = sanitize_text(message);
             if let Some(body) = body {
@@ -84,6 +93,49 @@ pub fn sanitize_server_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A delta carries cells too, so a federated server could smuggle escape
+    /// sequences through it exactly as it could through a full frame. The
+    /// cheaper encoding must not be the unguarded one.
+    #[test]
+    fn a_frame_delta_is_sanitized_like_a_frame() {
+        use crate::protocol::{CellData, CellPatch, FrameDelta, ServerMessage};
+
+        let hostile = ServerMessage::FrameDelta(FrameDelta {
+            width: 4,
+            height: 2,
+            scroll: 0,
+            cells: vec![CellPatch {
+                x: 0,
+                y: 0,
+                cell: CellData {
+                    symbol: "a\x1b[2Jb".to_owned(),
+                    fg: 0,
+                    bg: 0,
+                    modifier: 0,
+                    skip: false,
+                    hyperlink: Some(0),
+                },
+            }],
+            cursor: None,
+            hyperlinks: vec!["https://x\x1b[2J".to_owned()],
+            graphics: Vec::new(),
+        });
+
+        let ServerMessage::FrameDelta(clean) = sanitize_server_message(hostile) else {
+            panic!("sanitizing must not change the message kind");
+        };
+        assert!(
+            !clean.cells[0].cell.symbol.contains('\x1b'),
+            "cell symbols must be stripped: {:?}",
+            clean.cells[0].cell.symbol
+        );
+        assert!(
+            !clean.hyperlinks[0].contains('\x1b'),
+            "hyperlinks must be stripped: {:?}",
+            clean.hyperlinks[0]
+        );
+    }
 
     #[test]
     fn control_sequences_are_removed_and_remote_text_is_bounded() {

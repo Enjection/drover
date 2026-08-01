@@ -238,21 +238,31 @@ impl FederatedRunner {
     }
 }
 
-fn handshake(
-    stream: &mut crate::ipc::LocalStream,
-    pane_cols: u16,
-    pane_rows: u16,
-) -> Result<(), AttachError> {
-    let hello = ClientMessage::Hello {
+/// What a federated peer is asked for at connection time.
+///
+/// A peer is reached over an ssh tunnel, where a whole frame per change costs
+/// tens of kilobytes and a description of the change costs tens of bytes. The
+/// pane still arrives as cells rather than escape bytes, because this client
+/// composites it under chrome of its own.
+fn peer_hello(pane_cols: u16, pane_rows: u16) -> ClientMessage {
+    ClientMessage::Hello {
         version: PROTOCOL_VERSION,
         cols: pane_cols,
         rows: pane_rows,
         cell_width_px: 0,
         cell_height_px: 0,
-        requested_encoding: RenderEncoding::SemanticFrame,
+        requested_encoding: RenderEncoding::SemanticDelta,
         keybindings: ClientKeybindings::Server,
         launch_mode: ClientLaunchMode::App,
-    };
+    }
+}
+
+fn handshake(
+    stream: &mut crate::ipc::LocalStream,
+    pane_cols: u16,
+    pane_rows: u16,
+) -> Result<(), AttachError> {
+    let hello = peer_hello(pane_cols, pane_rows);
     protocol::write_message(stream, &hello).map_err(|err| io::Error::other(err.to_string()))?;
 
     // Keep the raw payload so an undecodable Welcome still reports a protocol
@@ -315,6 +325,34 @@ fn read_loop(
 #[cfg(unix)]
 mod tests {
     use super::*;
+
+    /// The reason federation felt slow: every change to a federated pane
+    /// crossed an ssh tunnel as a whole grid of cells. A 200x50 pane spends
+    /// 83 KB that way to report one typed character.
+    #[test]
+    fn a_peer_is_asked_for_deltas_rather_than_whole_frames() {
+        let ClientMessage::Hello {
+            requested_encoding,
+            cols,
+            rows,
+            launch_mode,
+            ..
+        } = peer_hello(120, 40)
+        else {
+            panic!("a peer opens with a hello");
+        };
+        assert_eq!(requested_encoding, RenderEncoding::SemanticDelta);
+        assert_eq!(
+            (cols, rows),
+            (120, 40),
+            "the pane size it asked for is unchanged"
+        );
+        assert_eq!(
+            launch_mode,
+            ClientLaunchMode::App,
+            "a peer is still a full app client, not a terminal attach"
+        );
+    }
     use crate::client::arbitration::ClipboardPolicy;
     use crate::client::federation::ServerHealth;
     use crate::protocol::FrameData;

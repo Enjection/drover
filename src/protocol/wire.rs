@@ -41,6 +41,16 @@ pub enum RenderEncoding {
     SemanticFrame,
     /// Send already-diffed terminal ANSI byte streams.
     TerminalAnsi,
+    /// Send full frames only when needed, and the changes since otherwise.
+    ///
+    /// For clients that need cells rather than escape bytes — a client drawing
+    /// its own chrome has to composite the pane into its own buffer — but
+    /// cannot afford a whole grid per keystroke. That is federation: the same
+    /// content as [`Self::SemanticFrame`], across an ssh tunnel instead of a
+    /// unix socket.
+    ///
+    /// Appended, not inserted: bincode encodes variants positionally.
+    SemanticDelta,
 }
 
 /// Keybinding profile requested by an attached app client.
@@ -736,6 +746,74 @@ pub enum ServerMessage {
     /// `None` clears the warning previously reported by this connection.
     /// Appended to preserve all existing bincode variant indexes.
     ConfigDiagnostic { diagnostic: Option<String> },
+
+    /// The changes since the last frame this connection acknowledged.
+    ///
+    /// Only sent to a client that asked for [`RenderEncoding::SemanticDelta`],
+    /// and only ever after a full [`ServerMessage::Frame`] has established the
+    /// baseline, so a client can treat an unexpected delta as a protocol fault
+    /// rather than guessing.
+    ///
+    /// Appended, not inserted: bincode encodes variants positionally.
+    FrameDelta(FrameDelta),
+}
+
+/// The difference between two frames of the same size.
+///
+/// A full frame costs about 8.3 bytes per cell, so a 200x50 pane spends 83 KB
+/// to report a single typed character. That is invisible over a unix socket
+/// and ruinous over ssh, which is what federation runs on.
+///
+/// The shape is deliberately small: a row shift that covers scrolling, then the
+/// cells that still differ afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameDelta {
+    /// Frame width in columns. Must match the baseline or the delta is refused.
+    pub width: u16,
+    /// Frame height in rows. Must match the baseline or the delta is refused.
+    pub height: u16,
+    /// Rows to shift the baseline by before applying `cells`.
+    ///
+    /// Positive moves content up, the way output scrolls a pane; negative moves
+    /// it down. Zero for everything that is not a scroll.
+    pub scroll: i32,
+    /// Cells that differ from the shifted baseline.
+    pub cells: Vec<CellPatch>,
+    /// Cursor state for this frame, replacing the baseline's outright.
+    pub cursor: Option<CursorState>,
+    /// OSC 8 hyperlink URIs, sent whole: `CellData::hyperlink` indexes into
+    /// this, so a partial list would leave surviving cells pointing at the
+    /// wrong URI.
+    pub hyperlinks: Vec<String>,
+    /// Kitty graphics protocol bytes to apply after the text frame. Per-frame
+    /// rather than cumulative, so this replaces rather than adds.
+    pub graphics: Vec<u8>,
+}
+
+impl FrameDelta {
+    /// Whether sending this beats sending the frame it describes.
+    ///
+    /// A patch entry carries coordinates as well as a cell, so a delta covering
+    /// most of the frame is bigger than the frame. The caller falls back to a
+    /// full frame rather than paying for the description of one.
+    pub fn is_cheaper_than_full(&self) -> bool {
+        let total = (self.width as usize).saturating_mul(self.height as usize);
+        // A patch entry carries a position as well as a cell, so it costs
+        // noticeably more than the same cell inside a full frame. Half the
+        // frame is a deliberately cautious place to stop.
+        self.cells.len().saturating_mul(2) < total
+    }
+}
+
+/// One cell that changed, and where it goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellPatch {
+    /// Column offset (0-based).
+    pub x: u16,
+    /// Row offset (0-based).
+    pub y: u16,
+    /// The cell's new contents.
+    pub cell: CellData,
 }
 
 // ---------------------------------------------------------------------------

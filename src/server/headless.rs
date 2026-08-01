@@ -5695,6 +5695,79 @@ next_tab = ""
         }));
     }
 
+    /// Two clients watching the same server must end up looking at the same
+    /// thing, whichever encoding they asked for.
+    ///
+    /// This is the property the delta encoding has to hold and the full-frame
+    /// one gets for free: what a delta client rebuilds from its baseline plus
+    /// the changes must equal, cell for cell, what a frame client was handed
+    /// outright. Anything less is a picture that drifts.
+    #[test]
+    fn a_delta_client_rebuilds_exactly_what_a_frame_client_is_sent() {
+        let mut server = test_headless_server();
+        server
+            .app
+            .state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("first-label"));
+        server.app.state.active = Some(0);
+
+        let (delta_writer, _delta_control, delta_render) = test_client_writer();
+        assert!(server.handle_server_event(ServerEvent::ClientConnected {
+            client_id: 1,
+            cols: 100,
+            rows: 30,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            render_encoding: RenderEncoding::SemanticDelta,
+            keybindings: None,
+            direct_attach_requested: false,
+            writer: delta_writer,
+        }));
+        let (frame_writer, _frame_control, frame_render) = test_client_writer();
+        assert!(server.handle_server_event(ServerEvent::ClientConnected {
+            client_id: 2,
+            cols: 100,
+            rows: 30,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            render_encoding: RenderEncoding::SemanticFrame,
+            keybindings: None,
+            direct_attach_requested: false,
+            writer: frame_writer,
+        }));
+
+        // The first pass establishes the baseline on both connections.
+        server.render_and_stream();
+        let mut rebuilt = read_server_frame(delta_render.try_recv().expect("a first frame"));
+        let reference = read_server_frame(frame_render.try_recv().expect("a first frame"));
+        assert_eq!(rebuilt, reference, "both clients start from the same frame");
+
+        // Something small changes on screen, the way it does while typing.
+        server.app.state.workspaces[0].custom_name = Some("second-label".to_owned());
+        server.app.full_redraw_pending = false;
+        server.render_and_stream();
+
+        let message = read_server_message(delta_render.try_recv().expect("a second render"));
+        let ServerMessage::FrameDelta(delta) = message else {
+            panic!("a small change must reach a delta client as a delta, got {message:?}");
+        };
+        let reference = read_server_frame(frame_render.try_recv().expect("a second render"));
+        rebuilt = crate::protocol::frame_delta::apply(&rebuilt, &delta)
+            .expect("the delta describes the baseline the client holds");
+        assert_eq!(
+            rebuilt, reference,
+            "the rebuilt frame must match the one sent whole"
+        );
+        assert!(
+            frame_text(&rebuilt).contains("second-label"),
+            "the change itself has to be in there: {}",
+            frame_text(&rebuilt)
+        );
+
+        shutdown_test_runtimes(&mut server);
+    }
+
     /// The last piece of client-drawn chrome: a client that reports geometry
     /// must receive pane content only, or it would draw its own sidebar on top
     /// of the server's.

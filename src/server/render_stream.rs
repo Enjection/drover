@@ -13,6 +13,8 @@ use crate::terminal::TerminalRuntimeRegistry;
 pub(crate) enum ClientRenderState {
     /// Semantic clients compare full frame data and skip identical frames.
     Semantic { last_frame: Option<FrameData> },
+    /// Delta clients keep the same baseline but are sent only what changed.
+    SemanticDelta { last_frame: Option<FrameData> },
     /// Terminal-ANSI clients keep a terminal diff encoder and sequence number.
     TerminalAnsi {
         blit_encoder: BlitEncoder,
@@ -25,6 +27,7 @@ impl ClientRenderState {
     pub(crate) fn new(render_encoding: RenderEncoding) -> Self {
         match render_encoding {
             RenderEncoding::SemanticFrame => Self::Semantic { last_frame: None },
+            RenderEncoding::SemanticDelta => Self::SemanticDelta { last_frame: None },
             RenderEncoding::TerminalAnsi => Self::TerminalAnsi {
                 blit_encoder: BlitEncoder::new(),
                 seq: 0,
@@ -35,7 +38,9 @@ impl ClientRenderState {
 
     pub(crate) fn reset_baseline(&mut self) {
         match self {
-            Self::Semantic { last_frame } => *last_frame = None,
+            Self::Semantic { last_frame } | Self::SemanticDelta { last_frame } => {
+                *last_frame = None
+            }
             Self::TerminalAnsi {
                 blit_encoder,
                 repaint_pending,
@@ -49,7 +54,9 @@ impl ClientRenderState {
 
     pub(crate) fn request_repaint(&mut self) {
         match self {
-            Self::Semantic { last_frame } => *last_frame = None,
+            Self::Semantic { last_frame } | Self::SemanticDelta { last_frame } => {
+                *last_frame = None
+            }
             Self::TerminalAnsi {
                 repaint_pending, ..
             } => *repaint_pending = true,
@@ -57,8 +64,11 @@ impl ClientRenderState {
     }
 
     pub(crate) fn reset_semantic_input_baseline(&mut self) {
-        if let Self::Semantic { last_frame } = self {
-            *last_frame = None;
+        match self {
+            Self::Semantic { last_frame } | Self::SemanticDelta { last_frame } => {
+                *last_frame = None
+            }
+            Self::TerminalAnsi { .. } => {}
         }
     }
 
@@ -73,6 +83,38 @@ impl ClientRenderState {
                 Some(PreparedRender::Semantic {
                     message: ServerMessage::Frame(frame),
                 })
+            }
+            Self::SemanticDelta { last_frame } => {
+                if last_frame.as_ref() == Some(&frame) {
+                    crate::render_prof::event("prepare_frame.delta.skip_current");
+                    return None;
+                }
+                // No baseline, a resize, or a frame that changed so completely
+                // that describing it costs more than sending it: all of them
+                // fall back to the frame itself, which is always correct.
+                let delta = last_frame
+                    .as_ref()
+                    .and_then(|previous| crate::protocol::frame_delta::diff(previous, &frame))
+                    .filter(crate::protocol::FrameDelta::is_cheaper_than_full);
+                match delta {
+                    Some(delta) => {
+                        crate::render_prof::event("prepare_frame.delta.changed");
+                        crate::render_prof::counter(
+                            "prepare_frame.delta.cells",
+                            delta.cells.len() as u64,
+                        );
+                        Some(PreparedRender::SemanticDelta {
+                            message: ServerMessage::FrameDelta(delta),
+                            frame,
+                        })
+                    }
+                    None => {
+                        crate::render_prof::event("prepare_frame.delta.full");
+                        Some(PreparedRender::Semantic {
+                            message: ServerMessage::Frame(frame),
+                        })
+                    }
+                }
             }
             Self::TerminalAnsi {
                 blit_encoder,
@@ -113,7 +155,9 @@ impl ClientRenderState {
 
     pub(crate) fn last_frame(&self) -> Option<&FrameData> {
         match self {
-            Self::Semantic { last_frame } => last_frame.as_ref(),
+            Self::Semantic { last_frame } | Self::SemanticDelta { last_frame } => {
+                last_frame.as_ref()
+            }
             Self::TerminalAnsi { blit_encoder, .. } => blit_encoder.last_frame(),
         }
     }
@@ -121,11 +165,14 @@ impl ClientRenderState {
     pub(crate) fn commit_sent_frame(&mut self, prepared: PreparedRender) {
         match (self, prepared) {
             (
-                Self::Semantic { last_frame },
+                Self::Semantic { last_frame } | Self::SemanticDelta { last_frame },
                 PreparedRender::Semantic {
                     message: ServerMessage::Frame(frame),
                 },
             ) => *last_frame = Some(frame),
+            (Self::SemanticDelta { last_frame }, PreparedRender::SemanticDelta { frame, .. }) => {
+                *last_frame = Some(frame)
+            }
             (
                 Self::TerminalAnsi {
                     blit_encoder,
@@ -149,7 +196,7 @@ impl ClientRenderState {
     #[cfg(test)]
     pub(crate) fn terminal_seq(&self) -> Option<u64> {
         match self {
-            Self::Semantic { .. } => None,
+            Self::Semantic { .. } | Self::SemanticDelta { .. } => None,
             Self::TerminalAnsi { seq, .. } => Some(*seq),
         }
     }
@@ -172,6 +219,13 @@ pub(crate) enum PreparedRender {
     Semantic {
         message: ServerMessage,
     },
+    /// A delta plus the frame it produces, because the baseline only advances
+    /// once the delta is actually on its way — a dropped delta must leave the
+    /// client and server describing the same frame.
+    SemanticDelta {
+        message: ServerMessage,
+        frame: FrameData,
+    },
     TerminalAnsi {
         message: ServerMessage,
         frame: FrameData,
@@ -182,7 +236,9 @@ pub(crate) enum PreparedRender {
 impl PreparedRender {
     pub(crate) fn message(&self) -> &ServerMessage {
         match self {
-            Self::Semantic { message } | Self::TerminalAnsi { message, .. } => message,
+            Self::Semantic { message }
+            | Self::SemanticDelta { message, .. }
+            | Self::TerminalAnsi { message, .. } => message,
         }
     }
 
@@ -191,7 +247,7 @@ impl PreparedRender {
             Self::Semantic {
                 message: ServerMessage::Frame(frame),
             } => Some(frame),
-            Self::TerminalAnsi { frame, .. } => Some(frame),
+            Self::SemanticDelta { frame, .. } | Self::TerminalAnsi { frame, .. } => Some(frame),
             _ => None,
         }
     }
@@ -513,6 +569,197 @@ pub(crate) fn crop_to_pane(
     });
 
     (cropped, cursor)
+}
+
+#[cfg(test)]
+mod delta_stream_tests {
+    use super::*;
+    use crate::protocol::{CellData, CursorState};
+
+    fn cell(symbol: &str) -> CellData {
+        CellData {
+            symbol: symbol.to_owned(),
+            fg: 7,
+            bg: 0,
+            modifier: 0,
+            skip: false,
+            hyperlink: None,
+        }
+    }
+
+    fn frame(width: u16, height: u16, fill: &str) -> FrameData {
+        FrameData {
+            cells: vec![cell(fill); width as usize * height as usize],
+            width,
+            height,
+            cursor: Some(CursorState {
+                x: 0,
+                y: 0,
+                visible: true,
+                shape: 0,
+            }),
+            hyperlinks: Vec::new(),
+            graphics: Vec::new(),
+        }
+    }
+
+    fn encoded_len(message: &ServerMessage) -> usize {
+        bincode::serde::encode_to_vec(message, bincode::config::standard())
+            .expect("encodes")
+            .len()
+    }
+
+    /// A delta needs something to be a delta of. The first frame on a
+    /// connection has no baseline, so it goes whole.
+    #[test]
+    fn the_first_frame_is_sent_whole() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticDelta);
+        let prepared = state.prepare_frame(frame(20, 6, "a")).expect("first frame");
+        assert!(matches!(prepared.message(), ServerMessage::Frame(_)));
+    }
+
+    /// The whole point of the encoding.
+    #[test]
+    fn a_small_change_is_sent_as_a_delta() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticDelta);
+        let base = frame(200, 50, "a");
+        let prepared = state.prepare_frame(base.clone()).expect("first frame");
+        let full_bytes = encoded_len(prepared.message());
+        state.commit_sent_frame(prepared);
+
+        let mut next = base.clone();
+        next.cells[25 * 200 + 3] = cell("Z");
+        let prepared = state.prepare_frame(next).expect("a changed frame is sent");
+        let ServerMessage::FrameDelta(delta) = prepared.message() else {
+            panic!("a one-cell change must not cost a whole frame");
+        };
+        assert_eq!(delta.cells.len(), 1);
+        let delta_bytes = encoded_len(prepared.message());
+        assert!(
+            delta_bytes * 100 < full_bytes,
+            "expected under a hundredth of a frame, got {delta_bytes} vs {full_bytes}"
+        );
+    }
+
+    /// Identical frames are the common case while nothing is happening.
+    #[test]
+    fn an_identical_frame_is_still_skipped() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticDelta);
+        let base = frame(20, 6, "a");
+        let prepared = state.prepare_frame(base.clone()).expect("first frame");
+        state.commit_sent_frame(prepared);
+        assert!(state.prepare_frame(base).is_none());
+    }
+
+    /// A repaint exists because the client's screen is no longer trusted, so a
+    /// description of changes since is worth nothing.
+    #[test]
+    fn a_repaint_request_sends_a_whole_frame() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticDelta);
+        let base = frame(20, 6, "a");
+        let prepared = state.prepare_frame(base.clone()).expect("first frame");
+        state.commit_sent_frame(prepared);
+
+        state.request_repaint();
+        let mut next = base.clone();
+        next.cells[0] = cell("Z");
+        let prepared = state.prepare_frame(next).expect("a frame after a repaint");
+        assert!(matches!(prepared.message(), ServerMessage::Frame(_)));
+    }
+
+    /// Nothing lines up across a resize, so there is no baseline to describe.
+    #[test]
+    fn a_resize_sends_a_whole_frame() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticDelta);
+        let prepared = state.prepare_frame(frame(20, 6, "a")).expect("first frame");
+        state.commit_sent_frame(prepared);
+
+        let prepared = state
+            .prepare_frame(frame(24, 6, "a"))
+            .expect("a resized frame");
+        assert!(matches!(prepared.message(), ServerMessage::Frame(_)));
+    }
+
+    /// Describing every cell costs more than sending them, and the position of
+    /// each one on top.
+    #[test]
+    fn a_wholesale_repaint_is_sent_whole() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticDelta);
+        let prepared = state.prepare_frame(frame(20, 6, "a")).expect("first frame");
+        state.commit_sent_frame(prepared);
+
+        let prepared = state
+            .prepare_frame(frame(20, 6, "b"))
+            .expect("a wholly different frame");
+        assert!(matches!(prepared.message(), ServerMessage::Frame(_)));
+    }
+
+    /// The desync that matters. A render can be dropped when the client's
+    /// queue is full, and the server only learns that after preparing it. If
+    /// the baseline moved anyway, every later delta would describe a frame the
+    /// client never received, and the two would drift apart silently — which
+    /// is exactly the failure this encoding could introduce.
+    #[test]
+    fn a_dropped_delta_leaves_the_baseline_where_the_client_is() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticDelta);
+        let base = frame(20, 6, "a");
+        let prepared = state.prepare_frame(base.clone()).expect("first frame");
+        state.commit_sent_frame(prepared);
+
+        // Prepared, then dropped: no commit.
+        let mut lost = base.clone();
+        lost.cells[0] = cell("X");
+        let _dropped = state.prepare_frame(lost).expect("a changed frame");
+
+        let mut arrived = base.clone();
+        arrived.cells[0] = cell("X");
+        arrived.cells[1] = cell("Y");
+        let prepared = state.prepare_frame(arrived.clone()).expect("a later frame");
+        let ServerMessage::FrameDelta(delta) = prepared.message() else {
+            panic!("still a delta");
+        };
+        assert_eq!(
+            crate::protocol::frame_delta::apply(&base, delta),
+            Some(arrived),
+            "the delta must describe the frame the client actually has"
+        );
+    }
+
+    /// The oversized-graphics path re-prepares the frame without its images,
+    /// which means it has to be able to get the frame back out of a delta.
+    #[test]
+    fn a_prepared_delta_still_yields_its_frame() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticDelta);
+        let base = frame(20, 6, "a");
+        let prepared = state.prepare_frame(base.clone()).expect("first frame");
+        state.commit_sent_frame(prepared);
+
+        let mut next = base.clone();
+        next.cells[2] = cell("Z");
+        let prepared = state.prepare_frame(next.clone()).expect("a changed frame");
+        assert_eq!(prepared.into_frame(), Some(next));
+    }
+
+    /// Committing a delta must advance the baseline to the frame it produced,
+    /// not leave it on the one before.
+    #[test]
+    fn committing_a_delta_advances_the_baseline() {
+        let mut state = ClientRenderState::new(RenderEncoding::SemanticDelta);
+        let base = frame(20, 6, "a");
+        let prepared = state.prepare_frame(base.clone()).expect("first frame");
+        state.commit_sent_frame(prepared);
+
+        let mut next = base.clone();
+        next.cells[2] = cell("Z");
+        let prepared = state.prepare_frame(next.clone()).expect("a changed frame");
+        state.commit_sent_frame(prepared);
+
+        assert_eq!(state.last_frame(), Some(&next));
+        assert!(
+            state.prepare_frame(next).is_none(),
+            "the same frame again is now a no-op"
+        );
+    }
 }
 
 #[cfg(test)]

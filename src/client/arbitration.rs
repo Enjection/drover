@@ -191,6 +191,7 @@ mod tests {
             ServerMessage::Welcome { .. }
             | ServerMessage::PaneCursor { .. }
             | ServerMessage::Frame(_)
+            | ServerMessage::FrameDelta(_)
             | ServerMessage::Terminal(_)
             | ServerMessage::Graphics { .. }
             | ServerMessage::ServerShutdown { .. }
