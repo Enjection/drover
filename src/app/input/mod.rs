@@ -1065,4 +1065,46 @@ mod tests {
         state.mode = Mode::ConfirmClose;
         assert!(!modal_paste_target_active(&state));
     }
+
+    #[test]
+    fn direct_mutation_twins_remain_test_only() {
+        fn assert_cfg_test(source: &str, function_name: &str) {
+            let needle = format!("fn {function_name}(");
+            let function_offset = source
+                .rfind(&needle)
+                .unwrap_or_else(|| panic!("missing direct-mutation twin {function_name}"));
+            let function_line_start = source[..function_offset]
+                .rfind('\n')
+                .map_or(0, |offset| offset + 1);
+            let attribute = source[..function_line_start]
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .map(str::trim);
+            assert_eq!(
+                attribute,
+                Some("#[cfg(test)]"),
+                "{function_name} must stay fenced from production"
+            );
+        }
+
+        let navigate = include_str!("navigate.rs");
+        for function_name in [
+            "handle_navigate_key",
+            "execute_navigate_action",
+            "execute_navigate_action_in_context",
+        ] {
+            assert_cfg_test(navigate, function_name);
+        }
+
+        let modal = include_str!("modal.rs");
+        for function_name in [
+            "confirm_close_accept",
+            "handle_confirm_close_key",
+            "apply_context_menu_action",
+            "handle_context_menu_key",
+        ] {
+            assert_cfg_test(modal, function_name);
+        }
+    }
 }
