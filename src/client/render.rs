@@ -32,7 +32,10 @@ fn infallible<T>(result: Result<T, std::convert::Infallible>) -> T {
 mod tests {
     use super::*;
     use crate::app::state::{
-        CopyFeedback, PopupPaneState, ToastKind, ToastNotification, ViewLayout,
+        ColorPickerState, ColorTarget, ContextMenuKind, ContextMenuState, CopyFeedback,
+        CopyModeSearchState, CopyModeState, MenuListState, PopupPaneState,
+        ProductAnnouncementState, ReleaseNotesState, ToastKind, ToastNotification, ViewLayout,
+        WorktreeCreateState, WorktreeOpenEntry, WorktreeOpenState, WorktreeRemoveState,
     };
     use crate::detect::{Agent, AgentState};
     use crate::layout::PaneId;
@@ -134,6 +137,124 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn assert_full_frame_contract<F>(
+        factory: F,
+        width: u16,
+        height: u16,
+    ) -> (AppState, SemanticFrame)
+    where
+        F: Fn() -> AppState,
+    {
+        let mut server = factory();
+        let mut client = factory();
+        let server_frame = crate::ui::determinism::snapshot_with_runtimes(
+            &mut server,
+            &TerminalRuntimeRegistry::new(),
+            width,
+            height,
+        );
+        let client_frame = client_snapshot(&mut client, width, height);
+        assert_eq!(server_frame, client_frame);
+        (client, client_frame)
+    }
+
+    fn overlay_state(mode: crate::app::Mode) -> AppState {
+        let mut state = state();
+        state.mode = mode;
+        state.name_input = "overlay-name".into();
+        match mode {
+            crate::app::Mode::ReleaseNotes => {
+                state.release_notes = Some(ReleaseNotesState {
+                    version: "9.9.9".into(),
+                    body: "release contract body".into(),
+                    scroll: 0,
+                    preview: false,
+                });
+            }
+            crate::app::Mode::ProductAnnouncement => {
+                state.product_announcement = Some(ProductAnnouncementState {
+                    version: "9.9.9".into(),
+                    id: "contract".into(),
+                    title: "contract announcement".into(),
+                    body: "announcement body".into(),
+                    scroll: 0,
+                    preview: false,
+                });
+            }
+            crate::app::Mode::Copy => {
+                let pane_id = state.workspaces[0].tabs[0].root_pane;
+                state.copy_mode = Some(CopyModeState {
+                    pane_id,
+                    cursor_row: 0,
+                    cursor_col: 0,
+                    entry_offset_from_bottom: 0,
+                    selection: None,
+                    search: CopyModeSearchState::default(),
+                });
+            }
+            crate::app::Mode::NewLinkedWorktree => {
+                state.worktree_create = Some(WorktreeCreateState {
+                    source_workspace_id: "ws".into(),
+                    source_checkout_path: "/repo".into(),
+                    source_existing_membership: None,
+                    source_repo_root: "/repo".into(),
+                    repo_key: "repo".into(),
+                    repo_name: "repo".into(),
+                    branch: "contract".into(),
+                    checkout_path: "/repo-contract".into(),
+                    error: None,
+                    creating: false,
+                });
+            }
+            crate::app::Mode::OpenExistingWorktree => {
+                state.worktree_open = Some(WorktreeOpenState {
+                    source_workspace_id: "ws".into(),
+                    source_existing_membership: None,
+                    source_checkout_path: "/repo".into(),
+                    source_repo_root: "/repo".into(),
+                    repo_key: "repo".into(),
+                    repo_name: "repo".into(),
+                    entries: vec![WorktreeOpenEntry {
+                        path: "/repo-contract".into(),
+                        branch: Some("contract".into()),
+                        is_linked_worktree: true,
+                        already_open_ws_idx: None,
+                    }],
+                    selected: 0,
+                    query: String::new(),
+                    search_focused: false,
+                    error: None,
+                });
+            }
+            crate::app::Mode::ConfirmRemoveWorktree => {
+                state.worktree_remove = Some(WorktreeRemoveState {
+                    workspace_id: "ws".into(),
+                    repo_root: "/repo".into(),
+                    path: "/repo-contract".into(),
+                    error: None,
+                    removing: false,
+                    force_confirmation: false,
+                });
+            }
+            crate::app::Mode::ContextMenu => {
+                state.context_menu = Some(ContextMenuState {
+                    kind: ContextMenuKind::Workspace { ws_idx: 0 },
+                    x: 35,
+                    y: 5,
+                    list: MenuListState::new(0),
+                });
+            }
+            crate::app::Mode::ColorPicker => {
+                state.color_picker = Some(ColorPickerState {
+                    target: ColorTarget::Space { ws_idx: 0 },
+                    selected: 0,
+                });
+            }
+            _ => {}
+        }
+        state
     }
 
     #[test]
@@ -443,6 +564,79 @@ mod tests {
         let client_frame = client_snapshot(&mut client, 120, 36);
         assert!(frame_text(&server_frame).contains("popup"));
         assert!(!frame_text(&client_frame).contains("popup"));
+    }
+
+    #[test]
+    fn b_all_twenty_overlay_modes_match_the_server_frame() {
+        let cases = [
+            (crate::app::Mode::Onboarding, "herdr"),
+            (crate::app::Mode::ColorPicker, "colour"),
+            (crate::app::Mode::ReleaseNotes, "v9.9.9"),
+            (
+                crate::app::Mode::ProductAnnouncement,
+                "contract announcement",
+            ),
+            (crate::app::Mode::Navigate, "NAVIGATE"),
+            (crate::app::Mode::Prefix, "PREFIX"),
+            (crate::app::Mode::Copy, "COPY"),
+            (crate::app::Mode::RenameWorkspace, "rename workspace"),
+            (crate::app::Mode::RenameTab, "rename tab"),
+            (crate::app::Mode::RenamePane, "rename pane"),
+            (crate::app::Mode::NewLinkedWorktree, "new worktree"),
+            (crate::app::Mode::OpenExistingWorktree, "open worktree"),
+            (
+                crate::app::Mode::ConfirmRemoveWorktree,
+                "delete worktree checkout",
+            ),
+            (crate::app::Mode::Resize, "RESIZE"),
+            (crate::app::Mode::ConfirmClose, "Close workspace?"),
+            (crate::app::Mode::ContextMenu, "Rename"),
+            (crate::app::Mode::Settings, "settings"),
+            (crate::app::Mode::GlobalMenu, "reload config"),
+            (crate::app::Mode::KeybindHelp, "keybinds"),
+            (crate::app::Mode::Navigator, "search panes"),
+        ];
+        for (mode, expected) in cases {
+            let (_, frame) = assert_full_frame_contract(|| overlay_state(mode), 120, 36);
+            assert!(
+                frame_text(&frame).contains(expected),
+                "{mode:?} did not draw its expected content {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn b1_navigator_row_detail_is_content_matched() {
+        let (_, frame) =
+            assert_full_frame_contract(|| overlay_state(crate::app::Mode::Navigator), 120, 36);
+        let text = frame_text(&frame);
+        assert!(text.contains("alpha · 1 panes"));
+        assert!(!text.contains("placeholder"));
+    }
+
+    #[test]
+    fn b2_confirm_close_names_the_same_workspace() {
+        let (_, frame) =
+            assert_full_frame_contract(|| overlay_state(crate::app::Mode::ConfirmClose), 120, 36);
+        assert!(frame_text(&frame).contains("alpha"));
+    }
+
+    #[test]
+    fn b3_mobile_navigate_switcher_content_matches() {
+        let (client, frame) =
+            assert_full_frame_contract(|| overlay_state(crate::app::Mode::Navigate), 40, 24);
+        assert_eq!(client.view.layout, ViewLayout::Mobile);
+        assert!(frame_text(&frame).contains("alpha"));
+    }
+
+    #[test]
+    fn terminal_mode_renders_no_overlay() {
+        let (_, frame) =
+            assert_full_frame_contract(|| overlay_state(crate::app::Mode::Terminal), 120, 36);
+        let text = frame_text(&frame);
+        for marker in ["NAVIGATE", "PREFIX", "COPY", "RESIZE", "search panes"] {
+            assert!(!text.contains(marker));
+        }
     }
 
     #[test]
