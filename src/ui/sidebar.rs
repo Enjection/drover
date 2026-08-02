@@ -419,7 +419,28 @@ pub(crate) fn workspace_groups_are_shown(app: &AppState) -> bool {
     false
 }
 
+// Counts how many times the workspace entry list is rebuilt.
+//
+// Thread-local rather than global so it stays correct when tests run in
+// parallel — each test gets its own thread, so each gets its own count.
+//
+// The list is rebuilt by several callers that do not know about each other, so
+// the cost of anything placed in it is multiplied by that number. It was
+// reasoned to be "8-12 per frame" and never counted; this is the counter.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ENTRY_LIST_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_entry_list_builds() -> usize {
+    ENTRY_LIST_BUILDS.with(|c| c.replace(0))
+}
+
 fn workspace_list_entries_inner(app: &AppState, force_expanded: bool) -> Vec<WorkspaceListEntry> {
+    #[cfg(test)]
+    ENTRY_LIST_BUILDS.with(|c| c.set(c.get().saturating_add(1)));
+
     // Which workspaces nest under which is shared policy — the client's
     // federated tree must answer it identically, or the same session would
     // group differently depending on who drew the sidebar.
@@ -2786,6 +2807,67 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         assert_eq!(
             group_footer_control_rects(row),
             (Rect::default(), Rect::default())
+        );
+    }
+
+    /// The entry list is rebuilt several times per frame (see the test above),
+    /// and every row is copied each time, so the row's size is paid over and
+    /// over. Today's rows carry owned labels: `GroupHeader` holds two `String`s
+    /// and `GroupFooter` one, which is what makes the enum this large.
+    ///
+    /// The seam's target is 16 — rows carrying a `GroupId` into a table built
+    /// once per projection, with the labels living there instead. This test
+    /// records where we started so that claim can be checked rather than
+    /// asserted.
+    #[test]
+    fn a_workspace_list_row_is_this_big() {
+        assert_eq!(
+            std::mem::size_of::<WorkspaceListEntry>(),
+            56,
+            "the row size changed; the seam aims to bring this to 16 by moving \
+             owned labels into a per-projection table"
+        );
+    }
+
+    /// What a single frame actually costs, counted rather than reasoned about.
+    ///
+    /// Nothing here asserts the number is *good* — it pins it so that a change
+    /// which quietly adds another rebuild has to say so. Everything the entry
+    /// list carries is paid this many times per frame, which is why the seam
+    /// moves labels out of the rows and into a table built once per projection.
+    #[test]
+    fn a_frame_rebuilds_the_entry_list_this_many_times() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "hetzner"),
+        ];
+        app.ensure_test_terminals();
+        app.mode = Mode::Terminal;
+        app.active = Some(0);
+
+        let area = Rect::new(0, 0, 26, 24);
+        app.view.sidebar_rect = area;
+
+        let _ = take_entry_list_builds();
+        let (cards, headers, footers) = compute_workspace_list_areas(&app, area);
+        let areas_cost = take_entry_list_builds();
+
+        app.view.workspace_card_areas = cards;
+        app.view.workspace_group_header_areas = headers;
+        app.view.workspace_group_footer_areas = footers;
+        let mut terminal = Terminal::new(TestBackend::new(26, 24)).unwrap();
+        terminal
+            .draw(|frame| render_sidebar(&app, &TerminalRuntimeRegistry::new(), frame, area))
+            .unwrap();
+        let render_cost = take_entry_list_builds();
+
+        assert_eq!(
+            (areas_cost, render_cost),
+            (3, 4),
+            "the per-frame rebuild count changed; if that was deliberate update \
+             the numbers, and note that everything the entry list carries is \
+             paid this many times"
         );
     }
 

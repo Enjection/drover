@@ -1,0 +1,295 @@
+{
+  "version": "1.0.0",
+  "lastScanned": 1785672059585,
+  "projectRoot": "/Users/innokentii/homespace/ottrtl/herdr",
+  "techStack": {
+    "languages": [
+      {
+        "name": "Rust",
+        "version": null,
+        "confidence": "high",
+        "markers": [
+          "Cargo.toml"
+        ]
+      }
+    ],
+    "frameworks": [],
+    "packageManager": "cargo",
+    "runtime": null
+  },
+  "build": {
+    "buildCommand": "ZIG=\"/Users/innokentii/.local/share/ottrtl/zig-0.15.2/zig\" cargo build --release --bin herdr 2>&1 | tail -1 && cp target/release/herdr /tmp/herdr-osc-check && tmux kill-server 2>/dev/null; env -u HERDR_SOCKET_PATH -u HERDR_CLIENT_SOCKET_PATH -u HERDR_ENV ./target/release/herdr --session osc-check server stop >/dev/null 2>&1; sleep 1; tmux new-session -d -s herdr-osc -x 120 -y 40 \"env -u HERDR_SOCKET_PATH -u HERDR_CLIENT_SOCKET_PATH -u HERDR_ENV ./target/release/herdr --session osc-check 2>/tmp/osc-client.log\"; sleep 4; tmux send-keys -t herdr-osc -l \"/tmp/oscbin/amp -c 'for i in 1 2 3 4 5; do printf \\\"\\\\033]2;\\\\342\\\\240\\\\213 building\\\\007\\\"; read -t 2 x; done; read x'\"; tmux send-keys -t herdr-osc Enter; echo probe-started",
+    "testCommand": "ZIG=\"/Users/innokentii/.local/share/ottrtl/zig-0.15.2/zig\" cargo fmt && ZIG=\"/Users/innokentii/.local/share/ottrtl/zig-0.15.2/zig\" cargo clippy --bin herdr --all-features --all-targets -- -D warnings 2>&1 | tail -2 && ZIG=\"/Users/innokentii/.local/share/ottrtl/zig-0.15.2/zig\" cargo test --bin herdr -- --test-threads=1 2>&1 | tail -4",
+    "lintCommand": "cargo clippy",
+    "devCommand": "cargo run",
+    "scripts": {}
+  },
+  "conventions": {
+    "namingStyle": null,
+    "importStyle": null,
+    "testPattern": null,
+    "fileOrganization": null
+  },
+  "structure": {
+    "isMonorepo": false,
+    "workspaces": [],
+    "mainDirectories": [
+      "assets",
+      "docs",
+      "scripts",
+      "src",
+      "tests"
+    ],
+    "gitBranches": {
+      "defaultBranch": "master",
+      "branchingStrategy": null
+    }
+  },
+  "customNotes": [],
+  "directoryMap": {
+    "assets": {
+      "path": "assets",
+      "purpose": "Static assets",
+      "fileCount": 4,
+      "lastAccessed": 1785672059575,
+      "keyFiles": [
+        "logo.png",
+        "logo.svg",
+        "og-card.png",
+        "screenshot.png"
+      ]
+    },
+    "docs": {
+      "path": "docs",
+      "purpose": "Documentation",
+      "fileCount": 0,
+      "lastAccessed": 1785672059575,
+      "keyFiles": []
+    },
+    "nix": {
+      "path": "nix",
+      "purpose": null,
+      "fileCount": 1,
+      "lastAccessed": 1785672059576,
+      "keyFiles": [
+        "package.nix"
+      ]
+    },
+    "packaging": {
+      "path": "packaging",
+      "purpose": null,
+      "fileCount": 0,
+      "lastAccessed": 1785672059576,
+      "keyFiles": []
+    },
+    "scripts": {
+      "path": "scripts",
+      "purpose": "Build/utility scripts",
+      "fileCount": 29,
+      "lastAccessed": 1785672059576,
+      "keyFiles": [
+        "__init__.py",
+        "agent_detection_manifest_check.py",
+        "build_vendored_libghostty_vt.sh",
+        "capture_agent_screen.py",
+        "capture_key_matrix.py"
+      ]
+    },
+    "src": {
+      "path": "src",
+      "purpose": "Source code",
+      "fileCount": 34,
+      "lastAccessed": 1785672059576,
+      "keyFiles": [
+        "agent_resume.rs",
+        "build_info.rs",
+        "checksum.rs",
+        "cli.rs",
+        "config.rs"
+      ]
+    },
+    "target": {
+      "path": "target",
+      "purpose": null,
+      "fileCount": 2,
+      "lastAccessed": 1785672059576,
+      "keyFiles": [
+        "CACHEDIR.TAG"
+      ]
+    },
+    "tests": {
+      "path": "tests",
+      "purpose": "Test files",
+      "fileCount": 9,
+      "lastAccessed": 1785672059576,
+      "keyFiles": [
+        "api_ping.rs",
+        "auto_detect.rs",
+        "cli.rs",
+        "client_mode.rs",
+        "cross_area.rs"
+      ]
+    },
+    "vendor": {
+      "path": "vendor",
+      "purpose": "Third-party code",
+      "fileCount": 3,
+      "lastAccessed": 1785672059576,
+      "keyFiles": [
+        "libghostty-vt.patches.md",
+        "libghostty-vt.vendor.json",
+        "portable-pty.patches.md"
+      ]
+    },
+    "website": {
+      "path": "website",
+      "purpose": null,
+      "fileCount": 14,
+      "lastAccessed": 1785672059576,
+      "keyFiles": [
+        "README.md",
+        "_headers",
+        "_redirects",
+        "agent-guide.md",
+        "astro.config.mjs"
+      ]
+    },
+    "workers": {
+      "path": "workers",
+      "purpose": null,
+      "fileCount": 0,
+      "lastAccessed": 1785672059576,
+      "keyFiles": []
+    },
+    "src/api": {
+      "path": "src/api",
+      "purpose": "API routes",
+      "fileCount": 8,
+      "lastAccessed": 1785672059577,
+      "keyFiles": [
+        "client.rs",
+        "event_hub.rs",
+        "mod.rs"
+      ]
+    },
+    "src/app": {
+      "path": "src/app",
+      "purpose": "Application code",
+      "fileCount": 20,
+      "lastAccessed": 1785672059577,
+      "keyFiles": [
+        "actions.rs",
+        "agent_resume.rs",
+        "agent_view.rs"
+      ]
+    },
+    "src/config": {
+      "path": "src/config",
+      "purpose": "Configuration files",
+      "fileCount": 6,
+      "lastAccessed": 1785672059577,
+      "keyFiles": [
+        "io.rs",
+        "keybinds.rs",
+        "model.rs"
+      ]
+    },
+    "tests/fixtures": {
+      "path": "tests/fixtures",
+      "purpose": "Test fixtures",
+      "fileCount": 3,
+      "lastAccessed": 1785672059577,
+      "keyFiles": [
+        "keyboard_protocol_corpus.tsv",
+        "linux_terminal_variants.tsv",
+        "macos_terminal_variants.tsv"
+      ]
+    },
+    "website/assets": {
+      "path": "website/assets",
+      "purpose": "Static assets",
+      "fileCount": 18,
+      "lastAccessed": 1785672059577,
+      "keyFiles": [
+        "author-can.jpeg",
+        "demo-v2.mp4",
+        "doc-og-card-v2.png"
+      ]
+    }
+  },
+  "hotPaths": [
+    {
+      "path": "src/ui/sidebar.rs",
+      "accessCount": 27,
+      "lastAccessed": 1785674208818,
+      "type": "file"
+    },
+    {
+      "path": "src/ui/mobile.rs",
+      "accessCount": 6,
+      "lastAccessed": 1785672222479,
+      "type": "file"
+    },
+    {
+      "path": "src/app/state.rs",
+      "accessCount": 5,
+      "lastAccessed": 1785674224130,
+      "type": "file"
+    },
+    {
+      "path": "src/ui.rs",
+      "accessCount": 3,
+      "lastAccessed": 1785672489708,
+      "type": "file"
+    },
+    {
+      "path": "src/app/input/mouse.rs",
+      "accessCount": 3,
+      "lastAccessed": 1785674668281,
+      "type": "file"
+    },
+    {
+      "path": "src/client/projection.rs",
+      "accessCount": 2,
+      "lastAccessed": 1785672363677,
+      "type": "file"
+    },
+    {
+      "path": "src/protocol/wire.rs",
+      "accessCount": 2,
+      "lastAccessed": 1785692226615,
+      "type": "file"
+    },
+    {
+      "path": "src/app/actions.rs",
+      "accessCount": 1,
+      "lastAccessed": 1785672227659,
+      "type": "file"
+    },
+    {
+      "path": "src/persist/restore.rs",
+      "accessCount": 1,
+      "lastAccessed": 1785672434115,
+      "type": "file"
+    },
+    {
+      "path": "src/app/mod.rs",
+      "accessCount": 1,
+      "lastAccessed": 1785672440920,
+      "type": "file"
+    },
+    {
+      "path": "src/app/input/sidebar.rs",
+      "accessCount": 1,
+      "lastAccessed": 1785673007855,
+      "type": "file"
+    },
+    {
+      "path": "scripts/divergence_census.sh",
+      "accessCount": 1,
+      "lastAccessed": 1785692121193,
+      "type": "file"
+    }
+  ],
+  "userDirectives": []
+}
