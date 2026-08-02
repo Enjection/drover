@@ -113,9 +113,27 @@ pub struct FederatedRunner {
 }
 
 impl FederatedRunner {
-    pub fn new(client: FederatedClient) -> Self {
+    /// Builds a runner that can already wake the client loop.
+    ///
+    /// The waker is taken here rather than installed afterwards because every
+    /// connection clones this sink when its wire opens, so a wire opened before
+    /// the waker arrived could never wake the loop for the rest of its life.
+    /// That is exactly what happened: peers attached at startup got a sink with
+    /// no waker, their frames waited for the next local keystroke, and the bug
+    /// looked fixed only because reconnecting opened a *new* wire — by then the
+    /// waker existed.
+    ///
+    /// Passing it to the constructor makes the ordering unstateable rather than
+    /// merely documented.
+    pub fn new(
+        client: FederatedClient,
+        wake: tokio::sync::mpsc::Sender<super::ClientLoopEvent>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
-        let tx = ConnectionSink { tx, wake: None };
+        let tx = ConnectionSink {
+            tx,
+            wake: Some(wake),
+        };
         Self {
             client,
             writers: HashMap::new(),
@@ -243,14 +261,6 @@ impl FederatedRunner {
             .map_err(AttachError::Connect)?;
         self.writers.insert(handle, writer);
         Ok(())
-    }
-
-    /// Gives the runner a way to wake the client loop when a peer speaks.
-    ///
-    /// Without one, peers are only noticed when something else already woke
-    /// the loop.
-    pub(crate) fn wake_with(&mut self, wake: tokio::sync::mpsc::Sender<super::ClientLoopEvent>) {
-        self.tx.wake = Some(wake);
     }
 
     /// Sends one wire message to the named server.
@@ -586,7 +596,48 @@ mod tests {
     }
 
     fn runner() -> FederatedRunner {
-        FederatedRunner::new(FederatedClient::new(ClipboardPolicy::FocusedServerOnly, 32))
+        let (wake, _rx) = tokio::sync::mpsc::channel(8);
+        FederatedRunner::new(
+            FederatedClient::new(ClipboardPolicy::FocusedServerOnly, 32),
+            wake,
+        )
+    }
+
+    /// Every wire a runner opens must be able to wake the client loop, from the
+    /// moment it opens.
+    ///
+    /// The waker used to be installed after construction, and each connection
+    /// clones the sink it was handed when its wire opened — so peers attached
+    /// at startup got one with no waker and never woke the loop again. Their
+    /// frames waited for the next local keystroke, which is why a keypress
+    /// appeared to take effect on release. It read as fixed only because
+    /// reconnecting opens a *new* wire, by which time the waker existed.
+    ///
+    /// Taking the waker in the constructor makes that ordering unstateable.
+    /// This asserts the property the constructor is there to guarantee.
+    #[test]
+    fn every_connection_a_runner_opens_can_wake_the_loop() {
+        let (wake, mut rx) = tokio::sync::mpsc::channel(8);
+        let runner = FederatedRunner::new(
+            FederatedClient::new(ClipboardPolicy::FocusedServerOnly, 32),
+            wake,
+        );
+
+        // What `open_wire` hands to a connection's reader thread.
+        let sink = runner.tx.clone();
+        sink.send(ConnectionEvent::Disconnected {
+            handle: "box".to_owned(),
+            reason: None,
+        })
+        .expect("the queue is open");
+
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(super::super::ClientLoopEvent::FederatedReady)
+            ),
+            "a connection cloned from the runner must wake the loop"
+        );
     }
 
     fn drain_until<F>(runner: &mut FederatedRunner, mut done: F) -> Vec<Effect>

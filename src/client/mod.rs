@@ -1796,6 +1796,12 @@ async fn run_client_loop(
 ) -> Result<(), ClientError> {
     #[cfg(windows)]
     let _ = config.mouse_scroll_lines;
+    // Created before anything that might need to wake this loop. Federated
+    // peers get their own reader threads which queue into the runner rather
+    // than into this channel, and they have to be able to say so from the
+    // moment their wire opens -- a wire that opens without a waker never gets
+    // one, because each connection clones the sink it was given.
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<ClientLoopEvent>(256);
     let draw_host_cursor = attach_escape.is_none() && should_draw_host_cursor(config.host_cursor);
     #[cfg(unix)]
     let is_remote_client = is_remote_client_process();
@@ -1844,6 +1850,7 @@ async fn run_client_loop(
                             arbitration::ClipboardPolicy::FocusedServerOnly,
                             64,
                         ),
+                        event_tx.clone(),
                     );
                     if let Some(primary) = primary.as_deref() {
                         if let Err(err) = runner.register_external(primary) {
@@ -1885,15 +1892,6 @@ async fn run_client_loop(
     }
     debug!(?negotiated_encoding, "client render encoding active");
     let host_mouse_capture_active = Arc::new(AtomicBool::new(state.mouse_capture_active));
-
-    // Channel for events from the stdin, resize, and server reader threads.
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<ClientLoopEvent>(256);
-    // Federated peers get their own reader threads, which queue into the
-    // runner rather than into this channel. They still have to be able to say
-    // so, or their frames wait for the next thing that wakes this loop.
-    if let Some(runner) = state.federation.as_mut() {
-        runner.wake_with(event_tx.clone());
-    }
 
     // Spawn the stdin reader thread.
     let will_query_host_terminal_theme =

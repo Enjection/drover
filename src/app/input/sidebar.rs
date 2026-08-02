@@ -1529,7 +1529,7 @@ mod tests {
 
         // The rest of a footer row is claimed too, so it cannot fall through to
         // the empty-space handler and be read as "make a new space".
-        let mut app = federated_app_for_footer_test();
+        let app = federated_app_for_footer_test();
         let (_, menu) = footer_rects(&app, "hetzner");
         assert!(
             !app.state.on_sidebar_empty_space(1, menu.y),
