@@ -42,6 +42,9 @@ use crate::protocol::FrameData;
 /// One server the sidebar is showing.
 struct Peer {
     handle: String,
+    /// Kept so a server that went away can be reached again. Without it the
+    /// only route back after a restart is relaunching the client.
+    api_socket: std::path::PathBuf,
     client_socket: std::path::PathBuf,
     /// The live feed, or `None` once it has dropped. The server stays in the
     /// model either way — its workspaces are unreachable, not gone.
@@ -70,6 +73,8 @@ pub struct ClientChrome {
     focused_handle: String,
     server_diagnostics: super::per_server::ServerScoped<String>,
     terminal: (u16, u16),
+    /// Servers that have gone away and when to try them again.
+    reconnect: super::reconnect::ReconnectSchedule,
     /// When this chrome started drawing, so spinner animation can be derived
     /// from the clock rather than from a tick count nobody here increments.
     started: std::time::Instant,
@@ -120,6 +125,7 @@ impl ClientChrome {
             };
             connected.push(Peer {
                 handle: peer.handle.clone(),
+                api_socket: peer.api_socket.clone(),
                 client_socket: crate::server::socket_paths::derive_client_socket_from_api_socket(
                     &peer.api_socket,
                 ),
@@ -139,6 +145,11 @@ impl ClientChrome {
             .first()
             .map(|peer| peer.handle.clone())
             .unwrap_or_default();
+        let unreachable_at_startup: Vec<String> = connected
+            .iter()
+            .filter(|peer| peer.source.is_none())
+            .map(|peer| peer.handle.clone())
+            .collect();
         let mut chrome = Self {
             federation,
             peers: connected,
@@ -151,8 +162,15 @@ impl ClientChrome {
             focused_handle,
             server_diagnostics: crate::client::per_server::ServerScoped::default(),
             terminal,
+            reconnect: super::reconnect::ReconnectSchedule::new(),
             started: std::time::Instant::now(),
         };
+        // A machine that was down when the client started is no different from
+        // one that dropped a moment later: both are worth trying again.
+        let now = std::time::Instant::now();
+        for handle in unreachable_at_startup {
+            chrome.reconnect.lost(&handle, now);
+        }
         chrome.rebuild_projection();
         if chrome.state().active.is_some() {
             chrome.state_mut().mode = crate::app::Mode::Terminal;
@@ -414,6 +432,13 @@ impl ClientChrome {
     }
 
     pub(crate) fn mark_wire_lost(&mut self, handle: &str, reason: Option<String>) {
+        self.reconnect.lost(handle, std::time::Instant::now());
+        // The API feed dies with the wire; dropping it here means the retry
+        // reopens both rather than leaving a half-connected server that shows
+        // rows it can no longer update.
+        if let Some(peer) = self.peers.iter_mut().find(|peer| peer.handle == handle) {
+            peer.source = None;
+        }
         if self.federation.mark_lost(handle, reason) {
             if self.focused_handle == handle {
                 if let Some(next) = self
@@ -429,6 +454,63 @@ impl ClientChrome {
             self.rebuild_projection();
             self.compute_view();
         }
+    }
+
+    /// Servers whose next reconnection attempt is due, with the socket to
+    /// reach each one's wire on.
+    pub(crate) fn reconnect_due(
+        &self,
+        now: std::time::Instant,
+    ) -> Vec<(String, std::path::PathBuf)> {
+        self.reconnect
+            .due(now)
+            .into_iter()
+            .filter_map(|handle| {
+                let peer = self.peers.iter().find(|peer| peer.handle == handle)?;
+                Some((handle, peer.client_socket.clone()))
+            })
+            .collect()
+    }
+
+    /// Reopens one server's API feed and takes a fresh snapshot.
+    ///
+    /// The snapshot replaces what that server last reported, so a restart that
+    /// changed its spaces shows the new ones rather than the old.
+    pub(crate) fn reconnect_api(&mut self, handle: &str) -> bool {
+        let Some(index) = self.peers.iter().position(|peer| peer.handle == handle) else {
+            return false;
+        };
+        let socket = self.peers[index].api_socket.clone();
+        let Some(server) = self.federation.server_mut(handle) else {
+            return false;
+        };
+        match ApiChromeSource::connect(&socket, &mut server.model) {
+            Ok(source) => {
+                self.peers[index].source = Some(source);
+                true
+            }
+            Err(err) => {
+                tracing::debug!(%handle, %err, "federated server is still unreachable");
+                false
+            }
+        }
+    }
+
+    /// Records that a server is back: reachable, and drawn from its new
+    /// snapshot.
+    pub(crate) fn note_reconnected(&mut self, handle: &str) {
+        self.reconnect.succeeded(handle);
+        self.federation.mark_connected(handle);
+        self.server_diagnostics.remove(handle);
+        self.sync_server_diagnostics();
+        self.rebuild_projection();
+        self.compute_view();
+        tracing::info!(%handle, "federated server is back");
+    }
+
+    /// Records a failed attempt, so the next one waits longer.
+    pub(crate) fn note_reconnect_failed(&mut self, handle: &str, now: std::time::Instant) {
+        self.reconnect.failed(handle, now);
     }
 
     pub(crate) fn apply_server_diagnostic(&mut self, handle: &str, diagnostic: Option<String>) {
@@ -650,6 +732,7 @@ mod tests {
             focused_handle: String::new(),
             server_diagnostics: crate::client::per_server::ServerScoped::default(),
             terminal,
+            reconnect: crate::client::reconnect::ReconnectSchedule::new(),
             started: std::time::Instant::now(),
         };
         chrome.compute_view();
@@ -1213,6 +1296,69 @@ mod tests {
         assert!(
             matches!(action, Some(crate::app::MouseAction::FocusWorkspace { ws_idx }) if ws_idx == want_idx),
             "a left click alone must ask to focus the space under the cursor"
+        );
+    }
+
+    /// A server that was unreachable when the client started is no different
+    /// from one that dropped later: both should come back on their own.
+    #[test]
+    fn an_unreachable_server_is_retried_from_the_start() {
+        let chrome = ClientChrome::connect(
+            &[PeerSpec {
+                handle: "box".into(),
+                api_socket: "/nonexistent/a.sock".into(),
+                origin: ServerOrigin::local(None),
+            }],
+            crate::app::AppState::projected(),
+            (80, 24),
+        )
+        .expect("an unreachable peer is not an error");
+
+        assert!(
+            !chrome.federation.servers()[0].health.is_connected(),
+            "it starts out unreachable"
+        );
+        let due =
+            chrome.reconnect_due(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        assert_eq!(
+            due.iter()
+                .map(|(handle, _)| handle.as_str())
+                .collect::<Vec<_>>(),
+            vec!["box"],
+            "and is queued to be tried again"
+        );
+    }
+
+    /// A wire that drops mid-session must schedule its own return, and must
+    /// drop the API feed with it so the retry reopens both together.
+    #[test]
+    fn losing_a_wire_schedules_a_retry_of_the_whole_server() {
+        let mut chrome = ClientChrome::connect(
+            &[PeerSpec {
+                handle: "box".into(),
+                api_socket: "/nonexistent/a.sock".into(),
+                origin: ServerOrigin::local(None),
+            }],
+            crate::app::AppState::projected(),
+            (80, 24),
+        )
+        .expect("an unreachable peer is not an error");
+
+        let now = std::time::Instant::now();
+        chrome.mark_wire_lost("box", Some("reset".into()));
+        assert!(
+            chrome.peers[0].source.is_none(),
+            "the API feed goes with the wire"
+        );
+
+        // A failed attempt pushes the next one out rather than spinning.
+        chrome.note_reconnect_failed("box", now);
+        chrome.note_reconnect_failed("box", now);
+        assert!(
+            chrome
+                .reconnect_due(now + std::time::Duration::from_millis(600))
+                .is_empty(),
+            "two failures mean waiting longer than the first interval"
         );
     }
 

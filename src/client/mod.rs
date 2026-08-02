@@ -35,6 +35,7 @@ pub(crate) mod mode_ownership;
 pub(crate) mod mode_router;
 pub(crate) mod per_server;
 pub(crate) mod projection;
+pub(crate) mod reconnect;
 pub(crate) mod render;
 pub(crate) mod session_model;
 #[cfg(test)]
@@ -493,6 +494,68 @@ fn queue_chrome_repaint(
         pending.push_back(ClientLoopEvent::FederatedMessage(ServerMessage::Frame(
             frame,
         )));
+    }
+}
+
+/// Tries the servers whose next reconnection attempt is due.
+///
+/// Both connections have to come back for a server to be usable: the API feed
+/// carries what its spaces are, the wire carries the pane. Reopening one alone
+/// leaves a server that lists rows it cannot draw, or draws a pane it cannot
+/// describe, so a partial success is treated as a failure and retried whole.
+fn retry_lost_servers(state: &mut ClientState) {
+    let now = std::time::Instant::now();
+    let due = match state.chrome.as_ref() {
+        Some(chrome) => chrome.reconnect_due(now),
+        None => return,
+    };
+    if due.is_empty() {
+        return;
+    }
+    let (cols, rows) = state.reported_size;
+    let pane = state.chrome.as_ref().map_or((cols, rows), |chrome| {
+        let pane = chrome.pane_area();
+        (pane.width, pane.height)
+    });
+
+    for (handle, client_socket) in due {
+        let wire_back = match state.federation.as_mut() {
+            Some(runner) => {
+                let transport = crate::transport::LocalTransport::new(
+                    crate::transport::Endpoint::path(client_socket),
+                );
+                match runner.reattach_with_geometry(
+                    handle.clone(),
+                    &transport,
+                    cols,
+                    rows,
+                    pane.0,
+                    pane.1,
+                ) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::debug!(%handle, %err, "federated wire is still down");
+                        false
+                    }
+                }
+            }
+            None => false,
+        };
+
+        let Some(chrome) = state.chrome.as_mut() else {
+            return;
+        };
+        if wire_back && chrome.reconnect_api(&handle) {
+            chrome.note_reconnected(&handle);
+            state.request_repaint();
+        } else {
+            if wire_back {
+                // The wire came up but the API did not; drop back to lost so
+                // the next attempt reopens both together.
+                chrome.mark_wire_lost(&handle, Some("api feed unavailable".to_owned()));
+            }
+            chrome.note_reconnect_failed(&handle, now);
+        }
     }
 }
 
@@ -2343,6 +2406,7 @@ async fn run_client_loop(
             // iteration is what reads the queue.
             ClientLoopEvent::FederatedReady => {}
             ClientLoopEvent::Timer => {
+                retry_lost_servers(&mut state);
                 let polled = state
                     .chrome
                     .as_mut()

@@ -230,7 +230,11 @@ impl FederatedModel {
         }
     }
 
-    #[cfg(test)]
+    /// Marks a server reachable again after it came back.
+    ///
+    /// Its model is left alone: the caller re-snapshots over the top, and
+    /// keeping the old rows until then means the sidebar does not blink empty
+    /// during a restart.
     pub fn mark_connected(&mut self, handle: &str) -> bool {
         match self.server_mut(handle) {
             Some(server) => {

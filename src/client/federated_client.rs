@@ -87,6 +87,24 @@ impl FederatedClient {
         Ok(())
     }
 
+    /// Takes a server back after it has been away.
+    ///
+    /// The inbox is replaced rather than reused. It holds the baseline a delta
+    /// stream is described against, and the frame that baseline came from
+    /// belongs to a connection that is gone; the new one starts by sending a
+    /// whole frame of its own. Keeping the old one risks applying the new
+    /// server's changes to the dead one's picture.
+    ///
+    /// Returns false for a handle this client does not know.
+    pub fn readmit_server(&mut self, handle: &str) -> bool {
+        if !self.federation.mark_connected(handle) {
+            return false;
+        }
+        self.inboxes
+            .insert(handle.to_owned(), ConnectionInbox::new(self.control_limit));
+        true
+    }
+
     pub fn focus(&mut self, handle: &str) {
         self.arbiter.focus(handle);
     }
@@ -221,6 +239,95 @@ fn is_global(message: &ServerMessage) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// A restart must be recoverable. Losing a server keeps it in the model so
+    /// its rows stay visible; taking it back has to be possible from there, or
+    /// the only way back is relaunching the client.
+    #[test]
+    fn a_lost_server_can_be_taken_back() {
+        let mut client = FederatedClient::new(ClipboardPolicy::FocusedServerOnly, 8);
+        client.add_server("box").expect("added");
+        client.lose_server("box", Some("gone".into()));
+        assert!(!client.federation().servers()[0].health.is_connected());
+
+        assert!(client.readmit_server("box"), "a known server comes back");
+        assert!(
+            client.federation().servers()[0].health.is_connected(),
+            "and is reachable again"
+        );
+    }
+
+    /// The inbox carries the baseline a delta stream is described against, and
+    /// that baseline belongs to the connection that died. Applying the new
+    /// server's changes to the dead one's picture would draw a frame that
+    /// never existed on either.
+    #[test]
+    fn taking_a_server_back_starts_its_stream_over() {
+        use crate::protocol::{CellData, CellPatch, CursorState, FrameData, FrameDelta};
+
+        fn cell(symbol: &str) -> CellData {
+            CellData {
+                symbol: symbol.to_owned(),
+                fg: 0,
+                bg: 0,
+                modifier: 0,
+                skip: false,
+                hyperlink: None,
+            }
+        }
+
+        let mut client = FederatedClient::new(ClipboardPolicy::FocusedServerOnly, 8);
+        client.add_server("box").expect("added");
+        client.deliver(
+            "box",
+            ServerMessage::Frame(FrameData {
+                cells: vec![cell("a"); 4],
+                width: 2,
+                height: 2,
+                cursor: Some(CursorState {
+                    x: 0,
+                    y: 0,
+                    visible: true,
+                    shape: 0,
+                }),
+                hyperlinks: Vec::new(),
+                graphics: Vec::new(),
+            }),
+        );
+        let _ = client.pump();
+
+        client.lose_server("box", None);
+        assert!(client.readmit_server("box"));
+
+        // A delta from the old stream must no longer land on anything.
+        client.deliver(
+            "box",
+            ServerMessage::FrameDelta(FrameDelta {
+                width: 2,
+                height: 2,
+                scroll: 0,
+                cells: vec![CellPatch {
+                    x: 0,
+                    y: 0,
+                    cell: cell("Z"),
+                }],
+                cursor: None,
+                hyperlinks: Vec::new(),
+                graphics: Vec::new(),
+            }),
+        );
+        assert!(
+            client.pump().is_empty(),
+            "the old baseline is gone, so the stale delta draws nothing"
+        );
+    }
+
+    /// A handle nobody added is not a server that went away.
+    #[test]
+    fn an_unknown_server_cannot_be_taken_back() {
+        let mut client = FederatedClient::new(ClipboardPolicy::FocusedServerOnly, 8);
+        assert!(!client.readmit_server("never-existed"));
+    }
     use super::*;
     use crate::client::federation::ServerHealth;
     use crate::protocol::FrameData;

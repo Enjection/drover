@@ -171,7 +171,54 @@ impl FederatedRunner {
     ) -> Result<(), AttachError> {
         let handle = handle.into();
         self.client.add_server(handle.clone())?;
+        self.open_wire(
+            handle,
+            transport,
+            terminal_cols,
+            terminal_rows,
+            pane_cols,
+            pane_rows,
+        )
+    }
 
+    /// Opens a fresh wire to a server that was already known and went away.
+    ///
+    /// Separate from [`Self::attach_with_geometry`] because that one refuses a
+    /// handle it already has, which is exactly the state a server is in after
+    /// it drops: kept in the model so its rows stay visible, and therefore no
+    /// longer addable.
+    pub fn reattach_with_geometry(
+        &mut self,
+        handle: impl Into<String>,
+        transport: &dyn Transport,
+        terminal_cols: u16,
+        terminal_rows: u16,
+        pane_cols: u16,
+        pane_rows: u16,
+    ) -> Result<(), AttachError> {
+        let handle = handle.into();
+        if !self.client.readmit_server(&handle) {
+            return Err(AttachError::Handle(HandleError::Duplicate));
+        }
+        self.open_wire(
+            handle,
+            transport,
+            terminal_cols,
+            terminal_rows,
+            pane_cols,
+            pane_rows,
+        )
+    }
+
+    fn open_wire(
+        &mut self,
+        handle: String,
+        transport: &dyn Transport,
+        terminal_cols: u16,
+        terminal_rows: u16,
+        pane_cols: u16,
+        pane_rows: u16,
+    ) -> Result<(), AttachError> {
         let endpoint = transport.connect()?;
         let path = endpoint
             .as_path()
