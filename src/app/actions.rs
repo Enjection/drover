@@ -1287,6 +1287,16 @@ impl AppState {
     }
 
     pub(crate) fn visible_workspace_order(&self) -> Vec<usize> {
+        // A client that drew its own sidebar already decided which rows are on
+        // screen and in what order. Folding a section removes its rows, so
+        // walking the workspace list instead would step the selection into a
+        // space nobody can see.
+        if let Some(areas) = self.view.client_workspace_card_areas.as_ref() {
+            let order: Vec<usize> = areas.iter().map(|area| area.ws_idx).collect();
+            if !order.is_empty() {
+                return order;
+            }
+        }
         // Mobile always shows the worktree tree expanded, so its visible order
         // must ignore collapse state to match what the switcher renders.
         let entries = if self.view.layout == ViewLayout::Mobile {

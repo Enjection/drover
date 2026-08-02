@@ -1778,6 +1778,38 @@ mod tests {
         );
     }
 
+    /// Keyboard navigation walks what is on screen. A folded section's spaces
+    /// are not on screen, so stepping through spaces must skip them — landing
+    /// the selection on a row nobody can see is the sidebar equivalent of
+    /// scrolling to nowhere.
+    #[test]
+    fn keyboard_navigation_skips_a_folded_sections_spaces() {
+        let mut chrome = two_seeded_servers();
+
+        let all = chrome.state().visible_workspace_order();
+        assert_eq!(all.len(), 2, "both servers' spaces are reachable: {all:?}");
+
+        // Fold the first section by clicking its header.
+        let header_y = chrome.sidebar_area().y;
+        chrome.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: header_y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+
+        let folded = chrome.state().visible_workspace_order();
+        assert_eq!(
+            folded.len(),
+            1,
+            "the folded section's space is no longer walked: {folded:?}"
+        );
+        assert!(
+            !folded.contains(&all[0]),
+            "and it is the folded one that went"
+        );
+    }
+
     /// Clicking a section header folds it, and that is entirely client-side —
     /// no server hears about it.
     #[test]
