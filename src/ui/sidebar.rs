@@ -341,9 +341,15 @@ pub(crate) enum WorkspaceListEntry {
     /// Only the client emits these, and only once it is showing more than one
     /// server; a server never groups its own spaces, so its sidebar keeps the
     /// exact row sequence it had before headers existed.
+    ///
+    /// Carries a [`GroupId`] rather than the group's name. The entry list is
+    /// rebuilt seven times per frame — see
+    /// `a_frame_rebuilds_the_entry_list_this_many_times` — so an owned label
+    /// here is allocated seven times per frame per group, and made every row in
+    /// the list 56 bytes instead of 16. The name is resolved once, where an
+    /// owned one is actually needed: the published hit areas.
     GroupHeader {
-        key: String,
-        label: String,
+        group: GroupId,
         folded: bool,
         /// The focused pane lives in this group, so folding it away would hide
         /// where the user is standing. The header says so instead of pretending
@@ -356,8 +362,57 @@ pub(crate) enum WorkspaceListEntry {
     /// express: make a space *there*, or let go of the connection. A folded
     /// group emits none of this — folding is for getting it out of the way.
     GroupFooter {
-        key: String,
+        group: GroupId,
     },
+}
+
+/// Which group a row belongs to, by order of first appearance.
+///
+/// An index rather than a name because rows are cheap and transient while names
+/// are neither. Identity stays the group's key — see [`group_key_at`] — so
+/// nothing that outlives a frame holds one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct GroupId(pub(crate) u16);
+
+/// The key of the `id`th distinct group, in order of first appearance.
+///
+/// Walks the workspace list rather than consulting a cached table: this runs a
+/// handful of times per frame when hit areas are built, against a rebuild loop
+/// that ran seven times, so the table would cost more to keep correct than it
+/// saves.
+pub(crate) fn group_key_at(app: &AppState, id: GroupId) -> Option<&str> {
+    let mut seen: Vec<&str> = Vec::new();
+    for ws in &app.workspaces {
+        let Some(key) = ws.group_key.as_deref() else {
+            continue;
+        };
+        if seen.contains(&key) {
+            continue;
+        }
+        if seen.len() == usize::from(id.0) {
+            return Some(key);
+        }
+        seen.push(key);
+    }
+    None
+}
+
+/// The id of the group `key` belongs to, or `None` when it is not a group.
+fn group_id_of(app: &AppState, key: &str) -> Option<GroupId> {
+    let mut seen: Vec<&str> = Vec::new();
+    for ws in &app.workspaces {
+        let Some(candidate) = ws.group_key.as_deref() else {
+            continue;
+        };
+        if seen.contains(&candidate) {
+            continue;
+        }
+        if candidate == key {
+            return u16::try_from(seen.len()).ok().map(GroupId);
+        }
+        seen.push(candidate);
+    }
+    None
 }
 
 /// Height of a group header in the workspace list body.
@@ -482,20 +537,21 @@ fn workspace_list_entries_inner(app: &AppState, force_expanded: bool) -> Vec<Wor
             let key = group_key_of(parent_idx);
             if key != open_group {
                 if let Some(closing) = open_group.filter(|_| !group_folded && !force_expanded) {
-                    entries.push(WorkspaceListEntry::GroupFooter {
-                        key: closing.to_string(),
-                    });
+                    if let Some(group) = group_id_of(app, closing) {
+                        entries.push(WorkspaceListEntry::GroupFooter { group });
+                    }
                 }
                 group_folded = false;
                 if let Some(key) = key {
                     let pinned = visible_group_idx.and_then(group_key_of) == Some(key);
                     group_folded = !force_expanded && app.collapsed_group_keys.contains(key);
-                    entries.push(WorkspaceListEntry::GroupHeader {
-                        key: key.to_string(),
-                        label: key.to_string(),
-                        folded: group_folded,
-                        pinned,
-                    });
+                    if let Some(group) = group_id_of(app, key) {
+                        entries.push(WorkspaceListEntry::GroupHeader {
+                            group,
+                            folded: group_folded,
+                            pinned,
+                        });
+                    }
                 }
                 open_group = key;
             }
@@ -550,9 +606,9 @@ fn workspace_list_entries_inner(app: &AppState, force_expanded: bool) -> Vec<Wor
     }
 
     if let Some(closing) = open_group.filter(|_| !group_folded && !force_expanded) {
-        entries.push(WorkspaceListEntry::GroupFooter {
-            key: closing.to_string(),
-        });
+        if let Some(group) = group_id_of(app, closing) {
+            entries.push(WorkspaceListEntry::GroupFooter { group });
+        }
     }
 
     entries
@@ -839,32 +895,40 @@ pub(crate) fn compute_workspace_list_areas(
                     .saturating_add(gap)
                     .min(body_bottom);
             }
+            // Hit areas outlive the frame and are read on a later input
+            // event, so this is where a group's name is resolved into something
+            // owned — once, rather than on every rebuild of the row list.
             WorkspaceListEntry::GroupHeader {
-                key,
-                label,
+                group,
                 folded,
                 pinned,
             } => {
                 if row_y.saturating_add(GROUP_HEADER_ROWS) > body_bottom {
                     break;
                 }
+                let Some(key) = group_key_at(app, *group) else {
+                    continue;
+                };
                 headers.push(crate::app::state::WorkspaceGroupHeaderArea {
-                    key: key.clone(),
-                    label: label.clone(),
+                    key: key.to_owned(),
+                    label: key.to_owned(),
                     rect: Rect::new(body.x, row_y, body.width, GROUP_HEADER_ROWS),
                     folded: *folded,
                     pinned: *pinned,
                 });
                 row_y = row_y.saturating_add(GROUP_HEADER_ROWS).min(body_bottom);
             }
-            WorkspaceListEntry::GroupFooter { key } => {
+            WorkspaceListEntry::GroupFooter { group } => {
                 if row_y.saturating_add(GROUP_HEADER_ROWS) > body_bottom {
                     break;
                 }
+                let Some(key) = group_key_at(app, *group) else {
+                    continue;
+                };
                 let rect = Rect::new(body.x, row_y, body.width, GROUP_HEADER_ROWS);
                 let (new_space_rect, menu_rect) = group_footer_control_rects(rect);
                 footers.push(crate::app::state::WorkspaceGroupFooterArea {
-                    key: key.clone(),
+                    key: key.to_owned(),
                     rect,
                     new_space_rect,
                     menu_rect,
@@ -2736,7 +2800,9 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         let footers: Vec<_> = workspace_list_entries(&app)
             .into_iter()
             .filter_map(|entry| match entry {
-                WorkspaceListEntry::GroupFooter { key } => Some(key),
+                WorkspaceListEntry::GroupFooter { group } => {
+                    group_key_at(&app, group).map(str::to_owned)
+                }
                 _ => None,
             })
             .collect();
@@ -2765,7 +2831,9 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         let footers: Vec<_> = workspace_list_entries(&app)
             .into_iter()
             .filter_map(|entry| match entry {
-                WorkspaceListEntry::GroupFooter { key } => Some(key),
+                WorkspaceListEntry::GroupFooter { group } => {
+                    group_key_at(&app, group).map(str::to_owned)
+                }
                 _ => None,
             })
             .collect();
@@ -2810,22 +2878,25 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         );
     }
 
-    /// The entry list is rebuilt several times per frame (see the test above),
-    /// and every row is copied each time, so the row's size is paid over and
-    /// over. Today's rows carry owned labels: `GroupHeader` holds two `String`s
-    /// and `GroupFooter` one, which is what makes the enum this large.
+    /// The entry list is rebuilt seven times per frame and every row is copied
+    /// each time, so a row's size is paid over and over. Rows carried owned
+    /// labels once — two `String`s in the header variant, one in the footer —
+    /// which made every row in the list 56 bytes.
     ///
-    /// The seam's target is 16 — rows carrying a `GroupId` into a table built
-    /// once per projection, with the labels living there instead. This test
-    /// records where we started so that claim can be checked rather than
-    /// asserted.
+    /// 16 is also a proof rather than a preference: a `String` is 24 bytes, so
+    /// a row bounded at 16 cannot contain one. That is why no allocation
+    /// counter is needed to know the labels are gone.
     #[test]
     fn a_workspace_list_row_is_this_big() {
         assert_eq!(
             std::mem::size_of::<WorkspaceListEntry>(),
-            56,
-            "the row size changed; the seam aims to bring this to 16 by moving \
-             owned labels into a per-projection table"
+            16,
+            "rows grew; anything added here is copied seven times a frame, and \
+             at 24 bytes a String no longer fits, which is the point"
+        );
+        assert!(
+            std::mem::size_of::<WorkspaceListEntry>() < std::mem::size_of::<String>(),
+            "a row must stay too small to hold an owned label"
         );
     }
 
@@ -2939,7 +3010,9 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         let headers: Vec<_> = workspace_list_entries(&app)
             .into_iter()
             .filter_map(|entry| match entry {
-                WorkspaceListEntry::GroupHeader { label, .. } => Some(label),
+                WorkspaceListEntry::GroupHeader { group, .. } => {
+                    group_key_at(&app, group).map(str::to_owned)
+                }
                 WorkspaceListEntry::Workspace { .. } | WorkspaceListEntry::GroupFooter { .. } => {
                     None
                 }
@@ -3014,7 +3087,9 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         let pinned: Vec<_> = workspace_list_entries(&app)
             .into_iter()
             .filter_map(|entry| match entry {
-                WorkspaceListEntry::GroupHeader { label, pinned, .. } => Some((label, pinned)),
+                WorkspaceListEntry::GroupHeader { group, pinned, .. } => {
+                    group_key_at(&app, group).map(|key| (key.to_owned(), pinned))
+                }
                 WorkspaceListEntry::Workspace { .. } | WorkspaceListEntry::GroupFooter { .. } => {
                     None
                 }
