@@ -621,6 +621,17 @@ pub struct WorkspaceCardArea {
     pub indented: bool,
 }
 
+/// Where a group header was drawn, so a click on it can find its group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceGroupHeaderArea {
+    pub key: String,
+    pub label: String,
+    pub rect: Rect,
+    pub folded: bool,
+    /// The focused pane is in this group, so the header refuses to fold.
+    pub pinned: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeCreateState {
     pub source_workspace_id: String,
@@ -777,6 +788,7 @@ pub struct ViewState {
     pub layout: ViewLayout,
     pub sidebar_rect: Rect,
     pub workspace_card_areas: Vec<WorkspaceCardArea>,
+    pub workspace_group_header_areas: Vec<WorkspaceGroupHeaderArea>,
     pub tab_bar_rect: Rect,
     pub tab_hit_areas: Vec<Rect>,
     pub tab_scroll_left_hit_area: Rect,
@@ -1607,6 +1619,14 @@ pub struct AppState {
     pub worktree_remove: Option<WorktreeRemoveState>,
     pub worktree_directory: std::path::PathBuf,
     pub collapsed_space_keys: std::collections::HashSet<String>,
+    /// Group headers the user has folded away, by [`Workspace::group_key`].
+    ///
+    /// Client-owned and deliberately absent from the session snapshot: folds
+    /// span servers, and no single server can be asked to remember a decision
+    /// about the others.
+    ///
+    /// [`Workspace::group_key`]: crate::workspace::Workspace::group_key
+    pub collapsed_group_keys: std::collections::HashSet<String>,
     pub request_complete_onboarding: bool,
     pub name_input: String,
     pub name_input_replace_on_type: bool,
@@ -1989,6 +2009,7 @@ impl AppState {
             worktree_remove: None,
             worktree_directory: std::path::PathBuf::from("/tmp/herdr-worktrees"),
             collapsed_space_keys: std::collections::HashSet::new(),
+            collapsed_group_keys: std::collections::HashSet::new(),
             request_complete_onboarding: false,
             name_input: String::new(),
             name_input_replace_on_type: false,
@@ -2006,6 +2027,7 @@ impl AppState {
                 layout: ViewLayout::Desktop,
                 sidebar_rect: Rect::default(),
                 workspace_card_areas: Vec::new(),
+                workspace_group_header_areas: Vec::new(),
                 tab_bar_rect: Rect::default(),
                 tab_hit_areas: Vec::new(),
                 tab_scroll_left_hit_area: Rect::default(),

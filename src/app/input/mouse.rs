@@ -555,6 +555,30 @@ impl AppState {
                         return None;
                     }
 
+                    // The whole rule is the target: a header carries no other
+                    // affordance, so demanding the glyph column would only make
+                    // it harder to hit.
+                    let header_hit = self
+                        .view
+                        .workspace_group_header_areas
+                        .iter()
+                        .find(|header| {
+                            mouse.row == header.rect.y
+                                && mouse.column >= header.rect.x
+                                && mouse.column < header.rect.x + header.rect.width
+                        })
+                        .map(|header| (header.key.clone(), header.pinned));
+                    if let Some((key, pinned)) = header_hit {
+                        // The group holding the focused pane refuses to fold.
+                        // Hiding where the user is standing is worse than the
+                        // list staying long, and the header's `active` marker
+                        // is what makes the ignored click read as deliberate.
+                        if !pinned && !self.collapsed_group_keys.remove(&key) {
+                            self.collapsed_group_keys.insert(key);
+                        }
+                        return None;
+                    }
+
                     let cards = if self.view.workspace_card_areas.is_empty() {
                         crate::ui::compute_workspace_card_areas(self, self.view.sidebar_rect)
                     } else {

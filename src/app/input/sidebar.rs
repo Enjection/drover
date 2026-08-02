@@ -289,6 +289,18 @@ impl AppState {
             return false;
         }
 
+        // A group header is an affordance, not blank space. Folding then
+        // unfolding one is two clicks in the same place, which would otherwise
+        // land as a double-click and create a space.
+        if self
+            .view
+            .workspace_group_header_areas
+            .iter()
+            .any(|header| row >= header.rect.y && row < header.rect.y + header.rect.height)
+        {
+            return false;
+        }
+
         self.workspace_at_row(row).is_none()
     }
 
@@ -1231,6 +1243,77 @@ mod tests {
 
         assert_eq!(app.state.active, Some(0));
         assert!(!app.state.collapsed_space_keys.contains("repo-key"));
+    }
+
+    #[test]
+    fn clicking_an_unpinned_group_header_folds_and_unfolds_it() {
+        let mut app = app_for_mouse_test();
+        app.state.workspaces = vec![Workspace::test_new("one"), Workspace::test_new("two")];
+        app.state.workspaces[0].group_key = Some("local".into());
+        app.state.workspaces[1].group_key = Some("hetzner".into());
+        app.state.mode = Mode::Terminal;
+        app.state.active = Some(0);
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+
+        let header = app
+            .state
+            .view
+            .workspace_group_header_areas
+            .iter()
+            .find(|header| header.key == "hetzner")
+            .expect("the unfocused server must publish a header")
+            .rect;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            header.x + 4,
+            header.y,
+        ));
+        assert!(app.state.collapsed_group_keys.contains("hetzner"));
+        // Folding must not select the group as if it were a row.
+        assert_eq!(app.state.active, Some(0));
+        assert!(app.state.workspace_press.is_none());
+
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            header.x + 4,
+            header.y,
+        ));
+        assert!(!app.state.collapsed_group_keys.contains("hetzner"));
+    }
+
+    /// Folding the group you are standing in would hide the focused space. The
+    /// click is ignored and the header says `active`, so nothing reads as
+    /// broken.
+    #[test]
+    fn clicking_the_focused_groups_header_is_ignored() {
+        let mut app = app_for_mouse_test();
+        app.state.workspaces = vec![Workspace::test_new("one"), Workspace::test_new("two")];
+        app.state.workspaces[0].group_key = Some("local".into());
+        app.state.workspaces[1].group_key = Some("hetzner".into());
+        app.state.mode = Mode::Terminal;
+        app.state.active = Some(0);
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+
+        let header = app
+            .state
+            .view
+            .workspace_group_header_areas
+            .iter()
+            .find(|header| header.key == "local")
+            .expect("the focused server must publish a header");
+        assert!(header.pinned, "the focused group must be pinned");
+        let rect = header.rect;
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            rect.x + 4,
+            rect.y,
+        ));
+
+        assert!(app.state.collapsed_group_keys.is_empty());
+        assert_eq!(app.state.active, Some(0));
     }
 
     #[test]

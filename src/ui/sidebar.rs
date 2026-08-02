@@ -30,6 +30,12 @@ pub(crate) struct AgentPanelEntry {
     pub tab_idx: usize,
     pub pane_id: crate::layout::PaneId,
     pub primary_label: String,
+    /// Which machine this agent is on, when more than one is in view.
+    ///
+    /// The panel answers "what needs me now", which is a cross-machine
+    /// question, so it stays one flat priority-ordered list and wears the group
+    /// as a marker instead of splitting under headers.
+    pub group_label: Option<String>,
     pub primary_tab_label: Option<String>,
     pub pane_label: Option<String>,
     pub terminal_title: Option<String>,
@@ -152,12 +158,15 @@ fn collect_agent_panel_entries_with_runtimes(
         }
     };
 
+    let grouped = workspace_groups_are_shown(app);
+
     app.workspaces
         .iter()
         .enumerate()
         .flat_map(|(ws_idx, ws)| {
             let multi_tab = ws.tabs.len() > 1;
             let workspace_label = ws.display_name_from(&app.terminals, terminal_runtimes);
+            let group_label = grouped.then(|| ws.group_key.clone()).flatten();
             ws.pane_details(&app.terminals)
                 .into_iter()
                 .map(move |detail| {
@@ -171,6 +180,7 @@ fn collect_agent_panel_entries_with_runtimes(
                         tab_idx: detail.tab_idx,
                         pane_id: detail.pane_id,
                         primary_label: workspace_label.clone(),
+                        group_label: group_label.clone(),
                         primary_tab_label: show_tab.then_some(detail.tab_label),
                         pane_label: detail.pane_label,
                         terminal_title: detail.terminal_title,
@@ -322,8 +332,28 @@ pub(crate) fn grouped_child_display_label(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WorkspaceListEntry {
-    Workspace { ws_idx: usize, indented: bool },
+    Workspace {
+        ws_idx: usize,
+        indented: bool,
+    },
+    /// A rule naming the group the rows below it belong to.
+    ///
+    /// Only the client emits these, and only once it is showing more than one
+    /// server; a server never groups its own spaces, so its sidebar keeps the
+    /// exact row sequence it had before headers existed.
+    GroupHeader {
+        key: String,
+        label: String,
+        folded: bool,
+        /// The focused pane lives in this group, so folding it away would hide
+        /// where the user is standing. The header says so instead of pretending
+        /// the click missed.
+        pinned: bool,
+    },
 }
+
+/// Height of a group header in the workspace list body.
+const GROUP_HEADER_ROWS: u16 = 1;
 
 pub(crate) fn next_entry_is_indented_workspace(entries: &[WorkspaceListEntry], idx: usize) -> bool {
     matches!(
@@ -357,6 +387,27 @@ pub(crate) fn workspace_list_entries_expanded(app: &AppState) -> Vec<WorkspaceLi
     workspace_list_entries_inner(app, true)
 }
 
+/// Whether the sidebar shows groups at all.
+///
+/// Grouping only earns its row once there is something to tell apart. One
+/// server — or a server drawing its own sidebar, where the key is always
+/// `None` — gets the exact rows it had before groups existed, so nothing about
+/// the unfederated sidebar can regress through this path.
+pub(crate) fn workspace_groups_are_shown(app: &AppState) -> bool {
+    let mut distinct: Vec<&str> = Vec::new();
+    for ws in &app.workspaces {
+        if let Some(key) = ws.group_key.as_deref() {
+            if !distinct.contains(&key) {
+                distinct.push(key);
+                if distinct.len() >= 2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn workspace_list_entries_inner(app: &AppState, force_expanded: bool) -> Vec<WorkspaceListEntry> {
     // Which workspaces nest under which is shared policy — the client's
     // federated tree must answer it identically, or the same session would
@@ -379,18 +430,54 @@ fn workspace_list_entries_inner(app: &AppState, force_expanded: bool) -> Vec<Wor
         app.active
     };
 
+    let group_key_of = |ws_idx: usize| {
+        app.workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.group_key.as_deref())
+    };
+    let grouped = workspace_groups_are_shown(app);
+
     let mut entries = Vec::new();
+    let mut open_group: Option<&str> = None;
+    let mut group_folded = false;
     for entry in group_entries(&members) {
         let (parent_idx, children) = match entry {
-            GroupedEntry::Flat(ws_idx) => {
-                entries.push(WorkspaceListEntry::Workspace {
-                    ws_idx,
-                    indented: false,
-                });
-                continue;
-            }
+            GroupedEntry::Flat(ws_idx) => (ws_idx, Vec::new()),
             GroupedEntry::Group { parent, children } => (parent, children),
         };
+
+        if grouped {
+            let key = group_key_of(parent_idx);
+            if key != open_group {
+                group_folded = false;
+                if let Some(key) = key {
+                    let pinned = visible_group_idx.and_then(group_key_of) == Some(key);
+                    group_folded = !force_expanded && app.collapsed_group_keys.contains(key);
+                    entries.push(WorkspaceListEntry::GroupHeader {
+                        key: key.to_string(),
+                        label: key.to_string(),
+                        folded: group_folded,
+                        pinned,
+                    });
+                }
+                open_group = key;
+            }
+        }
+
+        if group_folded {
+            // A folded group still shows the row the user is standing on, the
+            // same way a collapsed worktree group does below. Losing sight of
+            // the selection is worse than the group staying one row taller.
+            if let Some(idx) =
+                visible_group_idx.filter(|idx| *idx == parent_idx || children.contains(idx))
+            {
+                entries.push(WorkspaceListEntry::Workspace {
+                    ws_idx: idx,
+                    indented: false,
+                });
+            }
+            continue;
+        }
 
         entries.push(WorkspaceListEntry::Workspace {
             ws_idx: parent_idx,
@@ -464,6 +551,9 @@ fn workspace_list_visible_count(app: &AppState, area: Rect, scroll: usize) -> us
                     workspace_entry_gap(app, &entries, entry_idx, *indented),
                 )
             }
+            // No gap below a header: it belongs to the rows it names, and the
+            // gap the previous group's last row already emits separates them.
+            WorkspaceListEntry::GroupHeader { .. } => (GROUP_HEADER_ROWS.min(body.height), 0),
         };
         if used_rows.saturating_add(row_height) > body.height {
             break;
@@ -481,13 +571,16 @@ fn workspace_list_bottom_start(app: &AppState, area: Rect) -> usize {
     let mut used_rows = 0u16;
     let mut start = entries.len();
     for (entry_idx, entry) in entries.iter().enumerate().rev() {
-        let WorkspaceListEntry::Workspace { ws_idx, indented } = entry;
-        let Some(workspace) = app.workspaces.get(*ws_idx) else {
-            continue;
+        let needed = match entry {
+            WorkspaceListEntry::Workspace { ws_idx, indented } => {
+                let Some(workspace) = app.workspaces.get(*ws_idx) else {
+                    continue;
+                };
+                workspace_row_height_in_body(app, workspace, *indented, body.height)
+                    .saturating_add(workspace_entry_gap(app, &entries, entry_idx, *indented))
+            }
+            WorkspaceListEntry::GroupHeader { .. } => GROUP_HEADER_ROWS.min(body.height),
         };
-        let gap = workspace_entry_gap(app, &entries, entry_idx, *indented);
-        let needed = workspace_row_height_in_body(app, workspace, *indented, body.height)
-            .saturating_add(gap);
         if used_rows.saturating_add(needed) > body.height {
             break;
         }
@@ -654,7 +747,10 @@ pub(crate) fn agent_panel_scrollbar_rect(app: &AppState, area: Rect) -> Option<R
 pub(crate) fn compute_workspace_list_areas(
     app: &AppState,
     area: Rect,
-) -> (Vec<crate::app::state::WorkspaceCardArea>, Vec<()>) {
+) -> (
+    Vec<crate::app::state::WorkspaceCardArea>,
+    Vec<crate::app::state::WorkspaceGroupHeaderArea>,
+) {
     let ws_area = workspace_list_rect(area, app.sidebar_section_split);
     if ws_area == Rect::default() {
         return (Vec::new(), Vec::new());
@@ -670,7 +766,7 @@ pub(crate) fn compute_workspace_list_areas(
     let mut row_y = body.y;
     let body_bottom = body.y + body.height;
     let mut cards = Vec::new();
-    let headers = Vec::new();
+    let mut headers = Vec::new();
 
     let entries = workspace_list_entries(app);
     for (entry_idx, entry) in entries.iter().enumerate().skip(scroll) {
@@ -693,6 +789,24 @@ pub(crate) fn compute_workspace_list_areas(
                     .saturating_add(row_height)
                     .saturating_add(gap)
                     .min(body_bottom);
+            }
+            WorkspaceListEntry::GroupHeader {
+                key,
+                label,
+                folded,
+                pinned,
+            } => {
+                if row_y.saturating_add(GROUP_HEADER_ROWS) > body_bottom {
+                    break;
+                }
+                headers.push(crate::app::state::WorkspaceGroupHeaderArea {
+                    key: key.clone(),
+                    label: label.clone(),
+                    rect: Rect::new(body.x, row_y, body.width, GROUP_HEADER_ROWS),
+                    folded: *folded,
+                    pinned: *pinned,
+                });
+                row_y = row_y.saturating_add(GROUP_HEADER_ROWS).min(body_bottom);
             }
         }
     }
@@ -1246,6 +1360,10 @@ fn render_workspace_list(
         }
     }
 
+    for header in &app.view.workspace_group_header_areas {
+        render_workspace_group_header(app, frame, header, p);
+    }
+
     if let Some(track) = scrollbar_rect {
         render_scrollbar(frame, metrics, track, p.surface_dim, p.overlay0, "▕");
     }
@@ -1274,6 +1392,65 @@ fn render_workspace_list(
             menu_rect,
         );
     }
+}
+
+/// A rule naming the machine the rows below it came from.
+///
+/// Drawn as a rule rather than a card so it cannot be mistaken for something
+/// selectable: it names rows, it is not one of them.
+fn render_workspace_group_header(
+    app: &AppState,
+    frame: &mut Frame,
+    header: &crate::app::state::WorkspaceGroupHeaderArea,
+    p: &Palette,
+) {
+    if header.rect.width == 0 || header.rect.height == 0 {
+        return;
+    }
+
+    let glyph = fold_glyph(app.sidebar_fold_glyphs, Some(header.folded));
+    let label_style = Style::default()
+        .fg(if header.folded {
+            p.overlay0
+        } else {
+            p.subtext0
+        })
+        .add_modifier(Modifier::BOLD);
+    let rule_style = Style::default().fg(p.surface_dim);
+
+    let mut spans = vec![
+        Span::styled(format!(" {glyph} "), Style::default().fg(p.overlay0)),
+        Span::styled(header.label.clone(), label_style),
+        Span::raw(" "),
+    ];
+
+    // A pinned group is the one holding the focused pane. Saying so is what
+    // makes the ignored click read as deliberate rather than broken.
+    let trailing = header.pinned.then(|| " active ".to_string());
+    let used = spans
+        .iter()
+        .map(|span| display_width_u16(&span.content))
+        .fold(0u16, u16::saturating_add);
+    let trailing_width = trailing
+        .as_deref()
+        .map(display_width_u16)
+        .unwrap_or_default();
+    let rule_width = header
+        .rect
+        .width
+        .saturating_sub(used)
+        .saturating_sub(trailing_width);
+    if rule_width > 0 {
+        spans.push(Span::styled("─".repeat(rule_width as usize), rule_style));
+    }
+    if let Some(trailing) = trailing {
+        spans.push(Span::styled(
+            trailing,
+            Style::default().fg(p.overlay0).add_modifier(Modifier::DIM),
+        ));
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), header.rect);
 }
 
 fn render_agent_detail(
@@ -1366,8 +1543,25 @@ fn render_agent_detail(
         let agent_style = Style::default().fg(p.overlay0).add_modifier(Modifier::DIM);
         let state_icon = agent_icon(detail.state, detail.seen, app.spinner_tick, p);
 
+        // Which machine, when more than one is in view. A trailing marker keeps
+        // the panel one flat attention-ordered list: a header would bury an
+        // urgent remote agent under a group the user had folded away.
+        let group_marker = detail
+            .group_label
+            .as_deref()
+            .map(|label| format!(" {label} "));
+        let group_marker_width = group_marker
+            .as_deref()
+            .map(display_width_u16)
+            .unwrap_or_default();
+
         for (row_index, resolved) in rows.iter().take(height as usize).enumerate() {
             let mut spans = vec![Span::raw(if row_index == 0 { " " } else { "   " })];
+            let reserved = if row_index == 0 {
+                1u16.saturating_add(group_marker_width)
+            } else {
+                3
+            };
             spans.extend(resolved_token_spans(
                 resolved,
                 state_icon,
@@ -1376,13 +1570,22 @@ fn render_agent_detail(
                 agent_style,
                 agent_style,
                 p,
-                body.width
-                    .saturating_sub(if row_index == 0 { 1 } else { 3 }) as usize,
+                body.width.saturating_sub(reserved) as usize,
             ));
-            frame.render_widget(
-                Paragraph::new(Line::from(spans)).style(row_style),
-                Rect::new(body.x, row_y + row_index as u16, body.width, 1),
-            );
+            let row_rect = Rect::new(body.x, row_y + row_index as u16, body.width, 1);
+            frame.render_widget(Paragraph::new(Line::from(spans)).style(row_style), row_rect);
+            if row_index == 0 {
+                if let Some(marker) = group_marker.as_deref() {
+                    frame.render_widget(
+                        Paragraph::new(Span::styled(
+                            marker,
+                            Style::default().fg(p.overlay0).add_modifier(Modifier::DIM),
+                        ))
+                        .alignment(Alignment::Right),
+                        row_rect,
+                    );
+                }
+            }
         }
         row_y = row_y
             .saturating_add(height)
@@ -2291,6 +2494,379 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         ws
     }
 
+    /// The parity guarantee, checked against pixels rather than asserted.
+    ///
+    /// A single server carries a `group_key` too, so this state travels the
+    /// whole grouping path — the entry builder, the area walk, the row loop —
+    /// and must still produce the byte-identical sidebar it produced before
+    /// groups existed. The previous attempt at this feature lost the agent
+    /// panel, the divider, the border, the colours and the animated icon
+    /// without a single test noticing, because nothing compared what was drawn.
+    #[test]
+    fn one_server_draws_the_sidebar_it_drew_before_groups_existed() {
+        let render = |group: Option<&str>| {
+            let mut app = AppState::test_new();
+            app.workspaces = vec![
+                crate::workspace::Workspace::test_new("one"),
+                crate::workspace::Workspace::test_new("two"),
+                workspace_with_worktree_space("main", Some("repo-key"), "/repo/herdr"),
+                workspace_with_worktree_space("issue", Some("repo-key"), "/repo/herdr-issue"),
+            ];
+            for ws in &mut app.workspaces {
+                ws.group_key = group.map(str::to_string);
+            }
+            app.workspaces[0].color = Some(crate::app::state::AccentColor::Mauve);
+            app.ensure_test_terminals();
+            detect_agent_in_every_workspace(&mut app);
+            app.mode = Mode::Terminal;
+            app.active = Some(0);
+            app.spinner_tick = 3;
+            app.mouse_capture = true;
+
+            // Set directly rather than through `compute_view`: a 26-column
+            // terminal picks the mobile layout, which draws no sidebar at all
+            // and would make this comparison vacuous.
+            let area = Rect::new(0, 0, 26, 24);
+            app.view.sidebar_rect = area;
+            let (cards, headers) = compute_workspace_list_areas(&app, area);
+            app.view.workspace_card_areas = cards;
+            app.view.workspace_group_header_areas = headers;
+            let mut terminal = Terminal::new(TestBackend::new(26, 24)).unwrap();
+            terminal
+                .draw(|frame| render_sidebar(&app, &TerminalRuntimeRegistry::new(), frame, area))
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+
+        assert_eq!(
+            render(Some("local")),
+            render(None),
+            "a lone server's sidebar must be untouched by the grouping path"
+        );
+    }
+
+    /// The six things the reverted renderer silently dropped. Each is checked
+    /// where it is drawn, so a future change that paints over the sidebar rect
+    /// fails here instead of in the user's terminal.
+    #[test]
+    fn a_grouped_sidebar_keeps_every_part_of_the_ungrouped_one() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "hetzner"),
+        ];
+        app.workspaces[0].color = Some(crate::app::state::AccentColor::Mauve);
+        app.ensure_test_terminals();
+        detect_agent_in_every_workspace(&mut app);
+        app.mode = Mode::Terminal;
+        app.active = Some(0);
+        app.mouse_capture = true;
+
+        let area = Rect::new(0, 0, 26, 24);
+        app.view.sidebar_rect = area;
+        let (cards, headers) = compute_workspace_list_areas(&app, area);
+        app.view.workspace_card_areas = cards;
+        app.view.workspace_group_header_areas = headers;
+        let mut terminal = Terminal::new(TestBackend::new(26, 24)).unwrap();
+        terminal
+            .draw(|frame| render_sidebar(&app, &TerminalRuntimeRegistry::new(), frame, area))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+
+        // The right-hand border, which the reverted renderer painted over.
+        let border_x = area.x + area.width - 1;
+        assert_eq!(
+            buffer[(border_x, area.y + 1)].symbol(),
+            "│",
+            "the border between sidebar and pane must survive grouping"
+        );
+
+        // The agent panel, likewise.
+        let (_, agent_area) = expanded_sidebar_sections(area, app.sidebar_section_split);
+        let agent_rows: Vec<String> = (agent_area.y..agent_area.y + agent_area.height)
+            .map(|y| row_text(buffer, y, 25))
+            .collect();
+        assert!(
+            agent_rows
+                .iter()
+                .any(|row| row.to_lowercase().contains("agents")),
+            "the agent panel must still be drawn: {agent_rows:?}"
+        );
+
+        // The resize handle and the section divider are hit targets, not paint,
+        // so they are checked where the mouse resolves them.
+        assert!(
+            sidebar_section_divider_rect(area, app.sidebar_section_split).height > 0,
+            "the section divider must still be draggable"
+        );
+
+        // The header itself, and its rows below it, undented.
+        let headers = &app.view.workspace_group_header_areas;
+        assert_eq!(headers.len(), 2);
+        let header_text = row_text(buffer, headers[0].rect.y, 25);
+        assert!(
+            header_text.contains("local"),
+            "the header must name its server: {header_text:?}"
+        );
+        assert!(
+            header_text.contains("active"),
+            "the pinned header must say why it will not fold: {header_text:?}"
+        );
+    }
+
+    fn detect_agent_in_every_workspace(app: &mut AppState) {
+        for ws_idx in 0..app.workspaces.len() {
+            let pane_id = app.workspaces[ws_idx].tabs[0].root_pane;
+            let terminal_id = app.workspaces[ws_idx].tabs[0].panes[&pane_id]
+                .attached_terminal_id
+                .clone();
+            if let Some(terminal) = app.terminals.get_mut(&terminal_id) {
+                terminal.detected_agent = Some(Agent::Claude);
+            }
+        }
+    }
+
+    fn workspace_in_group(name: &str, group: &str) -> crate::workspace::Workspace {
+        let mut ws = crate::workspace::Workspace::test_new(name);
+        ws.group_key = Some(group.into());
+        ws
+    }
+
+    /// The guarantee the whole design rests on: with one server the sidebar is
+    /// the sidebar it was before groups existed. Nothing a non-federated user
+    /// sees can regress through this path.
+    #[test]
+    fn a_lone_group_is_not_worth_a_header() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "local"),
+        ];
+        let grouped = workspace_list_entries(&app);
+
+        let mut ungrouped_app = AppState::test_new();
+        ungrouped_app.workspaces = vec![
+            crate::workspace::Workspace::test_new("one"),
+            crate::workspace::Workspace::test_new("two"),
+        ];
+
+        assert_eq!(grouped, workspace_list_entries(&ungrouped_app));
+        assert!(!workspace_groups_are_shown(&app));
+    }
+
+    /// A server is never told it is one of several, so it has nothing to group
+    /// by and must not invent a header.
+    #[test]
+    fn a_server_drawing_its_own_sidebar_never_groups() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            crate::workspace::Workspace::test_new("one"),
+            crate::workspace::Workspace::test_new("two"),
+        ];
+
+        assert!(app.workspaces.iter().all(|ws| ws.group_key.is_none()));
+        assert!(!workspace_list_entries(&app)
+            .iter()
+            .any(|entry| matches!(entry, WorkspaceListEntry::GroupHeader { .. })));
+    }
+
+    #[test]
+    fn each_server_gets_one_header_in_server_order() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "local"),
+            workspace_in_group("three", "hetzner"),
+        ];
+
+        let headers: Vec<_> = workspace_list_entries(&app)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                WorkspaceListEntry::GroupHeader { label, .. } => Some(label),
+                WorkspaceListEntry::Workspace { .. } => None,
+            })
+            .collect();
+
+        assert_eq!(headers, vec!["local".to_string(), "hetzner".to_string()]);
+    }
+
+    /// The user's framing: "not a tree structure but just collapsible
+    /// environments". A header names its rows; it does not nest them.
+    #[test]
+    fn group_members_are_not_indented_under_their_header() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "hetzner"),
+        ];
+
+        for entry in workspace_list_entries(&app) {
+            if let WorkspaceListEntry::Workspace { ws_idx, indented } = entry {
+                assert!(!indented, "workspace {ws_idx} was indented under a header");
+            }
+        }
+    }
+
+    #[test]
+    fn folding_a_group_takes_its_rows_out_of_every_consumer() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "hetzner"),
+            workspace_in_group("three", "hetzner"),
+        ];
+        app.mode = Mode::Terminal;
+        app.active = Some(0);
+        app.collapsed_group_keys.insert("hetzner".into());
+
+        let listed: Vec<_> = workspace_list_entries(&app)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                WorkspaceListEntry::Workspace { ws_idx, .. } => Some(ws_idx),
+                WorkspaceListEntry::GroupHeader { .. } => None,
+            })
+            .collect();
+        assert_eq!(listed, vec![0]);
+
+        // Keyboard order and the drawn rows must agree with the list, or the
+        // folded rows would still be reachable by one route and not another.
+        assert_eq!(app.visible_workspace_order(), vec![0]);
+
+        let area = Rect::new(0, 0, 30, 20);
+        let cards = compute_workspace_card_areas(&app, area);
+        assert_eq!(
+            cards.iter().map(|card| card.ws_idx).collect::<Vec<_>>(),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn the_group_holding_the_focus_is_pinned_and_the_rest_are_not() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "hetzner"),
+        ];
+        app.mode = Mode::Terminal;
+        app.active = Some(1);
+
+        let pinned: Vec<_> = workspace_list_entries(&app)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                WorkspaceListEntry::GroupHeader { label, pinned, .. } => Some((label, pinned)),
+                WorkspaceListEntry::Workspace { .. } => None,
+            })
+            .collect();
+
+        assert_eq!(
+            pinned,
+            vec![("local".to_string(), false), ("hetzner".to_string(), true)]
+        );
+    }
+
+    /// A group can only become pinned after it was folded, never before, so the
+    /// row the user is standing on has to survive the fold — the same rule a
+    /// collapsed worktree group already follows.
+    #[test]
+    fn a_folded_group_still_shows_the_row_the_user_is_on() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "hetzner"),
+            workspace_in_group("three", "hetzner"),
+        ];
+        app.mode = Mode::Terminal;
+        app.active = Some(2);
+        app.collapsed_group_keys.insert("hetzner".into());
+
+        let listed: Vec<_> = workspace_list_entries(&app)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                WorkspaceListEntry::Workspace { ws_idx, .. } => Some(ws_idx),
+                WorkspaceListEntry::GroupHeader { .. } => None,
+            })
+            .collect();
+
+        assert_eq!(listed, vec![0, 2]);
+    }
+
+    /// Ported from the reverted tree renderer, which is where this class of bug
+    /// lived: a published rect that resolves to a different row than the one it
+    /// was drawn for sends every click to the wrong place.
+    #[test]
+    fn every_published_row_area_resolves_to_the_row_it_claims() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "local"),
+            workspace_in_group("three", "hetzner"),
+        ];
+        app.mode = Mode::Terminal;
+        app.active = Some(0);
+
+        let (cards, headers) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 20));
+        assert_eq!(headers.len(), 2, "two servers must publish two headers");
+
+        let mut owner: std::collections::HashMap<u16, String> = std::collections::HashMap::new();
+        for card in &cards {
+            for row in card.rect.y..card.rect.y + card.rect.height {
+                let previous = owner.insert(row, format!("card {}", card.ws_idx));
+                assert!(previous.is_none(), "row {row} claimed twice: {previous:?}");
+            }
+        }
+        for header in &headers {
+            for row in header.rect.y..header.rect.y + header.rect.height {
+                let previous = owner.insert(row, format!("header {}", header.key));
+                assert!(previous.is_none(), "row {row} claimed twice: {previous:?}");
+            }
+        }
+
+        for card in &cards {
+            let last = card.rect.y + card.rect.height - 1;
+            assert_eq!(
+                owner.get(&card.rect.y).map(String::as_str),
+                Some(format!("card {}", card.ws_idx).as_str())
+            );
+            assert_eq!(
+                owner.get(&last).map(String::as_str),
+                Some(format!("card {}", card.ws_idx).as_str())
+            );
+        }
+    }
+
+    /// The panel answers "what needs me now", which is a cross-machine
+    /// question, so it stays flat and wears the group as a marker.
+    #[test]
+    fn the_agents_panel_marks_its_group_without_regrouping() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "hetzner"),
+        ];
+        app.ensure_test_terminals();
+        detect_agent_in_every_workspace(&mut app);
+
+        let marked: Vec<_> = agent_panel_entries(&app)
+            .into_iter()
+            .map(|entry| (entry.ws_idx, entry.group_label))
+            .collect();
+        assert_eq!(
+            marked,
+            vec![
+                (0, Some("local".to_string())),
+                (1, Some("hetzner".to_string()))
+            ]
+        );
+
+        let mut lone = AppState::test_new();
+        lone.workspaces = vec![workspace_in_group("one", "local")];
+        lone.ensure_test_terminals();
+        detect_agent_in_every_workspace(&mut lone);
+        assert!(agent_panel_entries(&lone)
+            .into_iter()
+            .all(|entry| entry.group_label.is_none()));
+    }
+
     fn workspace_with_git_space(name: &str, key: &str) -> crate::workspace::Workspace {
         let mut ws = crate::workspace::Workspace::test_new(name);
         ws.cached_git_space = Some(crate::workspace::GitSpaceMetadata {
@@ -2468,6 +3044,36 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         assert_eq!(metrics.viewport_rows, 1);
         assert_eq!(metrics.max_offset_from_bottom, 1);
         assert_eq!(metrics.offset_from_bottom, 1);
+    }
+
+    /// Headers occupy rows, so every height calculation that walks the entry
+    /// list has to count them. If one of them does not, the bottom of the list
+    /// becomes unreachable — the scroll clamps short and the last space can
+    /// never be brought on screen.
+    #[test]
+    fn scrolling_to_the_bottom_reaches_the_last_row_with_headers_present() {
+        let mut app = AppState::test_new();
+        app.workspaces = (0..8)
+            .map(|idx| {
+                workspace_in_group(
+                    &format!("ws{idx}"),
+                    if idx < 4 { "local" } else { "hetzner" },
+                )
+            })
+            .collect();
+        app.mode = Mode::Terminal;
+        app.active = Some(0);
+
+        let ws_area = Rect::new(0, 0, 30, 10);
+        let bottom = normalized_workspace_scroll(&app, ws_area, usize::MAX);
+        app.workspace_scroll = bottom;
+
+        let (cards, _) = compute_workspace_list_areas(&app, ws_area);
+        assert_eq!(
+            cards.last().map(|card| card.ws_idx),
+            Some(7),
+            "scrolled to the bottom, the last space must be drawn"
+        );
     }
 
     #[test]

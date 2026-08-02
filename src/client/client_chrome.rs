@@ -948,6 +948,7 @@ mod tests {
             layout,
             sidebar_rect,
             workspace_card_areas,
+            workspace_group_header_areas,
             tab_bar_rect,
             tab_hit_areas,
             tab_scroll_left_hit_area,
@@ -964,6 +965,12 @@ mod tests {
         assert_eq!(*layout, crate::app::state::ViewLayout::Desktop);
 
         let workspace_card = workspace_card_areas
+            .first()
+            .map(|area| rect_point(area.rect))
+            .unwrap_or_else(|| rect_point(*sidebar_rect));
+        // This fixture has one server, so it draws no headers by design; the
+        // probe falls back to the sidebar and still proves the field is routed.
+        let workspace_group_header = workspace_group_header_areas
             .first()
             .map(|area| rect_point(area.rect))
             .unwrap_or_else(|| rect_point(*sidebar_rect));
@@ -990,6 +997,11 @@ mod tests {
             ("layout", rect_point(mobile_view.mobile_menu_hit_area), true),
             ("sidebar_rect", rect_point(*sidebar_rect), false),
             ("workspace_card_areas", workspace_card, false),
+            (
+                "workspace_group_header_areas",
+                workspace_group_header,
+                false,
+            ),
             ("tab_bar_rect", rect_point(*tab_bar_rect), false),
             ("tab_hit_areas", tab, false),
             (

@@ -201,7 +201,10 @@ pub fn project_session(
             .worktree
             .as_ref()
             .map(|worktree| WorktreeSpaceMembership {
-                key: worktree.repo_key.clone(),
+                // Qualified by handle: two servers checking out the same repo
+                // report the same key, and an unqualified one would fold their
+                // spaces into a single worktree group spanning both machines.
+                key: qualify(handle, &worktree.repo_key),
                 label: worktree.repo_name.clone(),
                 repo_root: PathBuf::from(&worktree.repo_root),
                 checkout_path: PathBuf::from(&worktree.checkout_path),
@@ -220,6 +223,10 @@ pub fn project_session(
             .color
             .as_deref()
             .and_then(crate::app::state::AccentColor::parse);
+        // Which machine this space came from. The sidebar only turns it into a
+        // header once a second handle shows up, so a lone server looks the same
+        // as it did before federation existed.
+        workspace.group_key = Some(handle.to_string());
         workspaces.push(workspace);
     }
 
@@ -564,6 +571,70 @@ mod tests {
         let mut model = SessionModel::new();
         model.reset_to_snapshot(vec![workspace], vec![tab], vec![pane], Vec::new());
         model
+    }
+
+    /// The sidebar groups by this and nothing else, so it has to be the handle
+    /// the rest of the client already qualifies ids with.
+    #[test]
+    fn a_projected_space_carries_the_handle_it_came_from() {
+        let mut ids = ProjectionIds::default();
+        let projection = project_session("hetzner", &model("ws", "1", "projected"), &mut ids);
+
+        assert_eq!(
+            projection.workspaces[0].group_key.as_deref(),
+            Some("hetzner")
+        );
+    }
+
+    /// Two servers checking out the same repo report the same worktree key. An
+    /// unqualified key would fold their spaces into one worktree group spanning
+    /// both machines, which no fold or header could then untangle.
+    #[test]
+    fn identical_repos_on_two_servers_stay_separate_worktree_groups() {
+        let worktree = json!({
+            "repo_key": "herdr",
+            "repo_name": "herdr",
+            "repo_root": "/repo/herdr",
+            "checkout_path": "/repo/herdr",
+            "is_linked_worktree": false
+        });
+        let with_worktree = |handle: &str| {
+            let mut session_model = model("ws", "1", "projected");
+            let mut workspaces = session_model.workspaces().to_vec();
+            workspaces[0].worktree = Some(serde_json::from_value(worktree.clone()).unwrap());
+            let tabs = session_model.tabs().to_vec();
+            let panes = session_model.panes().to_vec();
+            session_model.reset_to_snapshot(workspaces, tabs, panes, Vec::new());
+            let mut ids = ProjectionIds::default();
+            project_session(handle, &session_model, &mut ids)
+        };
+
+        let local = with_worktree("local");
+        let remote = with_worktree("hetzner");
+
+        let key_of = |projection: &ProjectedSession| {
+            projection.workspaces[0]
+                .worktree_space
+                .as_ref()
+                .map(|space| space.key.clone())
+        };
+        assert_ne!(key_of(&local), key_of(&remote));
+    }
+
+    /// Every server snapshot rebuilds the merged state, which happens
+    /// constantly. A fold that did not survive that would reopen itself within
+    /// a second of being closed.
+    #[test]
+    fn a_group_fold_survives_the_next_snapshot() {
+        let mut state = AppState::projected();
+        state.collapsed_group_keys.insert("hetzner".into());
+
+        let mut ids = ProjectionIds::default();
+        let session = project_session("hetzner", &model("ws", "1", "projected"), &mut ids);
+        let projection =
+            merge_sessions_with_state(state, vec![("hetzner".to_string(), session)], "hetzner");
+
+        assert!(projection.merged.collapsed_group_keys.contains("hetzner"));
     }
 
     #[test]

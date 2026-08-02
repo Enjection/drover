@@ -207,6 +207,7 @@ mod tests {
             tab_idx: 0,
             pane_id: crate::layout::PaneId::from_raw(1),
             primary_label: "repo".into(),
+            group_label: None,
             primary_tab_label: None,
             pane_label: None,
             terminal_title: None,

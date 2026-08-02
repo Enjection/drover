@@ -1220,6 +1220,29 @@ mod tests {
         assert_eq!(agent_session.value, "opencode-session");
     }
 
+    /// Group folds are a client decision spanning several servers, so no single
+    /// server's session may carry them. If this ever fails, a fold has leaked
+    /// into a server's persisted state, where it would be restored for a
+    /// topology that server knows nothing about.
+    #[test]
+    fn a_session_snapshot_carries_no_group_folds() {
+        let snapshot = SessionSnapshot {
+            version: SNAPSHOT_VERSION,
+            workspaces: Vec::new(),
+            active: None,
+            selected: 0,
+            sidebar_width: None,
+            sidebar_section_split: None,
+            collapsed_space_keys: std::collections::HashSet::new(),
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+
+        assert!(
+            !json.contains("collapsed_group_keys"),
+            "group folds must stay client-side: {json}"
+        );
+    }
+
     #[test]
     fn old_unversioned_snapshot_loads_as_version_0() {
         let json = r#"{"workspaces":[],"active":null,"selected":0}"#;

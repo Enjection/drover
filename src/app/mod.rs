@@ -725,6 +725,9 @@ impl App {
             worktree_remove: None,
             worktree_directory,
             collapsed_space_keys,
+            // Not restored from the snapshot: folds span servers, so no single
+            // server's session can own them.
+            collapsed_group_keys: std::collections::HashSet::new(),
             request_complete_onboarding: false,
             name_input: String::new(),
             name_input_replace_on_type: false,
@@ -751,6 +754,7 @@ impl App {
                 layout: state::ViewLayout::Desktop,
                 sidebar_rect: Rect::default(),
                 workspace_card_areas: Vec::new(),
+                workspace_group_header_areas: Vec::new(),
                 tab_bar_rect: Rect::default(),
                 tab_hit_areas: Vec::new(),
                 tab_scroll_left_hit_area: Rect::default(),
