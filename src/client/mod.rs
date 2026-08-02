@@ -38,9 +38,12 @@ pub(crate) mod projection;
 pub(crate) mod reconnect;
 pub(crate) mod render;
 pub(crate) mod session_model;
+#[cfg(test)]
 pub(crate) mod sidebar_layout;
+#[cfg(test)]
 pub(crate) mod sidebar_source;
 pub(crate) mod tree;
+#[cfg(test)]
 pub(crate) mod tree_render;
 pub(crate) mod trust;
 

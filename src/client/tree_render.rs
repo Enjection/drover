@@ -52,9 +52,6 @@ pub fn status_dot(status: AgentStatus, palette: &Palette) -> (&'static str, Styl
 
 /// How a server header reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-// Only `Rule` is drawn today; the others are configuration this module already
-// supports and tests pin, ahead of exposing the choice.
-#[cfg_attr(not(test), allow(dead_code))]
 pub enum HeaderStyle {
     /// `- work ──────────` — a rule to the right edge. The default: with
     /// several remotes open the sections need a visible break, and a rule reads
@@ -82,35 +79,16 @@ pub struct TreeStyles<'a> {
 }
 
 /// Renders the whole tree to styled lines.
-/// One tree row and the lines it occupies.
-///
-/// A workspace row is not one line: tokens can wrap it onto several, and a
-/// server header is always one. Anything that maps a click back to a row needs
-/// those heights, and getting them from a second traversal is how drawing and
-/// hit-testing drift apart — a click landing one row off is the usual symptom.
-/// So both come from here.
-pub struct RenderedRow {
-    pub row: TreeRow,
-    pub lines: Vec<Line<'static>>,
-}
-
-impl RenderedRow {
-    pub fn height(&self) -> usize {
-        self.lines.len().max(1)
-    }
-}
-
-/// The tree, row by row, with each row's lines kept together.
-pub fn render_tree_rows(
+pub fn render_tree_lines(
     model: &FederatedModel,
     state: &TreeState,
     styles: &TreeStyles<'_>,
     width: usize,
-) -> Vec<RenderedRow> {
-    let mut rendered = Vec::new();
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
     for row in tree_rows(model, state) {
         let selected = state.selected() == Some(&row.key());
-        let lines = match &row {
+        match &row {
             TreeRow::Server {
                 handle,
                 health,
@@ -119,7 +97,7 @@ pub fn render_tree_rows(
                 folded,
                 modal_attention,
                 folded_attention,
-            } => vec![server_header(
+            } => lines.push(server_header(
                 handle,
                 health,
                 styles.show_origin.then(|| origin.labels(handle)),
@@ -130,14 +108,14 @@ pub fn render_tree_rows(
                 selected,
                 styles,
                 width,
-            )],
+            )),
             TreeRow::Workspace {
                 handle,
                 workspace_id,
                 depth,
                 repo,
                 worktree_child,
-            } => workspace_lines(
+            } => lines.extend(workspace_lines(
                 model,
                 handle,
                 workspace_id,
@@ -147,31 +125,14 @@ pub fn render_tree_rows(
                 selected,
                 styles,
                 width,
-            ),
-        };
-        rendered.push(RenderedRow { row, lines });
+            )),
+        }
     }
-    rendered
-}
-
-/// The tree flattened to lines, for tests and for reading a layout without a
-/// terminal. Production draws row by row so it can map clicks back.
-#[cfg(test)]
-pub fn render_tree_lines(
-    model: &FederatedModel,
-    state: &TreeState,
-    styles: &TreeStyles<'_>,
-    width: usize,
-) -> Vec<Line<'static>> {
-    render_tree_rows(model, state, styles, width)
-        .into_iter()
-        .flat_map(|rendered| rendered.lines)
-        .collect()
+    lines
 }
 
 /// The same tree as plain text, for tests and for reading a layout without a
 /// terminal.
-#[cfg(test)]
 pub fn render_tree_text(
     model: &FederatedModel,
     state: &TreeState,
