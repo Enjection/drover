@@ -289,14 +289,23 @@ impl AppState {
             return false;
         }
 
-        // A group header is an affordance, not blank space. Folding then
-        // unfolding one is two clicks in the same place, which would otherwise
-        // land as a double-click and create a space.
+        // Group headers and footers are affordances, not blank space. This is
+        // consulted before the sidebar's own hit tests -- the double-click
+        // check runs first -- so a row excluded there is not excluded here
+        // unless it is named here too. Folding then unfolding a header is two
+        // clicks in one place, and the footer row carries the [+] and [*]
+        // controls; either would otherwise land as a double-click on nothing.
+        let on_group_row = |rect: Rect| row >= rect.y && row < rect.y + rect.height;
         if self
             .view
             .workspace_group_header_areas
             .iter()
-            .any(|header| row >= header.rect.y && row < header.rect.y + header.rect.height)
+            .any(|header| on_group_row(header.rect))
+            || self
+                .view
+                .workspace_group_footer_areas
+                .iter()
+                .any(|footer| on_group_row(footer.rect))
         {
             return false;
         }
@@ -1480,6 +1489,52 @@ mod tests {
 
         assert_eq!(app.state.mode, Mode::NewConnection);
         assert!(app.state.connection_prompt.is_some());
+    }
+
+    /// Sidebar hit tests run in a fixed order, and that order used to live in
+    /// nothing but the sequence three blocks appeared in. Upstream reordering
+    /// its own tests would have moved drover's silently — no compile error, no
+    /// failing test, just clicks landing somewhere else.
+    ///
+    /// This pins the two orderings that actually matter.
+    #[test]
+    fn a_group_row_wins_the_click_over_the_rows_around_it() {
+        let mut app = federated_app_for_footer_test();
+
+        // A footer row sits directly below its group's last space. If the card
+        // hit test ran first, the footer's controls would be unreachable.
+        let (new_space, _) = footer_rects(&app, "hetzner");
+        assert!(
+            app.state.workspace_at_row(new_space.y).is_none(),
+            "a footer row must not also resolve to a workspace card"
+        );
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            new_space.x,
+            new_space.y,
+        ));
+        assert_eq!(
+            app.state.request_connection_action,
+            Some((
+                "hetzner".to_string(),
+                crate::app::state::ConnectionAction::NewSpace
+            )),
+            "the footer control must win its own row"
+        );
+        assert!(
+            app.state.workspace_press.is_none(),
+            "and must not also start a workspace press"
+        );
+
+        // The rest of a footer row is claimed too, so it cannot fall through to
+        // the empty-space handler and be read as "make a new space".
+        let mut app = federated_app_for_footer_test();
+        let (_, menu) = footer_rects(&app, "hetzner");
+        assert!(
+            !app.state.on_sidebar_empty_space(1, menu.y),
+            "a footer row is not empty space"
+        );
     }
 
     #[test]

@@ -555,66 +555,13 @@ impl AppState {
                         return None;
                     }
 
-                    // The whole rule is the target: a header carries no other
-                    // affordance, so demanding the glyph column would only make
-                    // it harder to hit.
-                    let header_hit = self
-                        .view
-                        .workspace_group_header_areas
-                        .iter()
-                        .find(|header| {
-                            mouse.row == header.rect.y
-                                && mouse.column >= header.rect.x
-                                && mouse.column < header.rect.x + header.rect.width
-                        })
-                        .map(|header| (header.key.clone(), header.pinned));
-                    if let Some((key, pinned)) = header_hit {
-                        // The group holding the focused pane refuses to fold.
-                        // Hiding where the user is standing is worse than the
-                        // list staying long, and the header's `active` marker
-                        // is what makes the ignored click read as deliberate.
-                        if !pinned && !self.collapsed_group_keys.remove(&key) {
-                            self.collapsed_group_keys.insert(key);
-                        }
-                        return None;
-                    }
-
-                    // The footer's two controls are small and exact, unlike the
-                    // header rule: `[+]` makes a space on that machine and `[*]`
-                    // opens the connection menu, and confusing them would either
-                    // create something unwanted or hide the menu.
-                    let footer_hit =
-                        self.view
-                            .workspace_group_footer_areas
-                            .iter()
-                            .find_map(|footer| {
-                                if rect_contains(footer.new_space_rect, mouse.column, mouse.row) {
-                                    Some((footer.key.clone(), true))
-                                } else if rect_contains(footer.menu_rect, mouse.column, mouse.row) {
-                                    Some((footer.key.clone(), false))
-                                } else {
-                                    None
-                                }
-                            });
-                    if let Some((key, new_space)) = footer_hit {
-                        if new_space {
-                            self.request_connection_action =
-                                Some((key, crate::app::state::ConnectionAction::NewSpace));
-                        } else {
-                            self.open_connection_menu(key, mouse.column, mouse.row);
-                        }
-                        return None;
-                    }
-
-                    // A click anywhere else on a footer row is not a space, and
-                    // must not fall through to the empty-space handler below.
-                    if self
-                        .view
-                        .workspace_group_footer_areas
-                        .iter()
-                        .any(|footer| rect_contains(footer.rect, mouse.column, mouse.row))
-                    {
-                        return None;
+                    // One call, so the priority of drover's sidebar rows
+                    // against upstream's is a named contract rather than the
+                    // order three blocks happen to sit in. Upstream reordering
+                    // its own hit tests used to move drover's silently.
+                    match self.group_row_click(mouse.column, mouse.row) {
+                        GroupRowClick::NotOurs => {}
+                        GroupRowClick::Consumed => return None,
                     }
 
                     let cards = if self.view.workspace_card_areas.is_empty() {
@@ -1958,6 +1905,87 @@ pub(super) fn wheel_routing(input_state: crate::pane::InputState) -> WheelRoutin
         WheelRouting::AlternateScroll
     } else {
         WheelRouting::HostScroll
+    }
+}
+
+/// What a click on a group header or footer meant.
+///
+/// Named rather than a bool so the caller reads as a decision rather than a
+/// flag. The enclosing handler returns `Option<MouseAction>`, so if a group row
+/// ever needs to emit one — focusing a pane on another server is the obvious
+/// candidate — this gains an `Action(MouseAction)` variant and the match at the
+/// call site tells you every place that has to care.
+pub(crate) enum GroupRowClick {
+    /// Not on a group row; upstream's hit tests should carry on.
+    NotOurs,
+    /// Handled here, with nothing for the caller to do.
+    Consumed,
+}
+
+impl AppState {
+    /// Resolves a click against the group header and footer rows.
+    ///
+    /// Ordering within this function is the whole point: the header rule is a
+    /// broad target because it carries no other affordance, the footer's two
+    /// controls are small and exact because confusing them either creates
+    /// something unwanted or hides the menu, and the rest of a footer row is
+    /// claimed so it cannot fall through to the empty-space handler and be read
+    /// as "make a new space".
+    fn group_row_click(&mut self, col: u16, row: u16) -> GroupRowClick {
+        let header_hit = self
+            .view
+            .workspace_group_header_areas
+            .iter()
+            .find(|header| {
+                row == header.rect.y
+                    && col >= header.rect.x
+                    && col < header.rect.x + header.rect.width
+            })
+            .map(|header| (header.key.clone(), header.pinned));
+        if let Some((key, pinned)) = header_hit {
+            // The group holding the focused pane refuses to fold. Hiding where
+            // the user is standing is worse than the list staying long, and the
+            // header's `active` marker is what makes the ignored click read as
+            // deliberate.
+            if !pinned && !self.collapsed_group_keys.remove(&key) {
+                self.collapsed_group_keys.insert(key);
+            }
+            return GroupRowClick::Consumed;
+        }
+
+        let footer_hit = self
+            .view
+            .workspace_group_footer_areas
+            .iter()
+            .find_map(|footer| {
+                if rect_contains(footer.new_space_rect, col, row) {
+                    Some((footer.key.clone(), true))
+                } else if rect_contains(footer.menu_rect, col, row) {
+                    Some((footer.key.clone(), false))
+                } else {
+                    None
+                }
+            });
+        if let Some((key, new_space)) = footer_hit {
+            if new_space {
+                self.request_connection_action =
+                    Some((key, crate::app::state::ConnectionAction::NewSpace));
+            } else {
+                self.open_connection_menu(key, col, row);
+            }
+            return GroupRowClick::Consumed;
+        }
+
+        if self
+            .view
+            .workspace_group_footer_areas
+            .iter()
+            .any(|footer| rect_contains(footer.rect, col, row))
+        {
+            return GroupRowClick::Consumed;
+        }
+
+        GroupRowClick::NotOurs
     }
 }
 
