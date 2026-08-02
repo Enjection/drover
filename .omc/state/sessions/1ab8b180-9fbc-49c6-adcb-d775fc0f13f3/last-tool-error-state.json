@@ -1,7 +1,0 @@
-{
-  "tool_name": "Bash",
-  "tool_input_preview": "{\"command\":\"cd /Users/innokentii/homespace/ottrtl/herdr\\necho \\\"=== -U200: are ALL footprint criteria satisfied today with zero code change? ===\\\"\\nprintf \\\"  state.rs  hunks=%s   (criterion: exactly ...",
-  "error": "Exit code 2\n=== -U200: are ALL footprint criteria satisfied today with zero code change? ===\n  state.rs  hunks=1   (criterion: exactly 1)\n  sidebar.rs hunks=1  (criterion: <= 6)\n  total 9    hunks=15  (criterion: <= 25)\n\n=== next_entry_is_indented_workspace: does it match on WorkspaceListEntry variants? ===\n369: pub(crate) fn next_entry_is_indented_workspace(entries: &[WorkspaceListEntry], idx: usize) -> bool {\n370:     matches!(\n371:         entries.get(idx.saturating_add(1)),\n372:         Some...",
-  "timestamp": "2026-08-02T17:17:09.689Z",
-  "retry_count": 1
-}
