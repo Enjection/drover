@@ -1099,6 +1099,48 @@ fn parse_mouse_cb(cb: u8) -> Option<(MouseEventKind, KeyModifiers)> {
 }
 
 #[cfg(test)]
+mod held_key_tests {
+    use super::*;
+
+    /// A held key must reach the server as it repeats, not all at once when it
+    /// is let go. The reader only flushes held bytes when stdin goes idle, and
+    /// a repeating key never lets it.
+    #[test]
+    fn a_held_key_emits_as_it_repeats() {
+        // Plain backspace, the way a terminal without the Kitty protocol
+        // repeats one.
+        let mut framer = RawInputFramer::for_host_input();
+        let mut emitted = 0usize;
+        for _ in 0..20 {
+            emitted += framer.push(&[0x7f]).len();
+        }
+        assert_eq!(emitted, 20, "every repeat should have gone out already");
+        assert!(!framer.has_pending_input(), "nothing should be held back");
+    }
+
+    /// The same, with the Kitty protocol's CSI-u encoding, split across reads
+    /// the way a real stdin hands them over.
+    #[test]
+    fn a_held_key_emits_as_it_repeats_under_the_kitty_protocol() {
+        let mut framer = RawInputFramer::for_host_input();
+        // Backspace repeat: CSI 127 ; 1 : 2 u
+        let stream: Vec<u8> = std::iter::repeat_n(b"\x1b[127;1:2u".to_vec(), 20)
+            .flatten()
+            .collect();
+        let mut emitted = 0usize;
+        // Hand it over in awkward chunks, splitting sequences.
+        for chunk in stream.chunks(7) {
+            emitted += framer.push(chunk).len();
+        }
+        emitted += framer.flush_timeout().len();
+        assert_eq!(
+            emitted, 20,
+            "every repeat should have gone out, not been held for an idle stdin"
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEventKind};
