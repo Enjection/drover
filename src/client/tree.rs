@@ -175,7 +175,6 @@ impl TreeState {
     }
 
     /// Folds or unfolds, returning the new state.
-    #[cfg(test)]
     pub fn toggle_fold(&mut self, key: FoldKey) -> bool {
         if self.folded.remove(&key) {
             false
@@ -198,7 +197,6 @@ impl TreeState {
         self.selected = Some(key);
     }
 
-    #[cfg(test)]
     pub fn scroll_offset(&self) -> usize {
         self.scroll_offset
     }

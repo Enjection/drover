@@ -16,6 +16,13 @@
 //! order. `WorkspaceInfo.cwd` now reports it directly, so the approximation is
 //! gone.
 
+// Production draws the tree, which uses part of this module — row spans, hit
+// testing, the text helpers. The rest is the older flat-list model, kept
+// because tests pin the row and text contracts through it. Gating each item
+// separately would scatter cfg attributes through what is otherwise a cohesive
+// layout toolkit, so the allowance is stated once, here.
+#![cfg_attr(not(test), allow(dead_code))]
+
 use std::collections::HashMap;
 
 use crate::api::schema::AgentStatus;

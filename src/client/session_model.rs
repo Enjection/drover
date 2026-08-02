@@ -100,12 +100,10 @@ impl SessionModel {
         &self.tabs
     }
 
-    #[cfg(test)]
     pub fn panes(&self) -> &[PaneInfo] {
         &self.panes
     }
 
-    #[cfg(test)]
     pub fn workspace(&self, workspace_id: &str) -> Option<&WorkspaceInfo> {
         self.workspaces
             .iter()

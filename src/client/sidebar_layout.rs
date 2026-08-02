@@ -14,6 +14,13 @@
 //! Row content comes from [`super::sidebar_source`]; this module only orders,
 //! selects and scrolls it.
 
+// Production draws the tree, which uses part of this module — row spans, hit
+// testing, the text helpers. The rest is the older flat-list model, kept
+// because tests pin the row and text contracts through it. Gating each item
+// separately would scatter cfg attributes through what is otherwise a cohesive
+// layout toolkit, so the allowance is stated once, here.
+#![cfg_attr(not(test), allow(dead_code))]
+
 use super::session_model::SessionModel;
 use super::sidebar_source::{space_row_sources, SpaceRowSource};
 

@@ -233,8 +233,56 @@ impl ClientChrome {
         &mut self,
         mouse: crossterm::event::MouseEvent,
     ) -> Option<crate::app::MouseAction> {
+        if let Some(action) = self.handle_tree_mouse(mouse) {
+            return action.into_action();
+        }
         self.state_mut()
             .handle_mouse(&mut crate::terminal::TerminalRuntimeRegistry::new(), mouse)
+    }
+
+    /// Resolves a click that landed on the tree.
+    ///
+    /// The shared mouse handler hit-tests against the flat list of every
+    /// workspace on every server, because that is what the merged state looks
+    /// like to it. Once the sidebar draws sections instead, that list no longer
+    /// matches what is on screen, and a click lands however many rows off as
+    /// there are headers above it. So the tree resolves its own clicks, from
+    /// the same rows it drew.
+    ///
+    /// Returns `None` when the event was not the tree's to handle, leaving the
+    /// pane and everything else exactly as before.
+    fn handle_tree_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> Option<TreeClick> {
+        use crossterm::event::{MouseButton, MouseEventKind};
+
+        let sidebar = self.sidebar_area();
+        if sidebar.width == 0 || mouse.column >= sidebar.width {
+            return None;
+        }
+        if !matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
+            return None;
+        }
+
+        match self.tree_row_at(mouse.column, mouse.row)? {
+            super::tree::TreeRow::Server { handle, .. } => {
+                // Folding a section is client-owned: no server is told, and
+                // nothing about the session changes.
+                self.tree.toggle_fold(super::tree::FoldKey::Server(handle));
+                Some(TreeClick::Handled)
+            }
+            super::tree::TreeRow::Workspace {
+                handle,
+                workspace_id,
+                ..
+            } => {
+                let qualified = super::federation::qualify(&handle, &workspace_id);
+                let ws_idx = self
+                    .state()
+                    .workspaces
+                    .iter()
+                    .position(|workspace| workspace.id == qualified)?;
+                Some(TreeClick::Focus { ws_idx })
+            }
+        }
     }
 
     /// Whether every event in this chunk is a mouse event landing on chrome the
@@ -619,6 +667,7 @@ impl ClientChrome {
         // the draw.
         self.advance_spinner(self.started.elapsed());
         let area = Rect::new(0, 0, self.terminal.0, self.terminal.1);
+        self.sync_tree_selection();
         let pane_area = self.pane_area();
         let lost = self.focused_server_lost();
         let mut buffer = super::render::render_client_frame_over(
@@ -635,6 +684,8 @@ impl ClientChrome {
             None => ComposedCursor::None,
         };
 
+        self.draw_tree(&mut buffer);
+
         if let Some(reason) = lost {
             super::render::overlay_unreachable(
                 &mut buffer,
@@ -646,6 +697,99 @@ impl ClientChrome {
             cursor = ComposedCursor::None;
         }
         finish_frame(&buffer, pane, self.pane_area(), cursor)
+    }
+
+    /// The columns left of the pane, which is where the tree goes.
+    pub(crate) fn sidebar_area(&self) -> Rect {
+        let pane = self.pane_area();
+        Rect::new(0, pane.y, pane.x, pane.height)
+    }
+
+    fn tree_styles<'a>(&'a self) -> super::tree_render::TreeStyles<'a> {
+        super::tree_render::TreeStyles {
+            palette: &self.state().palette,
+            spaces: &self.state().sidebar_spaces,
+            header: super::tree_render::HeaderStyle::Rule,
+            fold_glyphs: crate::config::FoldGlyphsConfig::default(),
+            // Which machine a section is on is the whole point of grouping.
+            show_origin: true,
+        }
+    }
+
+    /// The tree as it will be drawn, rows and their heights together.
+    fn rendered_tree(&self) -> Vec<super::tree_render::RenderedRow> {
+        let width = self.sidebar_area().width as usize;
+        super::tree_render::render_tree_rows(
+            &self.federation,
+            &self.tree,
+            &self.tree_styles(),
+            width,
+        )
+    }
+
+    /// Points the tree's highlight at whatever the app state considers current.
+    ///
+    /// One direction only, and deliberately. The merged app state already
+    /// decides which workspace is selected, and it is what every existing
+    /// action path reads and writes. A second selection living in the tree
+    /// would be a second answer to the same question, free to disagree.
+    fn sync_tree_selection(&mut self) {
+        let selected = self
+            .state()
+            .workspaces
+            .get(self.state().selected)
+            .map(|workspace| workspace.id.clone());
+        let Some(qualified) = selected else { return };
+        let Some((handle, local)) = super::federation::split(&qualified) else {
+            return;
+        };
+        self.tree.select_key(super::tree::RowKey::Workspace {
+            handle: handle.to_owned(),
+            workspace_id: local.to_owned(),
+        });
+    }
+
+    /// Paints the tree over the sidebar the shared renderer drew.
+    ///
+    /// The shared renderer lays out a flat list of every workspace across every
+    /// server, because that is what the merged state looks like to it. Covering
+    /// it is what turns that list back into per-server sections.
+    fn draw_tree(&self, buffer: &mut ratatui::buffer::Buffer) {
+        use ratatui::widgets::{Paragraph, Widget};
+
+        let area = self.sidebar_area().intersection(*buffer.area());
+        if area.is_empty() {
+            return;
+        }
+        // Clear first: a shorter tree must not leave the flat list showing
+        // underneath it.
+        for y in area.y..area.y.saturating_add(area.height) {
+            for x in area.x..area.x.saturating_add(area.width) {
+                buffer[(x, y)].reset();
+            }
+        }
+
+        let lines: Vec<_> = self
+            .rendered_tree()
+            .into_iter()
+            .skip(self.tree.scroll_offset())
+            .flat_map(|rendered| rendered.lines)
+            .take(area.height as usize)
+            .collect();
+        Paragraph::new(lines).render(area, buffer);
+    }
+
+    /// Which tree row a click landed on, if it landed on the tree at all.
+    pub(crate) fn tree_row_at(&self, column: u16, row: u16) -> Option<super::tree::TreeRow> {
+        let area = self.sidebar_area();
+        if column >= area.x.saturating_add(area.width) || row < area.y {
+            return None;
+        }
+        let offset = usize::from(row - area.y);
+        let rendered = self.rendered_tree();
+        let heights: Vec<usize> = rendered.iter().map(|row| row.height()).collect();
+        let index = super::sidebar_layout::hit_test(&heights, self.tree.scroll_offset(), offset)?;
+        rendered.into_iter().nth(index).map(|rendered| rendered.row)
     }
 
     /// The reason the focused server is unreachable, if it is.
@@ -703,6 +847,25 @@ impl ClientChrome {
             &crate::terminal::TerminalRuntimeRegistry::new(),
             area,
         );
+    }
+}
+
+/// What a click on the tree came to.
+enum TreeClick {
+    /// The tree dealt with it entirely — a fold, say.
+    Handled,
+    /// It selects a workspace, which is the same action the flat sidebar
+    /// produced, so it rejoins the existing path rather than growing a second
+    /// one.
+    Focus { ws_idx: usize },
+}
+
+impl TreeClick {
+    fn into_action(self) -> Option<crate::app::MouseAction> {
+        match self {
+            Self::Handled => None,
+            Self::Focus { ws_idx } => Some(crate::app::MouseAction::FocusWorkspace { ws_idx }),
+        }
     }
 }
 
@@ -1324,6 +1487,171 @@ mod tests {
         assert!(
             matches!(action, Some(crate::app::MouseAction::FocusWorkspace { ws_idx }) if ws_idx == want_idx),
             "a left click alone must ask to focus the space under the cursor"
+        );
+    }
+
+    /// Two servers, each with one space, drawn wide enough for a real sidebar.
+    fn two_seeded_servers() -> ClientChrome {
+        fn seed(model: &mut crate::client::session_model::SessionModel, ws: &str) {
+            model.reset_to_snapshot(
+                vec![serde_json::from_value(serde_json::json!({
+                    "workspace_id": ws, "number": 1, "label": ws, "custom_name": ws,
+                    "focused": true, "pane_count": 1, "tab_count": 1,
+                    "active_tab_id": format!("{ws}:t"), "agent_status": "unknown"
+                }))
+                .expect("workspace fixture")],
+                vec![serde_json::from_value(serde_json::json!({
+                    "tab_id": format!("{ws}:t"), "workspace_id": ws, "number": 1,
+                    "label": "1", "focused": true, "pane_count": 1, "agent_status": "unknown"
+                }))
+                .expect("tab fixture")],
+                vec![serde_json::from_value(serde_json::json!({
+                    "pane_id": "1", "terminal_id": format!("{ws}-term"), "workspace_id": ws,
+                    "tab_id": format!("{ws}:t"), "focused": true, "agent_status": "unknown",
+                    "revision": 0
+                }))
+                .expect("pane fixture")],
+                Vec::new(),
+            );
+        }
+
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut chrome = ClientChrome::connect_interactive(
+            &[
+                PeerSpec {
+                    handle: "home".into(),
+                    api_socket: "/nonexistent/a.sock".into(),
+                    origin: ServerOrigin::local(None),
+                },
+                PeerSpec {
+                    handle: "box3".into(),
+                    api_socket: "/nonexistent/b.sock".into(),
+                    origin: ServerOrigin::local(None),
+                },
+            ],
+            Box::new(app),
+            (120, 40),
+        )
+        .expect("unreachable peers are not an error");
+
+        seed(
+            &mut chrome.federation.server_mut("home").unwrap().model,
+            "home-ws",
+        );
+        seed(
+            &mut chrome.federation.server_mut("box3").unwrap().model,
+            "box3-ws",
+        );
+        chrome.rebuild_projection();
+        chrome.state_mut().mode = crate::app::Mode::Terminal;
+        chrome.compute_view();
+        chrome
+    }
+
+    /// Drawing sections and hit-testing a flat list is the classic way to get
+    /// a sidebar that looks right and selects the wrong row. A click has to
+    /// resolve against the rows that were actually drawn — headers included,
+    /// since every header pushes the rows below it down by one.
+    #[test]
+    fn a_click_lands_on_the_row_that_was_drawn() {
+        let chrome = two_seeded_servers();
+
+        let rendered = chrome.rendered_tree();
+        assert!(
+            rendered
+                .iter()
+                .any(|row| matches!(row.row, crate::client::tree::TreeRow::Server { .. })),
+            "two servers means section headers"
+        );
+
+        // Walk every drawn line and check it maps back to the row that owns it.
+        let sidebar = chrome.sidebar_area();
+        let mut y = sidebar.y;
+        for row in &rendered {
+            for _ in 0..row.height() {
+                let hit = chrome
+                    .tree_row_at(0, y)
+                    .expect("every drawn line belongs to a row");
+                assert_eq!(
+                    hit.key(),
+                    row.row.key(),
+                    "line {y} resolves to the wrong row"
+                );
+                y += 1;
+            }
+        }
+    }
+
+    /// Clicking a workspace row must reach the same action the flat sidebar
+    /// produced, or the tree becomes a second way of doing the same thing.
+    #[test]
+    fn clicking_a_tree_workspace_focuses_that_workspace() {
+        let mut chrome = two_seeded_servers();
+        let rendered = chrome.rendered_tree();
+
+        // Find the first workspace row and the line it starts on.
+        let sidebar = chrome.sidebar_area();
+        let mut y = sidebar.y;
+        let mut wanted = None;
+        for row in &rendered {
+            if let crate::client::tree::TreeRow::Workspace { .. } = row.row {
+                wanted = Some((y, row.row.key()));
+                break;
+            }
+            y += row.height() as u16;
+        }
+        let (row_y, key) = wanted.expect("a workspace row exists");
+
+        let action = chrome.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: row_y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+
+        let Some(crate::app::MouseAction::FocusWorkspace { ws_idx }) = action else {
+            panic!("clicking a space must ask to focus it");
+        };
+        let crate::client::tree::RowKey::Workspace {
+            handle,
+            workspace_id,
+        } = key
+        else {
+            panic!("expected a workspace row");
+        };
+        assert_eq!(
+            chrome.state().workspaces[ws_idx].id,
+            crate::client::federation::qualify(&handle, &workspace_id),
+            "and the index must point at the space that was clicked"
+        );
+    }
+
+    /// Clicking a section header folds it, and that is entirely client-side —
+    /// no server hears about it.
+    #[test]
+    fn clicking_a_section_header_folds_it() {
+        let mut chrome = two_seeded_servers();
+        let before = chrome.rendered_tree().len();
+
+        let header_y = chrome.sidebar_area().y;
+        let action = chrome.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: header_y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+
+        assert!(action.is_none(), "folding asks no server for anything");
+        assert!(
+            chrome.rendered_tree().len() < before,
+            "the section's rows are hidden once it is folded"
         );
     }
 
