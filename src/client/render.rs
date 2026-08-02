@@ -38,8 +38,158 @@ fn infallible<T>(result: Result<T, std::convert::Infallible>) -> T {
     }
 }
 
+/// Lays an "unreachable" notice over a pane whose server has gone away.
+///
+/// Without it the last frame that server sent simply stays on screen, which is
+/// indistinguishable from a pane that is idle. Every reported symptom of a
+/// federated server dying has been some version of "it just froze".
+///
+/// The old content is kept underneath rather than cleared: it is the last true
+/// thing that machine said, and blanking it loses context for no gain.
+pub(crate) fn overlay_unreachable(
+    buffer: &mut ratatui::buffer::Buffer,
+    area: ratatui::layout::Rect,
+    handle: &str,
+    reason: Option<&str>,
+) {
+    use ratatui::style::{Modifier, Style};
+
+    let area = area.intersection(*buffer.area());
+    if area.is_empty() {
+        return;
+    }
+
+    for y in area.y..area.y.saturating_add(area.height) {
+        for x in area.x..area.x.saturating_add(area.width) {
+            let cell = &mut buffer[(x, y)];
+            cell.set_style(cell.style().add_modifier(Modifier::DIM));
+        }
+    }
+
+    let headline = format!("{handle} unreachable");
+    let detail = match reason {
+        Some(reason) if !reason.is_empty() => format!("reconnecting… ({reason})"),
+        _ => "reconnecting…".to_owned(),
+    };
+
+    let mut row = area.y + area.height / 2;
+    for (text, style) in [
+        (headline, Style::default().add_modifier(Modifier::BOLD)),
+        (detail, Style::default()),
+    ] {
+        if row >= area.y.saturating_add(area.height) {
+            break;
+        }
+        let text: String = text.chars().take(area.width as usize).collect();
+        let width = text.chars().count() as u16;
+        let start = area.x + area.width.saturating_sub(width) / 2;
+        buffer.set_string(start, row, &text, style);
+        row = row.saturating_add(1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    mod unreachable_overlay {
+        use ratatui::layout::Rect;
+        use ratatui::style::Modifier;
+
+        fn text_of(buffer: &ratatui::buffer::Buffer) -> String {
+            let area = *buffer.area();
+            (0..area.height)
+                .map(|y| {
+                    (0..area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        /// A pane whose server has gone must say so. Left alone it keeps the
+        /// last frame that server sent, which looks exactly like a pane that
+        /// is merely idle — every report of a federated server dying has been
+        /// some version of "it just froze".
+        #[test]
+        fn a_lost_pane_says_so_over_its_last_frame() {
+            let area = Rect::new(0, 0, 40, 9);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            buffer.set_string(
+                0,
+                0,
+                "old content that was there before",
+                ratatui::style::Style::default(),
+            );
+
+            super::super::overlay_unreachable(&mut buffer, area, "hetzner", None);
+
+            let text = text_of(&buffer);
+            assert!(text.contains("hetzner unreachable"), "{text}");
+            assert!(text.contains("reconnecting"), "{text}");
+            assert!(
+                text.contains("old content"),
+                "the last true thing that machine said is kept: {text}"
+            );
+        }
+
+        /// Dimming is what separates "gone" from "quiet" at a glance.
+        #[test]
+        fn the_frozen_content_is_dimmed() {
+            let area = Rect::new(0, 0, 30, 5);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            buffer.set_string(0, 0, "still here", ratatui::style::Style::default());
+
+            super::super::overlay_unreachable(&mut buffer, area, "box", None);
+
+            assert!(
+                buffer[(0, 0)].style().add_modifier.contains(Modifier::DIM),
+                "content under the notice is dimmed"
+            );
+        }
+
+        /// The reason is worth showing when there is one — "connection reset"
+        /// and "host unreachable" send you to different places.
+        #[test]
+        fn a_reason_is_shown_when_the_server_gave_one() {
+            let area = Rect::new(0, 0, 50, 7);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            super::super::overlay_unreachable(&mut buffer, area, "box", Some("connection reset"));
+            assert!(text_of(&buffer).contains("connection reset"));
+        }
+
+        /// The notice covers only the pane, never the sidebar beside it.
+        #[test]
+        fn only_the_pane_is_covered() {
+            let full = Rect::new(0, 0, 40, 6);
+            let mut buffer = ratatui::buffer::Buffer::empty(full);
+            buffer.set_string(0, 0, "SIDEBAR", ratatui::style::Style::default());
+
+            super::super::overlay_unreachable(&mut buffer, Rect::new(10, 0, 30, 6), "box", None);
+
+            assert_eq!(
+                buffer[(0, 0)].symbol(),
+                "S",
+                "the sidebar keeps its content"
+            );
+            assert!(
+                !buffer[(0, 0)].style().add_modifier.contains(Modifier::DIM),
+                "and is not dimmed with the pane"
+            );
+        }
+
+        /// A pane too small for the notice must not panic or write outside it.
+        #[test]
+        fn a_tiny_pane_is_survivable() {
+            let area = Rect::new(0, 0, 3, 1);
+            let mut buffer = ratatui::buffer::Buffer::empty(area);
+            super::super::overlay_unreachable(&mut buffer, area, "a-very-long-handle", None);
+            assert_eq!(buffer.area().width, 3);
+
+            let mut buffer = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 10, 2));
+            super::super::overlay_unreachable(&mut buffer, Rect::new(50, 50, 10, 2), "box", None);
+        }
+    }
     use super::*;
     use crate::app::state::{
         ColorPickerState, ColorTarget, ContextMenuKind, ContextMenuState, CopyFeedback,

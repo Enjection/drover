@@ -619,7 +619,9 @@ impl ClientChrome {
         // the draw.
         self.advance_spinner(self.started.elapsed());
         let area = Rect::new(0, 0, self.terminal.0, self.terminal.1);
-        let buffer = super::render::render_client_frame_over(
+        let pane_area = self.pane_area();
+        let lost = self.focused_server_lost();
+        let mut buffer = super::render::render_client_frame_over(
             self.state_mut(),
             &crate::terminal::TerminalRuntimeRegistry::new(),
             area,
@@ -628,11 +630,37 @@ impl ClientChrome {
 
         // The server already cropped its chrome away, so its cursor is
         // pane-local and belongs to the pane.
-        let cursor = match pane.cursor.clone() {
+        let mut cursor = match pane.cursor.clone() {
             Some(cursor) => ComposedCursor::Pane(cursor),
             None => ComposedCursor::None,
         };
+
+        if let Some(reason) = lost {
+            super::render::overlay_unreachable(
+                &mut buffer,
+                pane_area,
+                &self.focused_handle,
+                reason.as_deref(),
+            );
+            // A cursor blinking on a dead pane invites typing into nothing.
+            cursor = ComposedCursor::None;
+        }
         finish_frame(&buffer, pane, self.pane_area(), cursor)
+    }
+
+    /// The reason the focused server is unreachable, if it is.
+    ///
+    /// `Some(None)` means gone without one — a clean disconnect says nothing
+    /// about why.
+    fn focused_server_lost(&self) -> Option<Option<String>> {
+        self.federation
+            .servers()
+            .iter()
+            .find(|server| server.handle == self.focused_handle)
+            .and_then(|server| match &server.health {
+                crate::client::federation::ServerHealth::Lost { reason } => Some(reason.clone()),
+                crate::client::federation::ServerHealth::Connected => None,
+            })
     }
 
     /// Sets the spinner to where it should be after running this long.
