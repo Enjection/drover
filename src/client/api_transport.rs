@@ -33,16 +33,49 @@ impl ClientApiRoute {
 }
 
 pub struct ClientApiTransport {
-    peers: HashMap<String, PathBuf>,
+    /// Shared so a connection added after startup can be reached.
+    ///
+    /// The map used to be fixed at construction, which meant a server attached
+    /// from the sidebar could be drawn but never asked for anything — every
+    /// request to it answered "unknown server handle".
+    peers: Arc<RwLock<HashMap<String, PathBuf>>>,
     route: ClientApiRoute,
 }
 
+/// Lets the chrome register a peer with an already-installed transport.
+#[derive(Clone)]
+pub struct ClientApiPeers {
+    peers: Arc<RwLock<HashMap<String, PathBuf>>>,
+}
+
+impl ClientApiPeers {
+    pub fn insert(&self, handle: String, api_socket: PathBuf) {
+        self.peers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(handle, api_socket);
+    }
+
+    pub fn remove(&self, handle: &str) {
+        self.peers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(handle);
+    }
+}
+
 impl ClientApiTransport {
-    pub fn new(peers: impl IntoIterator<Item = (String, PathBuf)>) -> (Self, ClientApiRoute) {
+    pub fn new(
+        peers: impl IntoIterator<Item = (String, PathBuf)>,
+    ) -> (Self, ClientApiRoute, ClientApiPeers) {
         let peers = peers.into_iter().collect::<HashMap<_, _>>();
         let selected = peers.keys().next().cloned().unwrap_or_default();
+        let peers = Arc::new(RwLock::new(peers));
         let route = ClientApiRoute {
             selected: Arc::new(RwLock::new(selected)),
+        };
+        let registry = ClientApiPeers {
+            peers: Arc::clone(&peers),
         };
         (
             Self {
@@ -50,7 +83,23 @@ impl ClientApiTransport {
                 route: route.clone(),
             },
             route,
+            registry,
         )
+    }
+
+    fn peer_socket(&self, handle: &str) -> Option<PathBuf> {
+        self.peers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(handle)
+            .cloned()
+    }
+
+    fn knows(&self, handle: &str) -> bool {
+        self.peers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(handle)
     }
 
     fn dispatch_request(
@@ -63,10 +112,9 @@ impl ClientApiTransport {
             .resolve(requested_handle, request)
             .and_then(|targeted| {
                 let socket = self
-                    .peers
-                    .get(&targeted.handle)
+                    .peer_socket(&targeted.handle)
                     .ok_or_else(|| format!("unknown server handle {:?}", targeted.handle))?;
-                call(socket, &targeted.request).map_err(|err| err.to_string())
+                call(&socket, &targeted.request).map_err(|err| err.to_string())
             }) {
             Ok(response) => {
                 // Callers of the runtime mutations discard the response, so a
@@ -100,7 +148,7 @@ impl ClientApiTransport {
         request: crate::api::schema::Request,
     ) -> Result<TargetedRequest<crate::api::schema::Request>, String> {
         let mut value = serde_json::to_value(&request).map_err(|err| err.to_string())?;
-        let qualified = qualified_handle(&value, &self.peers);
+        let qualified = qualified_handle(&value, &|handle: &str| self.knows(handle));
         let handle = if requested_handle != LOCAL_HANDLE {
             requested_handle.to_string()
         } else {
@@ -126,20 +174,22 @@ impl ApiRequestTransport for ClientApiTransport {
     }
 }
 
-fn qualified_handle(value: &serde_json::Value, peers: &HashMap<String, PathBuf>) -> Option<String> {
+/// Takes a predicate rather than the map, so the caller can hold the lock for
+/// as short a time as each lookup needs.
+fn qualified_handle(value: &serde_json::Value, knows: &dyn Fn(&str) -> bool) -> Option<String> {
     match value {
         serde_json::Value::Object(fields) => fields.iter().find_map(|(key, value)| {
             if key.ends_with("_id") {
                 let candidate = value.as_str()?.split_once('/')?.0;
-                if peers.contains_key(candidate) {
+                if knows(candidate) {
                     return Some(candidate.to_string());
                 }
             }
-            qualified_handle(value, peers)
+            qualified_handle(value, knows)
         }),
         serde_json::Value::Array(values) => values
             .iter()
-            .find_map(|value| qualified_handle(value, peers)),
+            .find_map(|value| qualified_handle(value, knows)),
         _ => None,
     }
 }
@@ -225,7 +275,7 @@ mod tests {
     fn immediate_and_deferred_requests_reach_the_designated_server() {
         let (socket_a, seen_a) = fixture_server("a");
         let (socket_b, seen_b) = fixture_server("b");
-        let (mut transport, route) =
+        let (mut transport, route, _peers) =
             ClientApiTransport::new([("a".to_string(), socket_a), ("b".to_string(), socket_b)]);
 
         route.select("a");

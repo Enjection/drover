@@ -1316,6 +1316,172 @@ mod tests {
         assert_eq!(app.state.active, Some(0));
     }
 
+    fn federated_app_for_footer_test() -> crate::app::App {
+        let mut app = app_for_mouse_test();
+        app.state.workspaces = vec![Workspace::test_new("one"), Workspace::test_new("two")];
+        app.state.workspaces[0].group_key = Some("local".into());
+        app.state.workspaces[1].group_key = Some("hetzner".into());
+        app.state.mode = Mode::Terminal;
+        app.state.active = Some(0);
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 24));
+        app
+    }
+
+    fn footer_rects(app: &crate::app::App, key: &str) -> (Rect, Rect) {
+        let footer = app
+            .state
+            .view
+            .workspace_group_footer_areas
+            .iter()
+            .find(|footer| footer.key == key)
+            .expect("every unfolded group publishes a footer");
+        (footer.new_space_rect, footer.menu_rect)
+    }
+
+    /// The whole point of the control: a flat list could only ever create on
+    /// whichever server had focus.
+    #[test]
+    fn clicking_plus_asks_that_server_for_a_space_not_the_focused_one() {
+        let mut app = federated_app_for_footer_test();
+        let (new_space, _) = footer_rects(&app, "hetzner");
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            new_space.x,
+            new_space.y,
+        ));
+
+        assert_eq!(
+            app.state.request_connection_action,
+            Some((
+                "hetzner".to_string(),
+                crate::app::state::ConnectionAction::NewSpace
+            ))
+        );
+        assert_eq!(app.state.active, Some(0), "focus must not move");
+    }
+
+    #[test]
+    fn clicking_the_star_opens_that_connections_menu() {
+        let mut app = federated_app_for_footer_test();
+        let (_, menu) = footer_rects(&app, "hetzner");
+
+        app.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            menu.x,
+            menu.y,
+        ));
+
+        assert_eq!(app.state.mode, Mode::ContextMenu);
+        assert_eq!(
+            app.state
+                .context_menu
+                .as_ref()
+                .map(|menu| menu.kind.clone()),
+            Some(crate::app::state::ContextMenuKind::Connection {
+                key: "hetzner".into()
+            })
+        );
+    }
+
+    /// Detach is the reversible one, so it acts immediately; close is not, so
+    /// it stops to ask and says what it would end.
+    #[test]
+    fn detach_acts_at_once_and_close_asks_first() {
+        let mut app = federated_app_for_footer_test();
+        let menu = crate::app::state::ContextMenuState {
+            kind: crate::app::state::ContextMenuKind::Connection {
+                key: "hetzner".into(),
+            },
+            x: 0,
+            y: 0,
+            list: crate::app::state::MenuListState::new(0),
+        };
+        let items = menu.items();
+        let detach = items
+            .iter()
+            .position(|item| *item == "Detach")
+            .expect("the connection menu offers detach");
+        let close = items
+            .iter()
+            .position(|item| *item == "Close session...")
+            .expect("the connection menu offers close");
+
+        crate::app::input::modal::apply_context_menu_action(
+            &mut app.state,
+            &mut app.terminal_runtimes,
+            crate::app::state::ContextMenuState {
+                kind: crate::app::state::ContextMenuKind::Connection {
+                    key: "hetzner".into(),
+                },
+                x: 0,
+                y: 0,
+                list: crate::app::state::MenuListState::new(0),
+            },
+            detach,
+        );
+        assert_eq!(
+            app.state.request_connection_action,
+            Some((
+                "hetzner".to_string(),
+                crate::app::state::ConnectionAction::Detach
+            ))
+        );
+        app.state.request_connection_action = None;
+
+        crate::app::input::modal::apply_context_menu_action(
+            &mut app.state,
+            &mut app.terminal_runtimes,
+            crate::app::state::ContextMenuState {
+                kind: crate::app::state::ContextMenuKind::Connection {
+                    key: "hetzner".into(),
+                },
+                x: 0,
+                y: 0,
+                list: crate::app::state::MenuListState::new(0),
+            },
+            close,
+        );
+        assert_eq!(app.state.mode, Mode::ConfirmCloseConnection);
+        assert!(
+            app.state.request_connection_action.is_none(),
+            "nothing may be ended before the confirm is answered"
+        );
+        let confirm = app
+            .state
+            .connection_close_confirm
+            .as_ref()
+            .expect("the confirm names what it would end");
+        assert_eq!(confirm.key, "hetzner");
+        assert_eq!(confirm.spaces, 1);
+
+        crate::app::input::modal::confirm_close_connection_accept(&mut app.state);
+        assert_eq!(
+            app.state.request_connection_action,
+            Some((
+                "hetzner".to_string(),
+                crate::app::state::ConnectionAction::Close
+            ))
+        );
+    }
+
+    /// Blank space below the groups belongs to no machine, so "new space" has
+    /// nothing to create on; another connection is the useful thing to make.
+    #[test]
+    fn double_clicking_empty_space_in_a_federated_sidebar_offers_a_connection() {
+        let mut app = federated_app_for_footer_test();
+        let empty_row = (0..24)
+            .find(|row| app.state.on_sidebar_empty_space(2, *row))
+            .expect("a federated sidebar this tall has blank space below its groups");
+
+        for _ in 0..2 {
+            app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, empty_row));
+        }
+
+        assert_eq!(app.state.mode, Mode::NewConnection);
+        assert!(app.state.connection_prompt.is_some());
+    }
+
     #[test]
     fn clicking_worktree_parent_chevron_toggles_group_only() {
         let mut app = app_for_mouse_test();

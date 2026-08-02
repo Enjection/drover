@@ -1004,6 +1004,201 @@ pub(super) fn render_confirm_close_overlay(
     }
 }
 
+/// The prompt for adding a machine to the sidebar.
+///
+/// Reached by double-clicking blank space in a federated sidebar, where "new
+/// space" has no server to mean anything on.
+pub(super) fn render_new_connection_overlay(app: &AppState, frame: &mut Frame, area: Rect) {
+    let Some(prompt) = app.connection_prompt.as_ref() else {
+        return;
+    };
+
+    super::dim_background(frame, area);
+
+    let Some(popup) = confirm_close_popup_rect(area) else {
+        return;
+    };
+    let Some(inner) = render_panel_shell(frame, popup, app.palette.accent, app.palette.panel_bg)
+    else {
+        return;
+    };
+    if inner.height < 3 {
+        return;
+    }
+
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas::<4>(inner);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(
+            " connect to",
+            Style::default()
+                .fg(app.palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )])),
+        rows[0],
+    );
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" ", Style::default()),
+            Span::styled(
+                prompt.target.clone(),
+                Style::default()
+                    .fg(app.palette.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if prompt.connecting { "" } else { "_" },
+                Style::default().fg(app.palette.accent),
+            ),
+        ])),
+        rows[1],
+    );
+
+    let hint = match (prompt.connecting, prompt.error.as_deref()) {
+        (true, _) => (" connecting…".to_string(), app.palette.overlay0),
+        (false, Some(error)) => (format!(" {error}"), app.palette.red),
+        (false, None) => (
+            " a session name, a socket path, or ssh://host".to_string(),
+            app.palette.overlay0,
+        ),
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(
+            hint.0,
+            Style::default().fg(hint.1),
+        )])),
+        rows[2],
+    );
+
+    let (confirm_rect, cancel_rect) = confirm_close_button_rects(inner);
+    render_action_button(
+        frame,
+        confirm_rect,
+        Some("↵"),
+        "connect",
+        Style::default()
+            .fg(panel_contrast_fg(&app.palette))
+            .bg(app.palette.accent)
+            .add_modifier(Modifier::BOLD),
+    );
+    render_action_button(
+        frame,
+        cancel_rect,
+        Some("esc"),
+        "cancel",
+        Style::default()
+            .fg(app.palette.text)
+            .bg(app.palette.surface0)
+            .add_modifier(Modifier::BOLD),
+    );
+}
+
+/// Asks before ending a remote session, and says what that would end.
+///
+/// Detach is the reversible neighbour of this action, so the dialog names the
+/// cost rather than just the target: a server with agents mid-task deserves a
+/// different pause than an idle one.
+pub(super) fn render_confirm_close_connection_overlay(
+    app: &AppState,
+    frame: &mut Frame,
+    area: Rect,
+) {
+    let Some(confirm) = app.connection_close_confirm.as_ref() else {
+        return;
+    };
+
+    super::dim_background(frame, area);
+
+    let Some(popup) = confirm_close_popup_rect(area) else {
+        return;
+    };
+
+    let warn = Style::default()
+        .fg(app.palette.red)
+        .add_modifier(Modifier::BOLD);
+    let dim = Style::default().fg(app.palette.overlay0);
+
+    let title_line = Line::from(vec![Span::styled(
+        format!(" end the session on {}?", confirm.key),
+        warn,
+    )]);
+    let detail_line = Line::from(vec![
+        Span::styled(
+            format!(
+                " {} {}",
+                confirm.spaces,
+                if confirm.spaces == 1 {
+                    "space"
+                } else {
+                    "spaces"
+                }
+            ),
+            Style::default()
+                .fg(app.palette.text)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if confirm.working_agents == 0 {
+                ", none working — detach keeps it running".to_string()
+            } else {
+                format!(
+                    ", {} working — detach keeps them running",
+                    confirm.working_agents
+                )
+            },
+            dim,
+        ),
+    ]);
+
+    let Some(inner) = render_panel_shell(frame, popup, app.palette.red, app.palette.panel_bg)
+    else {
+        return;
+    };
+
+    if inner.height >= 3 {
+        let rows = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas::<4>(inner);
+
+        frame.render_widget(Paragraph::new(title_line), rows[0]);
+        frame.render_widget(Paragraph::new(detail_line), rows[1]);
+
+        let (confirm_rect, cancel_rect) = confirm_close_button_rects(inner);
+        // "confirm", like its sibling dialog: the title already says what is
+        // being confirmed, and a longer label only truncates.
+        render_action_button(
+            frame,
+            confirm_rect,
+            Some("↵"),
+            "confirm",
+            Style::default()
+                .fg(panel_contrast_fg(&app.palette))
+                .bg(app.palette.red)
+                .add_modifier(Modifier::BOLD),
+        );
+        render_action_button(
+            frame,
+            cancel_rect,
+            Some("esc"),
+            "cancel",
+            Style::default()
+                .fg(app.palette.text)
+                .bg(app.palette.surface0)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+}
+
 pub(crate) fn confirm_close_popup_rect(area: Rect) -> Option<Rect> {
     centered_popup_rect(area, 64, 6)
 }

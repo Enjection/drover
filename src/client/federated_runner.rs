@@ -181,13 +181,14 @@ impl FederatedRunner {
         )
     }
 
-    /// Opens a fresh wire to a server that was already known and went away.
+    /// Opens a wire to a server whether or not this runner has met it before.
     ///
-    /// Separate from [`Self::attach_with_geometry`] because that one refuses a
-    /// handle it already has, which is exactly the state a server is in after
-    /// it drops: kept in the model so its rows stay visible, and therefore no
-    /// longer addable.
-    pub fn reattach_with_geometry(
+    /// The retry path cannot tell the two apart: a connection added from the
+    /// sidebar is new to the wire runner but already old to the chrome, which
+    /// is what schedules the retry. Attaching only knows how to add and
+    /// reattaching only knows how to revive, so a newly added server would
+    /// have been retried forever without either succeeding.
+    pub fn connect_with_geometry(
         &mut self,
         handle: impl Into<String>,
         transport: &dyn Transport,
@@ -197,9 +198,7 @@ impl FederatedRunner {
         pane_rows: u16,
     ) -> Result<(), AttachError> {
         let handle = handle.into();
-        if !self.client.readmit_server(&handle) {
-            return Err(AttachError::Handle(HandleError::Duplicate));
-        }
+        self.client.admit_server(&handle)?;
         self.open_wire(
             handle,
             transport,

@@ -350,10 +350,21 @@ pub(crate) enum WorkspaceListEntry {
         /// the click missed.
         pinned: bool,
     },
+    /// The controls belonging to a group, below its last member.
+    ///
+    /// A group is a machine, and a machine has actions a flat list could never
+    /// express: make a space *there*, or let go of the connection. A folded
+    /// group emits none of this — folding is for getting it out of the way.
+    GroupFooter {
+        key: String,
+    },
 }
 
 /// Height of a group header in the workspace list body.
 const GROUP_HEADER_ROWS: u16 = 1;
+
+/// Width of one group-footer control, `[+]` or `[*]`.
+const GROUP_FOOTER_CONTROL_WIDTH: u16 = 3;
 
 pub(crate) fn next_entry_is_indented_workspace(entries: &[WorkspaceListEntry], idx: usize) -> bool {
     matches!(
@@ -449,6 +460,11 @@ fn workspace_list_entries_inner(app: &AppState, force_expanded: bool) -> Vec<Wor
         if grouped {
             let key = group_key_of(parent_idx);
             if key != open_group {
+                if let Some(closing) = open_group.filter(|_| !group_folded && !force_expanded) {
+                    entries.push(WorkspaceListEntry::GroupFooter {
+                        key: closing.to_string(),
+                    });
+                }
                 group_folded = false;
                 if let Some(key) = key {
                     let pinned = visible_group_idx.and_then(group_key_of) == Some(key);
@@ -511,6 +527,13 @@ fn workspace_list_entries_inner(app: &AppState, force_expanded: bool) -> Vec<Wor
             }
         }
     }
+
+    if let Some(closing) = open_group.filter(|_| !group_folded && !force_expanded) {
+        entries.push(WorkspaceListEntry::GroupFooter {
+            key: closing.to_string(),
+        });
+    }
+
     entries
 }
 
@@ -554,6 +577,7 @@ fn workspace_list_visible_count(app: &AppState, area: Rect, scroll: usize) -> us
             // No gap below a header: it belongs to the rows it names, and the
             // gap the previous group's last row already emits separates them.
             WorkspaceListEntry::GroupHeader { .. } => (GROUP_HEADER_ROWS.min(body.height), 0),
+            WorkspaceListEntry::GroupFooter { .. } => (GROUP_HEADER_ROWS.min(body.height), 0),
         };
         if used_rows.saturating_add(row_height) > body.height {
             break;
@@ -579,7 +603,9 @@ fn workspace_list_bottom_start(app: &AppState, area: Rect) -> usize {
                 workspace_row_height_in_body(app, workspace, *indented, body.height)
                     .saturating_add(workspace_entry_gap(app, &entries, entry_idx, *indented))
             }
-            WorkspaceListEntry::GroupHeader { .. } => GROUP_HEADER_ROWS.min(body.height),
+            WorkspaceListEntry::GroupHeader { .. } | WorkspaceListEntry::GroupFooter { .. } => {
+                GROUP_HEADER_ROWS.min(body.height)
+            }
         };
         if used_rows.saturating_add(needed) > body.height {
             break;
@@ -750,16 +776,17 @@ pub(crate) fn compute_workspace_list_areas(
 ) -> (
     Vec<crate::app::state::WorkspaceCardArea>,
     Vec<crate::app::state::WorkspaceGroupHeaderArea>,
+    Vec<crate::app::state::WorkspaceGroupFooterArea>,
 ) {
     let ws_area = workspace_list_rect(area, app.sidebar_section_split);
     if ws_area == Rect::default() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
 
     let metrics = workspace_list_scroll_metrics(app, ws_area);
     let body = workspace_list_body_rect(ws_area, should_show_scrollbar(metrics));
     if body.width == 0 || body.height == 0 {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
 
     let scroll = app.workspace_scroll;
@@ -767,6 +794,7 @@ pub(crate) fn compute_workspace_list_areas(
     let body_bottom = body.y + body.height;
     let mut cards = Vec::new();
     let mut headers = Vec::new();
+    let mut footers = Vec::new();
 
     let entries = workspace_list_entries(app);
     for (entry_idx, entry) in entries.iter().enumerate().skip(scroll) {
@@ -808,10 +836,24 @@ pub(crate) fn compute_workspace_list_areas(
                 });
                 row_y = row_y.saturating_add(GROUP_HEADER_ROWS).min(body_bottom);
             }
+            WorkspaceListEntry::GroupFooter { key } => {
+                if row_y.saturating_add(GROUP_HEADER_ROWS) > body_bottom {
+                    break;
+                }
+                let rect = Rect::new(body.x, row_y, body.width, GROUP_HEADER_ROWS);
+                let (new_space_rect, menu_rect) = group_footer_control_rects(rect);
+                footers.push(crate::app::state::WorkspaceGroupFooterArea {
+                    key: key.clone(),
+                    rect,
+                    new_space_rect,
+                    menu_rect,
+                });
+                row_y = row_y.saturating_add(GROUP_HEADER_ROWS).min(body_bottom);
+            }
         }
     }
 
-    (cards, headers)
+    (cards, headers, footers)
 }
 
 pub(crate) fn compute_workspace_card_areas(
@@ -819,6 +861,26 @@ pub(crate) fn compute_workspace_card_areas(
     area: Rect,
 ) -> Vec<crate::app::state::WorkspaceCardArea> {
     compute_workspace_list_areas(app, area).0
+}
+
+/// The two control glyphs on a group footer, right-aligned in its row.
+///
+/// Returned as rects rather than drawn inline so the hit test and the paint
+/// read the same numbers; a control you can see but not click is the classic
+/// way these two drift apart.
+fn group_footer_control_rects(row: Rect) -> (Rect, Rect) {
+    let width = GROUP_FOOTER_CONTROL_WIDTH;
+    // Both controls, a column between them so they do not read as one glyph,
+    // and a column of margin before the border.
+    if row.width < width.saturating_mul(2).saturating_add(2) {
+        return (Rect::default(), Rect::default());
+    }
+    let menu_x = row.x + row.width.saturating_sub(width + 1);
+    let new_x = menu_x.saturating_sub(width + 1);
+    (
+        Rect::new(new_x, row.y, width, 1),
+        Rect::new(menu_x, row.y, width, 1),
+    )
 }
 
 /// Auto-scale sidebar width based on workspace identity + agent summary.
@@ -1364,6 +1426,10 @@ fn render_workspace_list(
         render_workspace_group_header(app, frame, header, p);
     }
 
+    for footer in &app.view.workspace_group_footer_areas {
+        render_workspace_group_footer(frame, footer, p);
+    }
+
     if let Some(track) = scrollbar_rect {
         render_scrollbar(frame, metrics, track, p.surface_dim, p.overlay0, "▕");
     }
@@ -1392,6 +1458,28 @@ fn render_workspace_list(
             menu_rect,
         );
     }
+}
+
+/// The controls that belong to a group: make a space there, or act on the
+/// connection itself.
+///
+/// Right-aligned and dim, so the row reads as the end of the group rather than
+/// as another space you could pick.
+fn render_workspace_group_footer(
+    frame: &mut Frame,
+    footer: &crate::app::state::WorkspaceGroupFooterArea,
+    p: &Palette,
+) {
+    if footer.new_space_rect == Rect::default() {
+        return;
+    }
+
+    let style = Style::default().fg(p.overlay0).add_modifier(Modifier::DIM);
+    frame.render_widget(
+        Paragraph::new(Span::styled("[+]", style)),
+        footer.new_space_rect,
+    );
+    frame.render_widget(Paragraph::new(Span::styled("[*]", style)), footer.menu_rect);
 }
 
 /// A rule naming the machine the rows below it came from.
@@ -2028,7 +2116,7 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         let body = workspace_list_body_rect(workspace_area, false);
 
         let metrics = workspace_list_scroll_metrics(&app, workspace_area);
-        let (cards, _) = compute_workspace_list_areas(&app, area);
+        let (cards, _, _) = compute_workspace_list_areas(&app, area);
 
         assert_eq!(metrics.viewport_rows, 1);
         assert_eq!(cards.len(), 1);
@@ -2528,7 +2616,7 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
             // and would make this comparison vacuous.
             let area = Rect::new(0, 0, 26, 24);
             app.view.sidebar_rect = area;
-            let (cards, headers) = compute_workspace_list_areas(&app, area);
+            let (cards, headers, _) = compute_workspace_list_areas(&app, area);
             app.view.workspace_card_areas = cards;
             app.view.workspace_group_header_areas = headers;
             let mut terminal = Terminal::new(TestBackend::new(26, 24)).unwrap();
@@ -2564,7 +2652,7 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
 
         let area = Rect::new(0, 0, 26, 24);
         app.view.sidebar_rect = area;
-        let (cards, headers) = compute_workspace_list_areas(&app, area);
+        let (cards, headers, _) = compute_workspace_list_areas(&app, area);
         app.view.workspace_card_areas = cards;
         app.view.workspace_group_header_areas = headers;
         let mut terminal = Terminal::new(TestBackend::new(26, 24)).unwrap();
@@ -2611,6 +2699,93 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         assert!(
             header_text.contains("active"),
             "the pinned header must say why it will not fold: {header_text:?}"
+        );
+    }
+
+    #[test]
+    fn each_group_gets_one_footer_and_a_lone_server_gets_none() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "hetzner"),
+        ];
+        app.mode = Mode::Terminal;
+        app.active = Some(0);
+
+        let footers: Vec<_> = workspace_list_entries(&app)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                WorkspaceListEntry::GroupFooter { key } => Some(key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(footers, vec!["local".to_string(), "hetzner".to_string()]);
+
+        let mut lone = AppState::test_new();
+        lone.workspaces = vec![workspace_in_group("one", "local")];
+        assert!(!workspace_list_entries(&lone)
+            .iter()
+            .any(|entry| matches!(entry, WorkspaceListEntry::GroupFooter { .. })));
+    }
+
+    /// Folding is for getting a machine out of the way. Leaving its controls
+    /// behind would mean folding barely saved a row.
+    #[test]
+    fn a_folded_group_shows_no_controls() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "hetzner"),
+        ];
+        app.mode = Mode::Terminal;
+        app.active = Some(0);
+        app.collapsed_group_keys.insert("hetzner".into());
+
+        let footers: Vec<_> = workspace_list_entries(&app)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                WorkspaceListEntry::GroupFooter { key } => Some(key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(footers, vec!["local".to_string()]);
+    }
+
+    /// The glyphs and their hit targets come from one function, so a control
+    /// you can see is a control you can click.
+    #[test]
+    fn footer_controls_sit_inside_their_row_and_do_not_overlap() {
+        let mut app = AppState::test_new();
+        app.workspaces = vec![
+            workspace_in_group("one", "local"),
+            workspace_in_group("two", "hetzner"),
+        ];
+        app.mode = Mode::Terminal;
+        app.active = Some(0);
+
+        let (_, _, footers) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 24));
+        assert_eq!(footers.len(), 2);
+        for footer in &footers {
+            let row_end = footer.rect.x + footer.rect.width;
+            assert!(footer.new_space_rect.x >= footer.rect.x);
+            assert!(footer.menu_rect.x + footer.menu_rect.width <= row_end);
+            assert!(
+                footer.new_space_rect.x + footer.new_space_rect.width <= footer.menu_rect.x,
+                "the two controls must not share a column"
+            );
+            assert_eq!(footer.new_space_rect.y, footer.rect.y);
+            assert_eq!(footer.menu_rect.y, footer.rect.y);
+        }
+    }
+
+    /// A sidebar too narrow for both controls draws neither, rather than
+    /// drawing one on top of the other or off the edge.
+    #[test]
+    fn a_narrow_sidebar_drops_the_footer_controls_rather_than_overlapping_them() {
+        let row = Rect::new(0, 4, 6, 1);
+        assert_eq!(
+            group_footer_control_rects(row),
+            (Rect::default(), Rect::default())
         );
     }
 
@@ -2683,7 +2858,9 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
             .into_iter()
             .filter_map(|entry| match entry {
                 WorkspaceListEntry::GroupHeader { label, .. } => Some(label),
-                WorkspaceListEntry::Workspace { .. } => None,
+                WorkspaceListEntry::Workspace { .. } | WorkspaceListEntry::GroupFooter { .. } => {
+                    None
+                }
             })
             .collect();
 
@@ -2723,7 +2900,9 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
             .into_iter()
             .filter_map(|entry| match entry {
                 WorkspaceListEntry::Workspace { ws_idx, .. } => Some(ws_idx),
-                WorkspaceListEntry::GroupHeader { .. } => None,
+                WorkspaceListEntry::GroupHeader { .. } | WorkspaceListEntry::GroupFooter { .. } => {
+                    None
+                }
             })
             .collect();
         assert_eq!(listed, vec![0]);
@@ -2754,7 +2933,9 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
             .into_iter()
             .filter_map(|entry| match entry {
                 WorkspaceListEntry::GroupHeader { label, pinned, .. } => Some((label, pinned)),
-                WorkspaceListEntry::Workspace { .. } => None,
+                WorkspaceListEntry::Workspace { .. } | WorkspaceListEntry::GroupFooter { .. } => {
+                    None
+                }
             })
             .collect();
 
@@ -2783,7 +2964,9 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
             .into_iter()
             .filter_map(|entry| match entry {
                 WorkspaceListEntry::Workspace { ws_idx, .. } => Some(ws_idx),
-                WorkspaceListEntry::GroupHeader { .. } => None,
+                WorkspaceListEntry::GroupHeader { .. } | WorkspaceListEntry::GroupFooter { .. } => {
+                    None
+                }
             })
             .collect();
 
@@ -2804,7 +2987,7 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         app.mode = Mode::Terminal;
         app.active = Some(0);
 
-        let (cards, headers) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 20));
+        let (cards, headers, _) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 20));
         assert_eq!(headers.len(), 2, "two servers must publish two headers");
 
         let mut owner: std::collections::HashMap<u16, String> = std::collections::HashMap::new();
@@ -2888,7 +3071,7 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         ];
         app.sidebar_spaces.row_gap = 1;
 
-        let (cards, headers) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 20));
+        let (cards, headers, _) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 20));
 
         assert!(headers.is_empty());
         assert_eq!(cards[0].ws_idx, 0);
@@ -2910,7 +3093,7 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         app.sidebar_spaces.rows = vec![vec![crate::config::SpaceSidebarToken::Workspace]];
         app.sidebar_spaces.row_gap = 2;
 
-        let (spacious, _) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 30));
+        let (spacious, _, _) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 30));
         assert_eq!(
             spacious[1].rect.y,
             spacious[0].rect.y + spacious[0].rect.height + 2
@@ -2928,7 +3111,7 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         assert_eq!(spacious_metrics.max_offset_from_bottom, 2);
 
         app.sidebar_spaces.row_gap = 0;
-        let (packed, _) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 30));
+        let (packed, _, _) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 30));
         assert!(packed
             .windows(2)
             .all(|pair| pair[1].rect.y == pair[0].rect.y + pair[0].rect.height));
@@ -3015,7 +3198,7 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         let area = Rect::new(0, 0, 30, 20);
         app.workspace_scroll = normalized_workspace_scroll(&app, area, 2);
 
-        let (cards, headers) = compute_workspace_list_areas(&app, area);
+        let (cards, headers, _) = compute_workspace_list_areas(&app, area);
 
         assert!(headers.is_empty());
         assert_eq!(app.workspace_scroll, 0);
@@ -3064,15 +3247,22 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         app.mode = Mode::Terminal;
         app.active = Some(0);
 
-        let ws_area = Rect::new(0, 0, 30, 10);
+        let ws_area = Rect::new(0, 0, 30, 40);
         let bottom = normalized_workspace_scroll(&app, ws_area, usize::MAX);
         app.workspace_scroll = bottom;
 
-        let (cards, _) = compute_workspace_list_areas(&app, ws_area);
+        let (cards, _, footers) = compute_workspace_list_areas(&app, ws_area);
         assert_eq!(
             cards.last().map(|card| card.ws_idx),
             Some(7),
             "scrolled to the bottom, the last space must be drawn"
+        );
+        // And the row after it: the last group's own controls close the list.
+        assert!(
+            footers.last().zip(cards.last()).is_some_and(
+                |(footer, card)| footer.key == "hetzner" && footer.rect.y > card.rect.y
+            ),
+            "the footer belongs below its group's last space"
         );
     }
 
@@ -3089,7 +3279,7 @@ rows = [[{ token = "git_status", fg = "#123456" }]]
         app.mode = Mode::Terminal;
         app.workspace_scroll = 1;
 
-        let (cards, headers) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 12));
+        let (cards, headers, _) = compute_workspace_list_areas(&app, Rect::new(0, 0, 30, 12));
 
         assert!(headers.is_empty());
         assert_eq!(cards.len(), 1);

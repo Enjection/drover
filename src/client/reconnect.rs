@@ -83,6 +83,15 @@ impl ReconnectSchedule {
         self.entries.remove(handle);
     }
 
+    /// Stops retrying a server the user has let go of.
+    ///
+    /// Distinct from [`Self::succeeded`] only in why: a detached server must
+    /// not keep being dialled, or it would reappear in a sidebar that was
+    /// deliberately tidied.
+    pub(crate) fn forget(&mut self, handle: &str) {
+        self.entries.remove(handle);
+    }
+
     #[cfg(test)]
     pub(crate) fn is_waiting(&self, handle: &str) -> bool {
         self.entries.contains_key(handle)

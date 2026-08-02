@@ -87,6 +87,20 @@ impl FederatedClient {
         Ok(())
     }
 
+    /// Admits a server whether or not this client has met it before.
+    ///
+    /// The retry path cannot tell the two apart: a connection added from the
+    /// sidebar is new here but already known to the chrome that scheduled the
+    /// retry. [`Self::add_server`] refuses a handle it has, and
+    /// [`Self::readmit_server`] refuses one it does not, so calling either
+    /// alone leaves one of the two cases retrying forever.
+    pub fn admit_server(&mut self, handle: &str) -> Result<(), HandleError> {
+        if self.readmit_server(handle) {
+            return Ok(());
+        }
+        self.add_server(handle.to_owned())
+    }
+
     /// Takes a server back after it has been away.
     ///
     /// The inbox is replaced rather than reused. It holds the baseline a delta
@@ -239,6 +253,35 @@ fn is_global(message: &ServerMessage) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// The bug this exists to stop: a connection added from the sidebar is new
+    /// to the wire client but already known to the chrome that schedules the
+    /// retry, so the retry path reached for `readmit_server`, which refuses a
+    /// handle it has never seen. The server started, drew nothing, and was
+    /// retried forever.
+    #[test]
+    fn a_server_can_be_admitted_whether_or_not_it_has_been_seen() {
+        let mut client = FederatedClient::new(ClipboardPolicy::FocusedServerOnly, 8);
+
+        assert!(
+            !client.readmit_server("fresh"),
+            "readmit alone cannot take a handle it has never met"
+        );
+        client.admit_server("fresh").expect("so admit adds it");
+        assert_eq!(client.federation().servers().len(), 1);
+
+        client.lose_server("fresh", Some("gone".into()));
+        client.admit_server("fresh").expect("and revives it later");
+        assert!(
+            client.federation().servers()[0].health.is_connected(),
+            "the same call has to serve both cases"
+        );
+        assert_eq!(
+            client.federation().servers().len(),
+            1,
+            "reviving must not add a second copy"
+        );
+    }
 
     /// A restart must be recoverable. Losing a server keeps it in the model so
     /// its rows stay visible; taking it back has to be possible from there, or

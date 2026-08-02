@@ -197,6 +197,16 @@ impl FederatedModel {
         Ok(())
     }
 
+    /// Removes a server, for a client that has stopped showing it.
+    ///
+    /// Nothing is sent anywhere: no server was ever told it was in someone's
+    /// sidebar, so none needs telling that it no longer is.
+    pub fn remove_server(&mut self, handle: &str) -> bool {
+        let before = self.servers.len();
+        self.servers.retain(|server| server.handle != handle);
+        self.servers.len() != before
+    }
+
     pub fn servers(&self) -> &[FederatedServer] {
         &self.servers
     }

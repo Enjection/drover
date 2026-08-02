@@ -738,6 +738,107 @@ pub(crate) fn handle_resize_key(state: &mut AppState, raw_key: TerminalKey) {
     }
 }
 
+impl crate::app::App {
+    /// Enter ends the session, escape backs out. The same two keys as every
+    /// other confirm here, so the muscle memory carries over.
+    pub(crate) fn handle_confirm_close_connection_key(&mut self, key: crossterm::event::KeyEvent) {
+        match modal_action_from_key(&key, CONFIRM_CLOSE_ACTIONS) {
+            Some(ModalAction::Confirm) => confirm_close_connection_accept(&mut self.state),
+            Some(ModalAction::Cancel) => confirm_close_connection_cancel(&mut self.state),
+            _ => {}
+        }
+    }
+}
+
+impl crate::app::App {
+    /// Text entry for a destination, with the same keys as the other prompts.
+    ///
+    /// Enter hands the typed target to the chrome rather than resolving it
+    /// here: resolving may start an SSH forward, which is emphatically not
+    /// something shared state should be doing.
+    pub(crate) fn handle_new_connection_key(&mut self, key: crossterm::event::KeyEvent) {
+        use crossterm::event::KeyCode;
+        let Some(prompt) = self.state.connection_prompt.as_mut() else {
+            leave_modal(&mut self.state);
+            return;
+        };
+        if prompt.connecting && !matches!(key.code, KeyCode::Esc) {
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => close_new_connection_prompt(&mut self.state),
+            KeyCode::Enter => {
+                let target = prompt.target.trim().to_string();
+                if target.is_empty() {
+                    prompt.error = Some("type a session name, a socket path, or ssh://host".into());
+                    return;
+                }
+                prompt.error = None;
+                prompt.connecting = true;
+                self.state.request_connection_add = Some(target);
+            }
+            KeyCode::Backspace => {
+                prompt.target.pop();
+                prompt.error = None;
+            }
+            KeyCode::Char(c) => {
+                prompt.target.push(c);
+                prompt.error = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn open_new_connection_prompt(state: &mut AppState) {
+    state.connection_prompt = Some(crate::app::state::ConnectionPromptState::default());
+    state.mode = Mode::NewConnection;
+}
+
+pub(crate) fn close_new_connection_prompt(state: &mut AppState) {
+    state.connection_prompt = None;
+    leave_modal(state);
+}
+
+pub(crate) fn confirm_close_connection_accept(state: &mut AppState) {
+    if let Some(confirm) = state.connection_close_confirm.take() {
+        state.request_connection_action =
+            Some((confirm.key, crate::app::state::ConnectionAction::Close));
+    }
+    leave_modal(state);
+}
+
+pub(crate) fn confirm_close_connection_cancel(state: &mut AppState) {
+    state.connection_close_confirm = None;
+    leave_modal(state);
+}
+
+/// Opens the confirm for ending a connection's session, counting what it costs.
+pub(crate) fn open_confirm_close_connection(state: &mut AppState, key: &str) {
+    let spaces = state
+        .workspaces
+        .iter()
+        .filter(|ws| ws.group_key.as_deref() == Some(key))
+        .count();
+    let working_agents = state
+        .workspaces
+        .iter()
+        .filter(|ws| ws.group_key.as_deref() == Some(key))
+        .filter(|ws| {
+            matches!(
+                ws.aggregate_state(&state.terminals).0,
+                crate::detect::AgentState::Working
+            )
+        })
+        .count();
+    state.connection_close_confirm = Some(crate::app::state::ConnectionCloseConfirm {
+        key: key.to_string(),
+        spaces,
+        working_agents,
+    });
+    state.mode = Mode::ConfirmCloseConnection;
+}
+
 pub(super) fn open_confirm_close(state: &mut AppState) {
     state.mode = Mode::ConfirmClose;
 }
@@ -855,6 +956,19 @@ pub(super) fn apply_context_menu_action(
 ) {
     let item = menu.items().get(idx).copied();
     match (menu.kind, item) {
+        (ContextMenuKind::Connection { key }, Some("New space")) => {
+            state.request_connection_action =
+                Some((key, crate::app::state::ConnectionAction::NewSpace));
+            leave_modal(state);
+        }
+        (ContextMenuKind::Connection { key }, Some("Detach")) => {
+            state.request_connection_action =
+                Some((key, crate::app::state::ConnectionAction::Detach));
+            leave_modal(state);
+        }
+        (ContextMenuKind::Connection { key }, Some("Close session...")) => {
+            open_confirm_close_connection(state, &key);
+        }
         (ContextMenuKind::GitWorkspace { ws_idx, .. }, Some("New worktree")) => {
             state.request_new_linked_worktree = Some(ws_idx);
             leave_modal(state);
@@ -1311,6 +1425,21 @@ impl App {
     pub(crate) fn apply_context_menu_action_via_api(&mut self, menu: ContextMenuState, idx: usize) {
         let item = menu.items().get(idx).copied();
         match (menu.kind, item) {
+            (ContextMenuKind::Connection { key }, Some("New space")) => {
+                self.state.request_connection_action =
+                    Some((key, crate::app::state::ConnectionAction::NewSpace));
+                leave_modal(&mut self.state);
+            }
+            (ContextMenuKind::Connection { key }, Some("Detach")) => {
+                self.state.request_connection_action =
+                    Some((key, crate::app::state::ConnectionAction::Detach));
+                leave_modal(&mut self.state);
+            }
+            // Ending a remote session is the one action here that cannot be
+            // undone, so it is the one that asks first.
+            (ContextMenuKind::Connection { key }, Some("Close session...")) => {
+                open_confirm_close_connection(&mut self.state, &key);
+            }
             (ContextMenuKind::GitWorkspace { ws_idx, .. }, Some("New worktree")) => {
                 self.state.request_new_linked_worktree = Some(ws_idx);
                 leave_modal(&mut self.state);

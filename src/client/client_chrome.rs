@@ -70,6 +70,8 @@ pub struct ClientChrome {
     render_state: crate::app::AppState,
     input_app: Option<Box<crate::app::App>>,
     api_route: Option<super::api_transport::ClientApiRoute>,
+    /// Lets a connection added after startup be reachable by API calls.
+    api_peers: Option<super::api_transport::ClientApiPeers>,
     focused_handle: String,
     server_diagnostics: super::per_server::ServerScoped<String>,
     terminal: (u16, u16),
@@ -159,6 +161,7 @@ impl ClientChrome {
             render_state,
             input_app: None,
             api_route: None,
+            api_peers: None,
             focused_handle,
             server_diagnostics: crate::client::per_server::ServerScoped::default(),
             terminal,
@@ -188,7 +191,7 @@ impl ClientChrome {
         let mut chrome = Self::connect(peers, state, terminal)?;
         input_app.state =
             std::mem::replace(&mut chrome.render_state, crate::app::AppState::projected());
-        let (transport, route) = super::api_transport::ClientApiTransport::new(
+        let (transport, route, api_peers) = super::api_transport::ClientApiTransport::new(
             peers
                 .iter()
                 .map(|peer| (peer.handle.clone(), peer.api_socket.clone())),
@@ -196,6 +199,7 @@ impl ClientChrome {
         input_app.install_api_request_transport(Box::new(transport));
         chrome.input_app = Some(input_app);
         chrome.api_route = Some(route);
+        chrome.api_peers = Some(api_peers);
         Ok(chrome)
     }
 
@@ -375,6 +379,157 @@ impl ClientChrome {
         let reloading = state.request_client_config_reload;
         state.request_client_config_reload = false;
         reloading
+    }
+
+    /// A destination the user typed, waiting to be resolved.
+    ///
+    /// Resolution can start an SSH forward, which belongs in the client loop
+    /// next to the rest of the peer plumbing, not in shared state.
+    pub(crate) fn take_connection_add_request(&mut self) -> Option<String> {
+        self.state_mut().request_connection_add.take()
+    }
+
+    /// Adds a resolved connection to the sidebar.
+    ///
+    /// It arrives marked lost with a retry already scheduled, so the existing
+    /// reconnect path brings both its API feed and its wire up together. A new
+    /// connection and one that came back are the same problem, and solving it
+    /// twice is how the two would drift.
+    pub(crate) fn attach_peer(&mut self, spec: &PeerSpec) -> Result<(), String> {
+        if self.peers.iter().any(|peer| peer.handle == spec.handle) {
+            return Err(format!("{} is already in the sidebar", spec.handle));
+        }
+        self.federation
+            .add_server_from(spec.handle.clone(), spec.origin.clone())
+            .map_err(|err| format!("unusable handle {:?}: {err:?}", spec.handle))?;
+        if let Some(server) = self.federation.server_mut(&spec.handle) {
+            server.health = ServerHealth::Lost {
+                reason: Some("connecting".to_owned()),
+            };
+        }
+        self.peers.push(Peer {
+            handle: spec.handle.clone(),
+            api_socket: spec.api_socket.clone(),
+            client_socket: crate::server::socket_paths::derive_client_socket_from_api_socket(
+                &spec.api_socket,
+            ),
+            source: None,
+        });
+        if let Some(api_peers) = self.api_peers.as_ref() {
+            api_peers.insert(spec.handle.clone(), spec.api_socket.clone());
+        }
+        self.reconnect.lost(&spec.handle, std::time::Instant::now());
+        self.rebuild_projection();
+        Ok(())
+    }
+
+    /// Reports a destination that could not be resolved, leaving the prompt up.
+    pub(crate) fn fail_connection_prompt(&mut self, error: String) {
+        if let Some(prompt) = self.state_mut().connection_prompt.as_mut() {
+            prompt.connecting = false;
+            prompt.error = Some(error);
+        }
+    }
+
+    /// Closes the prompt once its connection is in the sidebar.
+    pub(crate) fn finish_connection_prompt(&mut self) {
+        let state = self.state_mut();
+        state.connection_prompt = None;
+        state.mode = if state.active.is_some() {
+            crate::app::state::Mode::Terminal
+        } else {
+            crate::app::state::Mode::Navigate
+        };
+    }
+
+    /// Performs whatever the sidebar's connection menu asked for, if anything.
+    ///
+    /// Returns `true` when the sidebar changed, so the caller can repaint.
+    ///
+    /// The three actions differ in how far they reach. `NewSpace` asks that
+    /// server to make one. `Detach` is purely local: the connection leaves this
+    /// sidebar and the session on the other end carries on, which is why it
+    /// asks nothing first. `Close` is the only one that ends work, and the
+    /// confirm dialog has already run by the time it arrives here.
+    pub(crate) fn take_connection_request(&mut self) -> bool {
+        let Some((key, action)) = self.state_mut().request_connection_action.take() else {
+            return false;
+        };
+        match action {
+            crate::app::state::ConnectionAction::NewSpace => {
+                self.request_workspace_on(&key);
+                false
+            }
+            crate::app::state::ConnectionAction::Detach => self.drop_peer(&key),
+            crate::app::state::ConnectionAction::Close => {
+                self.request_server_stop(&key);
+                self.drop_peer(&key)
+            }
+        }
+    }
+
+    /// Asks one server for a new space, rather than whichever has focus.
+    ///
+    /// Being able to say *which* machine is the whole point of the control: a
+    /// flat list could only ever create on the focused one.
+    fn request_workspace_on(&mut self, handle: &str) {
+        let Some(app) = self.input_app.as_mut() else {
+            return;
+        };
+        let response = app.dispatch_api_request_to(
+            handle,
+            "chrome.connection.workspace-create",
+            crate::api::schema::Method::WorkspaceCreate(
+                crate::api::schema::WorkspaceCreateParams {
+                    cwd: None,
+                    focus: true,
+                    label: None,
+                    env: std::collections::HashMap::new(),
+                },
+            ),
+        );
+        tracing::debug!(%handle, %response, "asked a federated server for a new space");
+    }
+
+    /// Ends the session on one server.
+    fn request_server_stop(&mut self, handle: &str) {
+        let Some(app) = self.input_app.as_mut() else {
+            return;
+        };
+        let response = app.dispatch_api_request_to(
+            handle,
+            "chrome.connection.server-stop",
+            crate::api::schema::Method::ServerStop(crate::api::schema::EmptyParams::default()),
+        );
+        tracing::info!(%handle, %response, "ended the session on a federated server");
+    }
+
+    /// Removes a connection from this sidebar.
+    ///
+    /// The last one is kept: a client with no servers has nothing to draw and
+    /// no way back, so detaching from everything would be a way to lock
+    /// yourself out rather than a way to tidy up.
+    fn drop_peer(&mut self, handle: &str) -> bool {
+        if self.peers.len() <= 1 {
+            tracing::warn!(%handle, "refusing to detach the only remaining server");
+            return false;
+        }
+        let Some(index) = self.peers.iter().position(|peer| peer.handle == handle) else {
+            return false;
+        };
+        self.peers.remove(index);
+        self.federation.remove_server(handle);
+        if let Some(api_peers) = self.api_peers.as_ref() {
+            api_peers.remove(handle);
+        }
+        self.reconnect.forget(handle);
+        if self.focused_handle == handle {
+            if let Some(first) = self.peers.first() {
+                self.focused_handle = first.handle.clone();
+            }
+        }
+        self.rebuild_projection();
+        true
     }
 
     pub(crate) fn apply_client_input(&mut self, events: Vec<crate::raw_input::RawInputEvent>) {
@@ -757,6 +912,7 @@ mod tests {
             render_state,
             input_app: None,
             api_route: None,
+            api_peers: None,
             focused_handle: String::new(),
             server_diagnostics: crate::client::per_server::ServerScoped::default(),
             terminal,
@@ -949,6 +1105,7 @@ mod tests {
             sidebar_rect,
             workspace_card_areas,
             workspace_group_header_areas,
+            workspace_group_footer_areas,
             tab_bar_rect,
             tab_hit_areas,
             tab_scroll_left_hit_area,
@@ -971,6 +1128,10 @@ mod tests {
         // This fixture has one server, so it draws no headers by design; the
         // probe falls back to the sidebar and still proves the field is routed.
         let workspace_group_header = workspace_group_header_areas
+            .first()
+            .map(|area| rect_point(area.rect))
+            .unwrap_or_else(|| rect_point(*sidebar_rect));
+        let workspace_group_footer = workspace_group_footer_areas
             .first()
             .map(|area| rect_point(area.rect))
             .unwrap_or_else(|| rect_point(*sidebar_rect));
@@ -1000,6 +1161,11 @@ mod tests {
             (
                 "workspace_group_header_areas",
                 workspace_group_header,
+                false,
+            ),
+            (
+                "workspace_group_footer_areas",
+                workspace_group_footer,
                 false,
             ),
             ("tab_bar_rect", rect_point(*tab_bar_rect), false),
@@ -1650,6 +1816,128 @@ mod tests {
             "home",
             "focus must come back to the local server"
         );
+    }
+
+    fn two_peer_chrome() -> ClientChrome {
+        ClientChrome::connect(
+            &[
+                PeerSpec {
+                    handle: "local".into(),
+                    api_socket: "/nonexistent/a.sock".into(),
+                    origin: ServerOrigin::local(None),
+                },
+                PeerSpec {
+                    handle: "box3".into(),
+                    api_socket: "/nonexistent/b.sock".into(),
+                    origin: ServerOrigin::local(None),
+                },
+            ],
+            crate::app::AppState::projected(),
+            (100, 30),
+        )
+        .expect("unreachable peers are not an error")
+    }
+
+    #[test]
+    fn detaching_a_connection_takes_it_out_of_the_sidebar() {
+        let mut chrome = two_peer_chrome();
+        chrome.state_mut().request_connection_action = Some((
+            "box3".to_string(),
+            crate::app::state::ConnectionAction::Detach,
+        ));
+
+        assert!(chrome.take_connection_request());
+
+        let handles: Vec<&str> = chrome
+            .federation
+            .servers()
+            .iter()
+            .map(|server| server.handle.as_str())
+            .collect();
+        assert_eq!(handles, vec!["local"]);
+        assert!(
+            !chrome.reconnect.is_waiting("box3"),
+            "a detached server must not keep being dialled back"
+        );
+    }
+
+    /// A client with no servers has nothing to draw and no route back, so the
+    /// last one cannot be let go of.
+    #[test]
+    fn detaching_the_only_remaining_connection_is_refused() {
+        let mut chrome = ClientChrome::connect(
+            &[PeerSpec {
+                handle: "local".into(),
+                api_socket: "/nonexistent/a.sock".into(),
+                origin: ServerOrigin::local(None),
+            }],
+            crate::app::AppState::projected(),
+            (100, 30),
+        )
+        .expect("unreachable peers are not an error");
+        chrome.state_mut().request_connection_action = Some((
+            "local".to_string(),
+            crate::app::state::ConnectionAction::Detach,
+        ));
+
+        assert!(!chrome.take_connection_request());
+        assert_eq!(chrome.federation.servers().len(), 1);
+    }
+
+    /// Detaching the focused server has to move focus, or the chrome would
+    /// keep pointing at a handle that is no longer in its own list.
+    #[test]
+    fn detaching_the_focused_connection_moves_focus_to_one_that_remains() {
+        let mut chrome = two_peer_chrome();
+        chrome.focused_handle = "box3".to_string();
+        chrome.state_mut().request_connection_action = Some((
+            "box3".to_string(),
+            crate::app::state::ConnectionAction::Detach,
+        ));
+
+        assert!(chrome.take_connection_request());
+        assert_eq!(chrome.focused_handle, "local");
+    }
+
+    /// A new connection arrives marked lost with a retry pending, so the same
+    /// path that recovers a server brings this one up — both its API feed and
+    /// its wire, together.
+    #[test]
+    fn an_attached_connection_waits_for_the_ordinary_reconnect_path() {
+        let mut chrome = two_peer_chrome();
+        let spec = PeerSpec {
+            handle: "hetzner".into(),
+            api_socket: "/nonexistent/c.sock".into(),
+            origin: ServerOrigin::local(None),
+        };
+
+        chrome.attach_peer(&spec).expect("a fresh handle is added");
+
+        let handles: Vec<&str> = chrome
+            .federation
+            .servers()
+            .iter()
+            .map(|server| server.handle.as_str())
+            .collect();
+        assert_eq!(handles, vec!["local", "box3", "hetzner"]);
+        assert!(chrome.reconnect.is_waiting("hetzner"));
+        assert!(
+            !chrome.federation.servers()[2].health.is_connected(),
+            "it is not connected until the retry succeeds"
+        );
+    }
+
+    #[test]
+    fn attaching_a_handle_already_in_the_sidebar_is_refused() {
+        let mut chrome = two_peer_chrome();
+        let spec = PeerSpec {
+            handle: "box3".into(),
+            api_socket: "/nonexistent/other.sock".into(),
+            origin: ServerOrigin::local(None),
+        };
+
+        assert!(chrome.attach_peer(&spec).is_err());
+        assert_eq!(chrome.federation.servers().len(), 2);
     }
 
     #[test]

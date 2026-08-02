@@ -579,6 +579,44 @@ impl AppState {
                         return None;
                     }
 
+                    // The footer's two controls are small and exact, unlike the
+                    // header rule: `[+]` makes a space on that machine and `[*]`
+                    // opens the connection menu, and confusing them would either
+                    // create something unwanted or hide the menu.
+                    let footer_hit =
+                        self.view
+                            .workspace_group_footer_areas
+                            .iter()
+                            .find_map(|footer| {
+                                if rect_contains(footer.new_space_rect, mouse.column, mouse.row) {
+                                    Some((footer.key.clone(), true))
+                                } else if rect_contains(footer.menu_rect, mouse.column, mouse.row) {
+                                    Some((footer.key.clone(), false))
+                                } else {
+                                    None
+                                }
+                            });
+                    if let Some((key, new_space)) = footer_hit {
+                        if new_space {
+                            self.request_connection_action =
+                                Some((key, crate::app::state::ConnectionAction::NewSpace));
+                        } else {
+                            self.open_connection_menu(key, mouse.column, mouse.row);
+                        }
+                        return None;
+                    }
+
+                    // A click anywhere else on a footer row is not a space, and
+                    // must not fall through to the empty-space handler below.
+                    if self
+                        .view
+                        .workspace_group_footer_areas
+                        .iter()
+                        .any(|footer| rect_contains(footer.rect, mouse.column, mouse.row))
+                    {
+                        return None;
+                    }
+
                     let cards = if self.view.workspace_card_areas.is_empty() {
                         crate::ui::compute_workspace_card_areas(self, self.view.sidebar_rect)
                     } else {
@@ -1920,6 +1958,22 @@ pub(super) fn wheel_routing(input_state: crate::pane::InputState) -> WheelRoutin
         WheelRouting::AlternateScroll
     } else {
         WheelRouting::HostScroll
+    }
+}
+
+impl AppState {
+    /// Raises the connection menu for one group.
+    ///
+    /// Left-click rather than right: the `[*]` glyph is the affordance, and a
+    /// control you have to right-click is a control most people never find.
+    fn open_connection_menu(&mut self, key: String, x: u16, y: u16) {
+        self.context_menu = Some(ContextMenuState {
+            kind: ContextMenuKind::Connection { key },
+            x,
+            y,
+            list: MenuListState::new(0),
+        });
+        self.mode = Mode::ContextMenu;
     }
 }
 

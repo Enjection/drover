@@ -728,6 +728,10 @@ impl App {
             // Not restored from the snapshot: folds span servers, so no single
             // server's session can own them.
             collapsed_group_keys: std::collections::HashSet::new(),
+            request_connection_action: None,
+            request_connection_add: None,
+            connection_prompt: None,
+            connection_close_confirm: None,
             request_complete_onboarding: false,
             name_input: String::new(),
             name_input_replace_on_type: false,
@@ -755,6 +759,7 @@ impl App {
                 sidebar_rect: Rect::default(),
                 workspace_card_areas: Vec::new(),
                 workspace_group_header_areas: Vec::new(),
+                workspace_group_footer_areas: Vec::new(),
                 tab_bar_rect: Rect::default(),
                 tab_hit_areas: Vec::new(),
                 tab_scroll_left_hit_area: Rect::default(),
@@ -1952,6 +1957,12 @@ impl App {
             }
             Mode::ConfirmClose => {
                 self.handle_confirm_close_key_via_api(key_event);
+            }
+            Mode::ConfirmCloseConnection => {
+                self.handle_confirm_close_connection_key(key_event);
+            }
+            Mode::NewConnection => {
+                self.handle_new_connection_key(key_event);
             }
             Mode::ContextMenu => {
                 self.handle_context_menu_key_via_api(key_event);

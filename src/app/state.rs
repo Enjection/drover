@@ -621,6 +621,52 @@ pub struct WorkspaceCardArea {
     pub indented: bool,
 }
 
+/// The "connect to another machine" prompt.
+///
+/// Client-only: the target is resolved here, and no server is told it was
+/// named. Errors stay in the dialog rather than closing it, because a mistyped
+/// destination is the common case and retyping the whole thing is a poor
+/// answer to a typo.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConnectionPromptState {
+    pub target: String,
+    pub error: Option<String>,
+    pub connecting: bool,
+}
+
+/// What to do with one federated connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionAction {
+    /// Make a space on that server, rather than on whichever has focus.
+    NewSpace,
+    /// Stop showing it here. The remote session keeps running.
+    Detach,
+    /// End the remote session too.
+    Close,
+}
+
+/// What ending a session would cost, so the confirm can say it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionCloseConfirm {
+    pub key: String,
+    pub spaces: usize,
+    /// Agents mid-task. Naming the number is the whole point of asking: a
+    /// server with four working agents deserves a different pause than an idle
+    /// one.
+    pub working_agents: usize,
+}
+
+/// Where a group's controls were drawn, so a click can find its connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceGroupFooterArea {
+    pub key: String,
+    pub rect: Rect,
+    /// `[+]` — make a space on that server, not on whichever one has focus.
+    pub new_space_rect: Rect,
+    /// `[*]` — the connection menu.
+    pub menu_rect: Rect,
+}
+
 /// Where a group header was drawn, so a click on it can find its group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceGroupHeaderArea {
@@ -789,6 +835,7 @@ pub struct ViewState {
     pub sidebar_rect: Rect,
     pub workspace_card_areas: Vec<WorkspaceCardArea>,
     pub workspace_group_header_areas: Vec<WorkspaceGroupHeaderArea>,
+    pub workspace_group_footer_areas: Vec<WorkspaceGroupFooterArea>,
     pub tab_bar_rect: Rect,
     pub tab_hit_areas: Vec<Rect>,
     pub tab_scroll_left_hit_area: Rect,
@@ -953,6 +1000,8 @@ pub enum Mode {
     ConfirmRemoveWorktree,
     Resize,
     ConfirmClose,
+    ConfirmCloseConnection,
+    NewConnection,
     ContextMenu,
     Settings,
     GlobalMenu,
@@ -980,6 +1029,7 @@ impl Mode {
                 | Mode::Copy
                 | Mode::Resize
                 | Mode::ConfirmClose
+                | Mode::ConfirmCloseConnection
                 | Mode::ConfirmRemoveWorktree
                 | Mode::ContextMenu
                 | Mode::GlobalMenu
@@ -1350,6 +1400,13 @@ pub enum ContextMenuKind {
     Workspace {
         ws_idx: usize,
     },
+    /// One federated connection, opened from its group footer.
+    ///
+    /// Client-only by construction: a server never groups its spaces, so it can
+    /// never raise this menu about itself.
+    Connection {
+        key: String,
+    },
     GitWorkspace {
         ws_idx: usize,
         is_linked_worktree: bool,
@@ -1379,7 +1436,8 @@ pub struct ContextMenuState {
 
 impl ContextMenuState {
     pub fn items(&self) -> &'static [&'static str] {
-        match self.kind {
+        match &self.kind {
+            ContextMenuKind::Connection { .. } => &["New space", "Detach", "Close session..."],
             ContextMenuKind::Workspace { .. } => &["Rename", "Colour...", "Close"],
             ContextMenuKind::GitWorkspace {
                 is_linked_worktree: false,
@@ -1619,6 +1677,19 @@ pub struct AppState {
     pub worktree_remove: Option<WorktreeRemoveState>,
     pub worktree_directory: std::path::PathBuf,
     pub collapsed_space_keys: std::collections::HashSet<String>,
+    /// What the client should do with one federated connection, and to which.
+    ///
+    /// A request rather than an action: detaching or ending a session is the
+    /// client's business, not the shared state's, so the state only records
+    /// that it was asked and the chrome does it.
+    pub request_connection_action: Option<(String, ConnectionAction)>,
+    /// A destination the user typed, waiting for the chrome to resolve it.
+    pub request_connection_add: Option<String>,
+    /// The open "connect to another machine" prompt, if any.
+    pub connection_prompt: Option<ConnectionPromptState>,
+    /// The connection whose session the user is being asked about before it is
+    /// ended, and how much work that would end.
+    pub connection_close_confirm: Option<ConnectionCloseConfirm>,
     /// Group headers the user has folded away, by [`Workspace::group_key`].
     ///
     /// Client-owned and deliberately absent from the session snapshot: folds
@@ -2010,6 +2081,10 @@ impl AppState {
             worktree_directory: std::path::PathBuf::from("/tmp/herdr-worktrees"),
             collapsed_space_keys: std::collections::HashSet::new(),
             collapsed_group_keys: std::collections::HashSet::new(),
+            request_connection_action: None,
+            request_connection_add: None,
+            connection_prompt: None,
+            connection_close_confirm: None,
             request_complete_onboarding: false,
             name_input: String::new(),
             name_input_replace_on_type: false,
@@ -2028,6 +2103,7 @@ impl AppState {
                 sidebar_rect: Rect::default(),
                 workspace_card_areas: Vec::new(),
                 workspace_group_header_areas: Vec::new(),
+                workspace_group_footer_areas: Vec::new(),
                 tab_bar_rect: Rect::default(),
                 tab_hit_areas: Vec::new(),
                 tab_scroll_left_hit_area: Rect::default(),
@@ -2483,13 +2559,16 @@ impl AppState {
             assert_tab_index(press.ws_idx, press.tab_idx, "tab press");
         }
         if let Some(menu) = &self.context_menu {
-            match menu.kind {
+            match &menu.kind {
+                // A connection menu names a server, not an index, so there is
+                // no workspace here to keep in range.
+                ContextMenuKind::Connection { .. } => {}
                 ContextMenuKind::Workspace { ws_idx }
                 | ContextMenuKind::GitWorkspace { ws_idx, .. } => {
-                    assert_workspace_index(ws_idx, "context menu workspace")
+                    assert_workspace_index(*ws_idx, "context menu workspace")
                 }
                 ContextMenuKind::Tab { ws_idx, tab_idx } => {
-                    assert_tab_index(ws_idx, tab_idx, "context menu tab")
+                    assert_tab_index(*ws_idx, *tab_idx, "context menu tab")
                 }
                 ContextMenuKind::Pane {
                     ws_idx,
@@ -2498,18 +2577,18 @@ impl AppState {
                     source_pane_id,
                     ..
                 } => {
-                    assert_tab_index(ws_idx, tab_idx, "context menu pane tab");
+                    assert_tab_index(*ws_idx, *tab_idx, "context menu pane tab");
                     assert!(
-                        self.workspaces[ws_idx].tabs[tab_idx]
+                        self.workspaces[*ws_idx].tabs[*tab_idx]
                             .panes
-                            .contains_key(&pane_id),
+                            .contains_key(pane_id),
                         "context menu pane references pane {:?} outside workspace {} tab {}",
                         pane_id,
                         ws_idx,
                         tab_idx
                     );
                     if let Some(source_pane_id) = source_pane_id {
-                        assert_live_pane(source_pane_id, "context menu source pane");
+                        assert_live_pane(*source_pane_id, "context menu source pane");
                     }
                 }
             }

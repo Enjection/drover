@@ -29,8 +29,10 @@ pub(crate) use self::dialogs::{
     color_picker_button_rects, color_picker_inner_rect, color_picker_swatch_rect,
 };
 use self::dialogs::{
-    render_color_picker_overlay, render_confirm_close_overlay, render_new_linked_worktree_overlay,
-    render_open_existing_worktree_overlay, render_remove_worktree_overlay, render_rename_overlay,
+    render_color_picker_overlay, render_confirm_close_connection_overlay,
+    render_confirm_close_overlay, render_new_connection_overlay,
+    render_new_linked_worktree_overlay, render_open_existing_worktree_overlay,
+    render_remove_worktree_overlay, render_rename_overlay,
 };
 use self::keybind_help::render_keybind_help_overlay;
 use self::menus::{
@@ -85,10 +87,10 @@ pub(crate) use self::{
         agent_panel_toggle_rect, all_agent_panel_entries, collapsed_sidebar_sections,
         collapsed_sidebar_toggle_rect, compute_workspace_card_areas, compute_workspace_list_areas,
         expanded_sidebar_sections, expanded_sidebar_toggle_rect, normalized_workspace_scroll,
-        sidebar_section_divider_rect, workspace_drop_indicator_row, workspace_list_entries,
-        workspace_list_entries_expanded, workspace_list_rect, workspace_list_scroll_metrics,
-        workspace_list_scrollbar_rect, workspace_parent_group_state, AgentPanelEntry,
-        WorkspaceListEntry,
+        sidebar_section_divider_rect, workspace_drop_indicator_row, workspace_groups_are_shown,
+        workspace_list_entries, workspace_list_entries_expanded, workspace_list_rect,
+        workspace_list_scroll_metrics, workspace_list_scrollbar_rect, workspace_parent_group_state,
+        AgentPanelEntry, WorkspaceListEntry,
     },
 };
 pub(crate) use self::{
@@ -321,11 +323,12 @@ fn compute_view_internal(
         app.agent_panel_scroll = 0;
     }
 
-    let (workspace_card_areas, workspace_group_header_areas) = if app.sidebar_collapsed {
-        (Vec::new(), Vec::new())
-    } else {
-        compute_workspace_list_areas(app, sidebar_area)
-    };
+    let (workspace_card_areas, workspace_group_header_areas, workspace_group_footer_areas) =
+        if app.sidebar_collapsed {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            compute_workspace_list_areas(app, sidebar_area)
+        };
 
     let tab_bar_view = app
         .active
@@ -375,6 +378,7 @@ fn compute_view_internal(
         sidebar_rect: sidebar_area,
         workspace_card_areas,
         workspace_group_header_areas,
+        workspace_group_footer_areas,
         tab_bar_rect,
         tab_hit_areas: tab_bar_view.tab_hit_areas,
         tab_scroll_left_hit_area: tab_bar_view.scroll_left_hit_area,
@@ -440,6 +444,7 @@ fn compute_mobile_view(
         sidebar_rect: Rect::default(),
         workspace_card_areas: Vec::new(),
         workspace_group_header_areas: Vec::new(),
+        workspace_group_footer_areas: Vec::new(),
         tab_bar_rect: Rect::default(),
         tab_hit_areas: Vec::new(),
         tab_scroll_left_hit_area: Rect::default(),
@@ -583,6 +588,10 @@ pub fn render_with_pane_backdrop(
         Mode::ConfirmClose => {
             render_confirm_close_overlay(app, terminal_runtimes, frame, terminal_area)
         }
+        Mode::ConfirmCloseConnection => {
+            render_confirm_close_connection_overlay(app, frame, terminal_area)
+        }
+        Mode::NewConnection => render_new_connection_overlay(app, frame, terminal_area),
         Mode::ContextMenu => {
             render_context_menu(app, frame);
         }

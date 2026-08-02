@@ -114,7 +114,7 @@ fn mobile_space_entries(app: &AppState) -> Vec<(usize, bool)> {
         .into_iter()
         .filter_map(|entry| match entry {
             WorkspaceListEntry::Workspace { ws_idx, indented } => Some((ws_idx, indented)),
-            WorkspaceListEntry::GroupHeader { .. } => None,
+            WorkspaceListEntry::GroupHeader { .. } | WorkspaceListEntry::GroupFooter { .. } => None,
         })
         .collect()
 }

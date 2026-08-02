@@ -45,10 +45,14 @@ pub fn ownership(mode: Mode) -> ModeOwnership {
         // these has a server counterpart at all. In particular, ColorPicker
         // deliberately has no API: projection carries its qualified
         // workspace/tab colours across authoritative server resnapshots.
+        // `ConfirmCloseConnection` joins them: it asks about the client's own
+        // list of servers, and the server it names is never told it was asked.
         Mode::Onboarding
         | Mode::ColorPicker
         | Mode::ReleaseNotes
         | Mode::ProductAnnouncement
+        | Mode::ConfirmCloseConnection
+        | Mode::NewConnection
         | Mode::KeybindHelp => ModeOwnership::ClientOnly,
 
         // Chrome navigation: entering needs nothing, but the actions dispatched
@@ -110,12 +114,14 @@ fn dense_index(mode: Mode) -> usize {
         Mode::GlobalMenu => 18,
         Mode::KeybindHelp => 19,
         Mode::Navigator => 20,
+        Mode::ConfirmCloseConnection => 21,
+        Mode::NewConnection => 22,
     }
 }
 
 /// Highest index `dense_index` assigns. Kept next to it so both move together.
 #[cfg(test)]
-const HIGHEST_MODE_INDEX: usize = 20;
+const HIGHEST_MODE_INDEX: usize = 22;
 
 /// Every mode, so tests can assert the classification covers them.
 #[cfg(test)]
@@ -141,6 +147,8 @@ pub const ALL_MODES: &[Mode] = &[
     Mode::GlobalMenu,
     Mode::KeybindHelp,
     Mode::Navigator,
+    Mode::ConfirmCloseConnection,
+    Mode::NewConnection,
 ];
 
 /// Whether *entering* this mode requires knowing which server is focused.

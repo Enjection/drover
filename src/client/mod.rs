@@ -497,6 +497,32 @@ fn queue_chrome_repaint(
     }
 }
 
+/// Resolves a destination the user typed and puts it in the sidebar.
+///
+/// Kept here rather than in the chrome because resolving is what starts an SSH
+/// forward or waits for a local server to bind, and none of that belongs
+/// anywhere near shared state.
+fn attach_requested_connection(chrome: &mut client_chrome::ClientChrome) {
+    let Some(target) = chrome.take_connection_add_request() else {
+        return;
+    };
+    let (handle, target) = split_peer_target(&target);
+    match resolve_peer_socket(&target) {
+        Ok((api_socket, origin)) => {
+            let spec = client_chrome::PeerSpec {
+                handle,
+                api_socket,
+                origin,
+            };
+            match chrome.attach_peer(&spec) {
+                Ok(()) => chrome.finish_connection_prompt(),
+                Err(reason) => chrome.fail_connection_prompt(reason),
+            }
+        }
+        Err(reason) => chrome.fail_connection_prompt(reason),
+    }
+}
+
 /// Tries the servers whose next reconnection attempt is due.
 ///
 /// Both connections have to come back for a server to be usable: the API feed
@@ -524,7 +550,7 @@ fn retry_lost_servers(state: &mut ClientState) {
                 let transport = crate::transport::LocalTransport::new(
                     crate::transport::Endpoint::path(client_socket),
                 );
-                match runner.reattach_with_geometry(
+                match runner.connect_with_geometry(
                     handle.clone(),
                     &transport,
                     cols,
@@ -2071,6 +2097,11 @@ async fn run_client_loop(
                                 });
                             }
                             let reload_config = chrome.take_config_reload_request();
+                            // Detaching or ending a session changes the
+                            // sidebar itself, so the repaint below has to
+                            // see it.
+                            chrome.take_connection_request();
+                            attach_requested_connection(chrome);
                             let focused = chrome.focused_handle().to_owned();
                             if let Some(runner) = state.federation.as_mut() {
                                 runner.client_mut().focus(&focused);
@@ -2148,6 +2179,11 @@ async fn run_client_loop(
                                 });
                             }
                             let reload_config = chrome.take_config_reload_request();
+                            // Detaching or ending a session changes the
+                            // sidebar itself, so the repaint below has to
+                            // see it.
+                            chrome.take_connection_request();
+                            attach_requested_connection(chrome);
                             let focused = chrome.focused_handle().to_owned();
                             if let Some(runner) = state.federation.as_mut() {
                                 runner.client_mut().focus(&focused);

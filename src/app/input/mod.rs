@@ -106,6 +106,8 @@ impl App {
                 Mode::ConfirmRemoveWorktree => self.handle_worktree_remove_key(key_event),
                 Mode::Resize => self.handle_resize_key_via_api(key),
                 Mode::ConfirmClose => self.handle_confirm_close_key_via_api(key_event),
+                Mode::ConfirmCloseConnection => self.handle_confirm_close_connection_key(key_event),
+                Mode::NewConnection => self.handle_new_connection_key(key_event),
                 Mode::ContextMenu => {
                     self.handle_context_menu_key_via_api(key_event);
                 }
@@ -333,7 +335,15 @@ impl App {
                 // Cleared so a third click starts a fresh pair rather than
                 // creating a second space.
                 self.last_sidebar_empty_click = None;
-                self.begin_tui_workspace_create("tui.mouse.workspace.create");
+                // Blank space below the groups belongs to no machine, so "new
+                // space" has nothing to create on. In a federated sidebar the
+                // useful thing to make here is another connection; each group's
+                // own `[+]` is how you make a space on a particular server.
+                if crate::ui::workspace_groups_are_shown(&self.state) {
+                    crate::app::input::modal::open_new_connection_prompt(&mut self.state);
+                } else {
+                    self.begin_tui_workspace_create("tui.mouse.workspace.create");
+                }
                 return;
             }
         }
