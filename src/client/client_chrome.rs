@@ -270,10 +270,32 @@ impl ClientChrome {
         state.drag.is_some() || state.workspace_press.is_some() || state.tab_press.is_some()
     }
 
+    /// Whether an overlay the client drew owns the pointer outright.
+    ///
+    /// Position alone cannot answer this either. A menu opened from the
+    /// viewport is *drawn over* the pane, so every cell of it is "inside the
+    /// pane" — and hovering it forwarded motion to the pane's server while the
+    /// menu sat there unresponsive. Hovering the same menu opened from the
+    /// sidebar worked, because that one happens to be drawn outside the pane
+    /// rect.
+    ///
+    /// The two modes bound to the focused pane are the only ones where the pane
+    /// owns the pointer; every other mode is chrome the client is displaying
+    /// over it. That is what [`super::mode_ownership::ownership`] already
+    /// classifies, so this asks it rather than keeping a second list that could
+    /// disagree.
+    #[cfg(unix)]
+    fn an_overlay_owns_the_pointer(&self) -> bool {
+        !matches!(
+            super::mode_ownership::ownership(self.state().mode),
+            super::mode_ownership::ModeOwnership::BoundToFocusedServer
+        )
+    }
+
     #[cfg(unix)]
     fn all_events_land_on_chrome(&self, events: &[crate::raw_input::RawInputEvent]) -> bool {
         let pane = self.pane_area();
-        let captured = self.holds_a_chrome_gesture();
+        let captured = self.holds_a_chrome_gesture() || self.an_overlay_owns_the_pointer();
         !events.is_empty()
             && events.iter().all(|event| match event {
                 crate::raw_input::RawInputEvent::Mouse(mouse) => {
@@ -935,6 +957,48 @@ mod tests {
     /// silently discarded, which is indistinguishable from the sidebar being
     /// dead.
     #[cfg(unix)]
+    /// A menu opened from the viewport is drawn *over* the pane, so every cell
+    /// of it is "inside the pane" by position. Routing on position alone
+    /// forwarded hover straight past the menu to the pane's server, and the
+    /// menu sat there unresponsive — while the same menu opened from the
+    /// sidebar worked, because that one lands outside the pane rect.
+    #[cfg(unix)]
+    #[test]
+    fn a_menu_drawn_over_the_pane_still_belongs_to_the_client() {
+        use super::super::input_routing::RoutedInput;
+
+        let mut chrome = chrome_with_state(interaction_state(), (120, 40));
+        chrome.compute_view();
+        let pane = chrome.pane_area();
+        // Well inside the pane, where a viewport-opened menu would be drawn.
+        let inside = format!(
+            "\x1b[<35;{};{}M",
+            pane.x + pane.width / 2,
+            pane.y + pane.height / 2
+        );
+
+        // Not `Forward` specifically: this fixture has no server bound, so
+        // Terminal mode refuses rather than forwards. The property under test
+        // is only that the client does not claim the event for itself.
+        chrome.state_mut().mode = crate::app::Mode::Terminal;
+        assert!(
+            !matches!(
+                chrome.route_host_input(inside.clone().into_bytes()),
+                RoutedInput::Client(_)
+            ),
+            "with no overlay open the pane owns its own cells"
+        );
+
+        chrome.state_mut().mode = crate::app::Mode::ContextMenu;
+        assert!(
+            matches!(
+                chrome.route_host_input(inside.into_bytes()),
+                RoutedInput::Client(_)
+            ),
+            "but an open menu owns the pointer wherever it happens to be drawn"
+        );
+    }
+
     #[test]
     fn chrome_mouse_reaches_the_client_even_while_a_pane_is_focused() {
         use super::super::input_routing::RoutedInput;
