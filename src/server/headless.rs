@@ -5768,6 +5768,63 @@ next_tab = ""
         shutdown_test_runtimes(&mut server);
     }
 
+    /// Typing must not cost a whole frame.
+    ///
+    /// Driven through the real input event rather than by poking the render
+    /// state, because input reaches that state down more than one path and it
+    /// only takes one of them to turn every keypress back into a redraw. That
+    /// is what a held backspace ran into: the pane stopped moving until the
+    /// key came up.
+    #[test]
+    fn typing_costs_a_delta_and_not_a_redraw() {
+        let mut server = test_headless_server();
+        server
+            .app
+            .state
+            .workspaces
+            .push(crate::workspace::Workspace::test_new("typing"));
+        server.app.state.active = Some(0);
+
+        let (writer, _control_rx, render_rx) = test_client_writer();
+        assert!(server.handle_server_event(ServerEvent::ClientConnected {
+            client_id: 1,
+            cols: 100,
+            rows: 30,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            render_encoding: RenderEncoding::SemanticDelta,
+            keybindings: None,
+            direct_attach_requested: false,
+            writer,
+        }));
+        server.foreground_client_id = Some(1);
+
+        server.render_and_stream();
+        let first = render_rx.try_recv().expect("a first frame");
+        assert!(
+            matches!(read_server_message(first), ServerMessage::Frame(_)),
+            "the baseline goes out whole"
+        );
+
+        for stroke in [b"a".to_vec(), b"\x7f".to_vec(), b"b".to_vec()] {
+            server.handle_server_event(ServerEvent::ClientInput {
+                client_id: 1,
+                data: stroke.clone(),
+            });
+            server.render_and_stream();
+            let Ok(bytes) = render_rx.try_recv() else {
+                continue;
+            };
+            let message = read_server_message(bytes);
+            assert!(
+                matches!(message, ServerMessage::FrameDelta(_)),
+                "a keypress must reach a delta client as a delta, got {message:?}"
+            );
+        }
+
+        shutdown_test_runtimes(&mut server);
+    }
+
     /// The last piece of client-drawn chrome: a client that reports geometry
     /// must receive pane content only, or it would draw its own sidebar on top
     /// of the server's.

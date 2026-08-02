@@ -1193,7 +1193,7 @@ fn do_handshake(
 // ---------------------------------------------------------------------------
 
 /// Internal events for the client event loop.
-enum ClientLoopEvent {
+pub(crate) enum ClientLoopEvent {
     /// Raw input bytes from stdin.
     #[cfg(unix)]
     StdinInput(Vec<u8>),
@@ -1208,6 +1208,13 @@ enum ClientLoopEvent {
     FederatedMessage(ServerMessage),
     /// Server reader thread exited (connection lost).
     ServerDisconnected,
+    /// A federated peer put something in the runner's queue.
+    ///
+    /// Carries nothing: the loop drains that queue at the end of every
+    /// iteration anyway, and this exists only to make sure there *is* a next
+    /// iteration. Without it a peer's frame waits for local input or the
+    /// timer, whichever comes first.
+    FederatedReady,
     /// Timer tick.
     Timer,
 }
@@ -1792,6 +1799,12 @@ async fn run_client_loop(
 
     // Channel for events from the stdin, resize, and server reader threads.
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<ClientLoopEvent>(256);
+    // Federated peers get their own reader threads, which queue into the
+    // runner rather than into this channel. They still have to be able to say
+    // so, or their frames wait for the next thing that wakes this loop.
+    if let Some(runner) = state.federation.as_mut() {
+        runner.wake_with(event_tx.clone());
+    }
 
     // Spawn the stdin reader thread.
     let will_query_host_terminal_theme =
@@ -2326,6 +2339,9 @@ async fn run_client_loop(
                     )));
                 }
             }
+            // Waking was the whole point; the pump at the end of this
+            // iteration is what reads the queue.
+            ClientLoopEvent::FederatedReady => {}
             ClientLoopEvent::Timer => {
                 let polled = state
                     .chrome

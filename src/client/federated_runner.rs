@@ -38,6 +38,37 @@ pub enum ConnectionEvent {
     },
 }
 
+/// Where a reader thread puts what it read, and how it says so.
+///
+/// Queueing alone is not enough. The client loop drains this queue at the end
+/// of an iteration, but it only *has* an iteration when something wakes it —
+/// local input, a resize, the attached server, or a 100ms timer. A federated
+/// server's frame is none of those, so without a nudge it sat in the queue
+/// until the next keystroke or the timer, whichever came first. Pressing a key
+/// and seeing the result appear on the key *release* is that exact gap: the
+/// release was the next thing to wake the loop.
+#[derive(Clone)]
+pub(crate) struct ConnectionSink {
+    tx: mpsc::Sender<ConnectionEvent>,
+    wake: Option<tokio::sync::mpsc::Sender<super::ClientLoopEvent>>,
+}
+
+impl ConnectionSink {
+    pub(crate) fn send(
+        &self,
+        event: ConnectionEvent,
+    ) -> Result<(), mpsc::SendError<ConnectionEvent>> {
+        self.tx.send(event)?;
+        if let Some(wake) = &self.wake {
+            // A full wake channel means the loop is already awake and behind,
+            // and it drains the whole queue when it gets there. Dropping the
+            // nudge is right; blocking a reader thread on it would not be.
+            let _ = wake.try_send(super::ClientLoopEvent::FederatedReady);
+        }
+        Ok(())
+    }
+}
+
 /// Why attaching failed.
 #[derive(Debug)]
 pub enum AttachError {
@@ -77,13 +108,14 @@ impl From<io::Error> for AttachError {
 pub struct FederatedRunner {
     client: FederatedClient,
     writers: HashMap<String, crate::ipc::LocalStream>,
-    tx: mpsc::Sender<ConnectionEvent>,
+    tx: ConnectionSink,
     rx: mpsc::Receiver<ConnectionEvent>,
 }
 
 impl FederatedRunner {
     pub fn new(client: FederatedClient) -> Self {
         let (tx, rx) = mpsc::channel();
+        let tx = ConnectionSink { tx, wake: None };
         Self {
             client,
             writers: HashMap::new(),
@@ -165,6 +197,14 @@ impl FederatedRunner {
             .map_err(AttachError::Connect)?;
         self.writers.insert(handle, writer);
         Ok(())
+    }
+
+    /// Gives the runner a way to wake the client loop when a peer speaks.
+    ///
+    /// Without one, peers are only noticed when something else already woke
+    /// the loop.
+    pub(crate) fn wake_with(&mut self, wake: tokio::sync::mpsc::Sender<super::ClientLoopEvent>) {
+        self.tx.wake = Some(wake);
     }
 
     /// Sends one wire message to the named server.
@@ -284,11 +324,7 @@ fn handshake(
     }
 }
 
-fn read_loop(
-    mut stream: crate::ipc::LocalStream,
-    handle: String,
-    tx: mpsc::Sender<ConnectionEvent>,
-) {
+fn read_loop(mut stream: crate::ipc::LocalStream, handle: String, tx: ConnectionSink) {
     loop {
         match protocol::read_message::<_, ServerMessage>(&mut stream, MAX_GRAPHICS_FRAME_SIZE) {
             Ok(message) => {
@@ -325,6 +361,52 @@ fn read_loop(
 #[cfg(unix)]
 mod tests {
     use super::*;
+
+    /// A federated server's frame has to wake the client loop.
+    ///
+    /// The loop drains the runner's queue at the end of an iteration, but only
+    /// has an iteration when something wakes it: local input, a resize, the
+    /// attached server, or a 100ms timer. A peer is none of those. Queued and
+    /// unannounced, its frame waited for the next keystroke — which is why
+    /// pressing a key showed its result on the key release.
+    #[test]
+    fn a_peer_message_wakes_the_client_loop() {
+        let (tx, rx) = mpsc::channel();
+        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel(8);
+        let sink = ConnectionSink {
+            tx,
+            wake: Some(wake_tx),
+        };
+
+        sink.send(ConnectionEvent::Disconnected {
+            handle: "box".to_owned(),
+            reason: None,
+        })
+        .expect("the queue is open");
+
+        assert!(rx.try_recv().is_ok(), "the event is queued as before");
+        assert!(
+            matches!(
+                wake_rx.try_recv(),
+                Ok(super::super::ClientLoopEvent::FederatedReady)
+            ),
+            "and the loop is told there is something to drain"
+        );
+    }
+
+    /// A runner nobody gave a waker to must still queue normally, because that
+    /// is every test and every non-federated path.
+    #[test]
+    fn a_sink_without_a_waker_still_queues() {
+        let (tx, rx) = mpsc::channel();
+        let sink = ConnectionSink { tx, wake: None };
+        sink.send(ConnectionEvent::Disconnected {
+            handle: "box".to_owned(),
+            reason: None,
+        })
+        .expect("the queue is open");
+        assert!(rx.try_recv().is_ok());
+    }
 
     /// The reason federation felt slow: every change to a federated pane
     /// crossed an ssh tunnel as a whole grid of cells. A 200x50 pane spends
