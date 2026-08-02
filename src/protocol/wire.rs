@@ -12,8 +12,49 @@ use serde::{Deserialize, Serialize};
 // Protocol constants
 // ---------------------------------------------------------------------------
 
+/// Upstream herdr's protocol version, carried verbatim so the offset below is
+/// visible rather than folded into a magic number.
+pub const UPSTREAM_PROTOCOL_VERSION: u32 = 18;
+
+/// Distance between herdr's protocol numbering and drover's.
+///
+/// Large enough that the two namespaces can never meet: upstream would need a
+/// thousand bumps to reach us.
+pub const DROVER_PROTOCOL_OFFSET: u32 = 1000;
+
 /// Current protocol version. Bumped when wire format changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 18;
+///
+/// drover speaks a *different* wire protocol from herdr at the same upstream
+/// version — it appends variants to [`RenderEncoding`], [`ClientMessage`] and
+/// `ServerEvent`. bincode encodes variants positionally and is not
+/// self-describing, so two builds reporting the same number while differing in
+/// layout cannot detect each other; [`undecodable_handshake_reason`] calls that
+/// case "a herdr bug" precisely because it is meant to be impossible. Before
+/// the offset it was not impossible, it was us.
+///
+/// Rebasing onto an upstream that bumped its own version conflicts on this
+/// line. That is correct and deliberate: a protocol change upstream is exactly
+/// when drover has to re-examine its own additions.
+///
+/// Spelled as a literal rather than as `UPSTREAM + OFFSET` because the release
+/// tooling reads it with a regex that expects one
+/// (`scripts/changelog.py::read_protocol_version`, which embeds the number in
+/// `latest.json` for update checks). `the_drover_offset_cannot_be_reached_by_upstream_bumps`
+/// asserts the literal still equals the sum, so the two cannot drift apart.
+pub const PROTOCOL_VERSION: u32 = 1018;
+
+// A compile error rather than a test failure, so the literal above cannot drift
+// from the two constants that explain it, and so a too-narrow offset — `+ 1` was
+// proposed, and aliases upstream's very next release — cannot be introduced at
+// all.
+#[allow(
+    clippy::assertions_on_constants,
+    reason = "the point is to check these constants at compile time"
+)]
+const _: () = {
+    assert!(PROTOCOL_VERSION == UPSTREAM_PROTOCOL_VERSION + DROVER_PROTOCOL_OFFSET);
+    assert!(DROVER_PROTOCOL_OFFSET >= 1000);
+};
 
 /// Maximum allowed frame payload size (2 MB). Frames larger than this are
 /// rejected to prevent denial-of-service via oversized length prefixes.
@@ -2146,6 +2187,24 @@ mod tests {
     }
 
     // ---- Version negotiation ----
+
+    /// A stock herdr build and a drover build both used to report the same
+    /// number while speaking different wire layouts, so they negotiated as
+    /// compatible and then disagreed about what the bytes meant. bincode is
+    /// positional and not self-describing, so nothing downstream could catch it
+    /// — `undecodable_handshake_reason` has a branch for this case that calls it
+    /// "a herdr bug", which is how it read from the outside.
+    #[test]
+    fn a_stock_herdr_client_is_refused_rather_than_silently_misread() {
+        assert!(
+            matches!(
+                check_client_version(UPSTREAM_PROTOCOL_VERSION),
+                VersionCheck::Incompatible(_)
+            ),
+            "a herdr build at {UPSTREAM_PROTOCOL_VERSION} speaks a different wire \
+             protocol from this build and must be turned away at the handshake"
+        );
+    }
 
     #[test]
     fn version_compatible() {
