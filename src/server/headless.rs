@@ -982,6 +982,12 @@ impl HeadlessServer {
         // reported size. Self-correcting: whatever chrome the server thinks it
         // has, the pane ends up the size the client actually has room for.
         if let Some((pane_cols, pane_rows)) = reported_pane_area {
+            // Adopt the client's chrome width before laying out. It is knowable
+            // from the two numbers it already reports -- whatever is not pane is
+            // chrome -- and adopting it puts our pane at the same column the
+            // client drew its own, which is what makes the mouse coordinates it
+            // forwards mean the same thing on both sides.
+            self.app.state.chrome_width_override = Some(cols.saturating_sub(pane_cols));
             crate::ui::compute_view_without_resizing_panes(
                 &mut self.app.state,
                 &self.app.terminal_runtimes,

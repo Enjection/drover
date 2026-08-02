@@ -1676,6 +1676,13 @@ pub struct AppState {
     pub worktree_open: Option<WorktreeOpenState>,
     pub worktree_remove: Option<WorktreeRemoveState>,
     pub worktree_directory: std::path::PathBuf,
+    /// Chrome width dictated by a client that draws its own, if any.
+    ///
+    /// Client-owned and deliberately absent from the session snapshot: it
+    /// describes the attached client's layout, not this server's preference,
+    /// and persisting it would overwrite what the user chose when using this
+    /// server directly.
+    pub chrome_width_override: Option<u16>,
     pub collapsed_space_keys: std::collections::HashSet<String>,
     /// What the client should do with one federated connection, and to which.
     ///
@@ -2079,6 +2086,7 @@ impl AppState {
             worktree_open: None,
             worktree_remove: None,
             worktree_directory: std::path::PathBuf::from("/tmp/herdr-worktrees"),
+            chrome_width_override: None,
             collapsed_space_keys: std::collections::HashSet::new(),
             collapsed_group_keys: std::collections::HashSet::new(),
             request_connection_action: None,

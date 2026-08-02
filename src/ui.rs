@@ -249,6 +249,23 @@ pub(crate) struct ChromeWidths {
 
 impl ChromeWidths {
     pub(crate) fn from_state(app: &AppState) -> Self {
+        // A client drawing its own chrome has already decided how wide it is,
+        // and the pane it reported starts at exactly that column. Deriving our
+        // own width instead puts the pane somewhere else, and every mouse
+        // coordinate the client forwards then lands off by the difference --
+        // which is how a server whose saved sidebar was 36 read clicks ten
+        // columns left of where a 26-wide client drew them.
+        //
+        // Clamped to itself so the server's own min/max cannot pull it back.
+        if let Some(width) = app.chrome_width_override {
+            return Self {
+                collapsed: false,
+                collapsed_mode: app.sidebar_collapsed_mode,
+                width,
+                min_width: width,
+                max_width: width,
+            };
+        }
         Self {
             collapsed: app.sidebar_collapsed,
             collapsed_mode: app.sidebar_collapsed_mode,
@@ -1355,6 +1372,56 @@ mod tests {
 
         assert!(row.contains("Keybinding syntax changed"));
         assert!(!row.contains("config warning"));
+    }
+
+    /// A server's saved sidebar width is its own preference and has nothing to
+    /// do with how wide the attached client drew its chrome. The pane origin
+    /// used to come from the server's value, so every mouse coordinate the
+    /// client forwarded landed off by the difference.
+    ///
+    /// The numbers here are the ones that produced the report: a client drawing
+    /// a 26-wide sidebar in a 212-column terminal, attached to a server whose
+    /// session had saved 36. Clicks resolved ten columns to the left of where
+    /// they were made. A second server that happened to have saved 26 behaved
+    /// perfectly, which is what made it look like a local-only bug.
+    #[test]
+    fn the_pane_starts_where_the_client_drew_it_not_where_this_server_would() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.sidebar_width = 36;
+
+        let area = Rect::new(0, 0, 212, 83);
+        compute_view(&mut app, area);
+        assert_eq!(
+            app.view.terminal_area.x, 36,
+            "without a client's chrome width the server uses its own"
+        );
+
+        // What the client reports: 186 columns of pane out of 212.
+        app.chrome_width_override = Some(212 - 186);
+        compute_view(&mut app, area);
+        assert_eq!(
+            app.view.terminal_area.x, 26,
+            "the pane must start at the client's sidebar width, not this server's"
+        );
+        assert_eq!(
+            app.view.terminal_area.width, 186,
+            "and be exactly the width the client left room for"
+        );
+    }
+
+    /// The override is the client's, so the server's own clamp must not pull it
+    /// back -- a client narrower than this server's minimum is still telling the
+    /// truth about where it put the pane.
+    #[test]
+    fn a_clients_chrome_width_is_not_clamped_by_this_servers_limits() {
+        let mut app = crate::app::state::AppState::test_new();
+        app.sidebar_min_width = 20;
+        app.sidebar_max_width = 40;
+        app.chrome_width_override = Some(8);
+
+        compute_view(&mut app, Rect::new(0, 0, 212, 83));
+
+        assert_eq!(app.view.terminal_area.x, 8);
     }
 
     #[test]
