@@ -197,6 +197,12 @@ impl TreeState {
         self.selected = Some(key);
     }
 
+    /// Scrolls the tree. Counts rows, not workspaces: a section header is a
+    /// row too, and a wrapped workspace is still one.
+    pub fn set_scroll_offset(&mut self, offset: usize) {
+        self.scroll_offset = offset;
+    }
+
     pub fn scroll_offset(&self) -> usize {
         self.scroll_offset
     }

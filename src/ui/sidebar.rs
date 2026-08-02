@@ -704,6 +704,11 @@ pub(crate) fn compute_workspace_card_areas(
     app: &AppState,
     area: Rect,
 ) -> Vec<crate::app::state::WorkspaceCardArea> {
+    // A client that drew its own sidebar already knows where the rows went,
+    // and recomputing here would answer for a layout that is not on screen.
+    if let Some(areas) = app.view.client_workspace_card_areas.as_ref() {
+        return areas.clone();
+    }
     compute_workspace_list_areas(app, area).0
 }
 

@@ -777,6 +777,14 @@ pub struct ViewState {
     pub layout: ViewLayout,
     pub sidebar_rect: Rect,
     pub workspace_card_areas: Vec<WorkspaceCardArea>,
+    /// Row rectangles supplied by a client that lays out its own sidebar.
+    ///
+    /// Every sidebar interaction — selecting, the context menu, drag and drop,
+    /// wheel scrolling — resolves a position to a workspace through the card
+    /// areas. A client drawing a different sidebar than the server would draw
+    /// has to hand back where it actually put things, or all of those resolve
+    /// against a layout nobody is looking at.
+    pub client_workspace_card_areas: Option<Vec<WorkspaceCardArea>>,
     pub tab_bar_rect: Rect,
     pub tab_hit_areas: Vec<Rect>,
     pub tab_scroll_left_hit_area: Rect,
@@ -2006,6 +2014,7 @@ impl AppState {
                 layout: ViewLayout::Desktop,
                 sidebar_rect: Rect::default(),
                 workspace_card_areas: Vec::new(),
+                client_workspace_card_areas: None,
                 tab_bar_rect: Rect::default(),
                 tab_hit_areas: Vec::new(),
                 tab_scroll_left_hit_area: Rect::default(),

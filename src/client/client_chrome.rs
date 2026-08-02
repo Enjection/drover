@@ -233,21 +233,20 @@ impl ClientChrome {
         &mut self,
         mouse: crossterm::event::MouseEvent,
     ) -> Option<crate::app::MouseAction> {
-        if let Some(action) = self.handle_tree_mouse(mouse) {
-            return action.into_action();
+        if self.handle_tree_mouse(mouse).is_some() {
+            return None;
         }
         self.state_mut()
             .handle_mouse(&mut crate::terminal::TerminalRuntimeRegistry::new(), mouse)
     }
 
-    /// Resolves a click that landed on the tree.
+    /// Handles the parts of the sidebar only the tree knows about.
     ///
-    /// The shared mouse handler hit-tests against the flat list of every
-    /// workspace on every server, because that is what the merged state looks
-    /// like to it. Once the sidebar draws sections instead, that list no longer
-    /// matches what is on screen, and a click lands however many rows off as
-    /// there are headers above it. So the tree resolves its own clicks, from
-    /// the same rows it drew.
+    /// Selecting, the context menu, drag and drop and the rest already work,
+    /// because the tree publishes the rectangles it drew and the shared handler
+    /// resolves positions through those. What is left is what has no equivalent
+    /// in a flat list: section headers, and a scroll offset counted in tree
+    /// rows rather than workspaces.
     ///
     /// Returns `None` when the event was not the tree's to handle, leaving the
     /// pane and everything else exactly as before.
@@ -258,30 +257,37 @@ impl ClientChrome {
         if sidebar.width == 0 || mouse.column >= sidebar.width {
             return None;
         }
-        if !matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
-            return None;
-        }
 
-        match self.tree_row_at(mouse.column, mouse.row)? {
-            super::tree::TreeRow::Server { handle, .. } => {
+        match mouse.kind {
+            MouseEventKind::ScrollDown => {
+                let last = self.rendered_tree().len().saturating_sub(1);
+                let next = (self.tree.scroll_offset() + 1).min(last);
+                self.tree.set_scroll_offset(next);
+                self.publish_tree_geometry();
+                Some(TreeClick::Handled)
+            }
+            MouseEventKind::ScrollUp => {
+                let next = self.tree.scroll_offset().saturating_sub(1);
+                self.tree.set_scroll_offset(next);
+                self.publish_tree_geometry();
+                Some(TreeClick::Handled)
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                // Only a header. A workspace row falls through to the shared
+                // handler, which now resolves it against the rows drawn here —
+                // so selection, drag and the context menu keep one implementation.
+                let super::tree::TreeRow::Server { handle, .. } =
+                    self.tree_row_at(mouse.column, mouse.row)?
+                else {
+                    return None;
+                };
                 // Folding a section is client-owned: no server is told, and
                 // nothing about the session changes.
                 self.tree.toggle_fold(super::tree::FoldKey::Server(handle));
+                self.publish_tree_geometry();
                 Some(TreeClick::Handled)
             }
-            super::tree::TreeRow::Workspace {
-                handle,
-                workspace_id,
-                ..
-            } => {
-                let qualified = super::federation::qualify(&handle, &workspace_id);
-                let ws_idx = self
-                    .state()
-                    .workspaces
-                    .iter()
-                    .position(|workspace| workspace.id == qualified)?;
-                Some(TreeClick::Focus { ws_idx })
-            }
+            _ => None,
         }
     }
 
@@ -847,26 +853,66 @@ impl ClientChrome {
             &crate::terminal::TerminalRuntimeRegistry::new(),
             area,
         );
+        self.publish_tree_geometry();
     }
-}
 
-/// What a click on the tree came to.
-enum TreeClick {
-    /// The tree dealt with it entirely — a fold, say.
-    Handled,
-    /// It selects a workspace, which is the same action the flat sidebar
-    /// produced, so it rejoins the existing path rather than growing a second
-    /// one.
-    Focus { ws_idx: usize },
-}
+    /// Hands the app state the rows this sidebar actually drew.
+    ///
+    /// Everything the sidebar can do — select, open a context menu, drag and
+    /// drop, scroll with the wheel — resolves a position to a workspace through
+    /// the card areas. Publishing the tree's own rectangles there is what makes
+    /// all of those follow the tree, instead of each needing to be intercepted
+    /// and reimplemented against it.
+    fn publish_tree_geometry(&mut self) {
+        let sidebar = self.sidebar_area();
+        let scroll = self.tree.scroll_offset();
+        let rendered = self.rendered_tree();
 
-impl TreeClick {
-    fn into_action(self) -> Option<crate::app::MouseAction> {
-        match self {
-            Self::Handled => None,
-            Self::Focus { ws_idx } => Some(crate::app::MouseAction::FocusWorkspace { ws_idx }),
+        let mut areas = Vec::new();
+        let mut y = sidebar.y;
+        let bottom = sidebar.y.saturating_add(sidebar.height);
+        for rendered in rendered.iter().skip(scroll) {
+            if y >= bottom {
+                break;
+            }
+            let height = rendered.height() as u16;
+            if let super::tree::TreeRow::Workspace {
+                handle,
+                workspace_id,
+                depth,
+                ..
+            } = &rendered.row
+            {
+                let qualified = super::federation::qualify(handle, workspace_id);
+                if let Some(ws_idx) = self
+                    .state()
+                    .workspaces
+                    .iter()
+                    .position(|workspace| workspace.id == qualified)
+                {
+                    areas.push(crate::app::state::WorkspaceCardArea {
+                        ws_idx,
+                        rect: Rect::new(
+                            sidebar.x,
+                            y,
+                            sidebar.width,
+                            height.min(bottom.saturating_sub(y)),
+                        ),
+                        indented: *depth > 0,
+                    });
+                }
+            }
+            y = y.saturating_add(height);
         }
+
+        self.state_mut().view.client_workspace_card_areas = Some(areas.clone());
+        self.state_mut().view.workspace_card_areas = areas;
     }
+}
+
+/// The tree dealt with an event entirely.
+enum TreeClick {
+    Handled,
 }
 
 /// Whether any terminal in this state has an agent mid-work.
@@ -1111,6 +1157,12 @@ mod tests {
             layout,
             sidebar_rect,
             workspace_card_areas,
+            // Probed by `the_published_geometry_matches_the_rows_that_were_drawn`
+            // rather than here: it is the tree's own layout, so the meaningful
+            // check is that it agrees with the rows drawn, not that a click at
+            // one point produces the same action a server would have produced —
+            // the server has no tree to produce it from.
+            client_workspace_card_areas: _client_workspace_card_areas,
             tab_bar_rect,
             tab_hit_areas,
             tab_scroll_left_hit_area,
@@ -1589,6 +1641,91 @@ mod tests {
         }
     }
 
+    /// Every interaction the sidebar has — selecting, the context menu, drag
+    /// and drop, the wheel — resolves a position to a workspace through the
+    /// card areas. If those still describe the flat list while the tree is what
+    /// is on screen, all of them are wrong together.
+    #[test]
+    fn the_published_geometry_matches_the_rows_that_were_drawn() {
+        let chrome = two_seeded_servers();
+
+        let areas = chrome
+            .state()
+            .view
+            .client_workspace_card_areas
+            .as_ref()
+            .expect("a client that drew its own sidebar publishes where it put things");
+        assert!(!areas.is_empty(), "the seeded spaces have rows");
+
+        for area in areas {
+            // The row must resolve to the workspace it claims, at its own top
+            // line and at its last.
+            for y in [area.rect.y, area.rect.y + area.rect.height - 1] {
+                let hit = chrome.tree_row_at(area.rect.x, y).expect("a row is there");
+                let crate::client::tree::RowKey::Workspace {
+                    handle,
+                    workspace_id,
+                } = hit.key()
+                else {
+                    panic!("a published card area must point at a workspace row");
+                };
+                assert_eq!(
+                    chrome.state().workspaces[area.ws_idx].id,
+                    crate::client::federation::qualify(&handle, &workspace_id),
+                    "card area for ws {} disagrees with the row drawn at y={y}",
+                    area.ws_idx
+                );
+            }
+        }
+    }
+
+    /// Headers are rows too, so scrolling counts them. Scrolling must also move
+    /// the published geometry, or clicks keep resolving to pre-scroll rows.
+    #[test]
+    fn scrolling_the_tree_moves_the_rows_and_what_they_resolve_to() {
+        let mut chrome = two_seeded_servers();
+        let before = chrome
+            .state()
+            .view
+            .client_workspace_card_areas
+            .clone()
+            .expect("published");
+
+        let wheel = |kind| crossterm::event::MouseEvent {
+            kind,
+            column: 1,
+            row: chrome_row(),
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        fn chrome_row() -> u16 {
+            1
+        }
+
+        chrome.handle_mouse(wheel(crossterm::event::MouseEventKind::ScrollDown));
+        let after = chrome
+            .state()
+            .view
+            .client_workspace_card_areas
+            .clone()
+            .expect("published");
+        assert_ne!(
+            before, after,
+            "scrolling must move the rows the sidebar resolves clicks against"
+        );
+
+        chrome.handle_mouse(wheel(crossterm::event::MouseEventKind::ScrollUp));
+        assert_eq!(
+            chrome
+                .state()
+                .view
+                .client_workspace_card_areas
+                .clone()
+                .expect("published"),
+            before,
+            "and scrolling back returns to where it started"
+        );
+    }
+
     /// Clicking a workspace row must reach the same action the flat sidebar
     /// produced, or the tree becomes a second way of doing the same thing.
     #[test]
@@ -1609,12 +1746,20 @@ mod tests {
         }
         let (row_y, key) = wanted.expect("a workspace row exists");
 
-        let action = chrome.handle_mouse(crossterm::event::MouseEvent {
-            kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+        // Press then release: the shared handler commits a click on the
+        // release, which is the path a workspace row now takes.
+        let press = |kind| crossterm::event::MouseEvent {
+            kind,
             column: 1,
             row: row_y,
             modifiers: crossterm::event::KeyModifiers::NONE,
-        });
+        };
+        chrome.handle_mouse(press(crossterm::event::MouseEventKind::Down(
+            crossterm::event::MouseButton::Left,
+        )));
+        let action = chrome.handle_mouse(press(crossterm::event::MouseEventKind::Up(
+            crossterm::event::MouseButton::Left,
+        )));
 
         let Some(crate::app::MouseAction::FocusWorkspace { ws_idx }) = action else {
             panic!("clicking a space must ask to focus it");
