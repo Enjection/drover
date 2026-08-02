@@ -1028,6 +1028,13 @@ impl GhosttyPaneTerminal {
         }
     }
 
+    /// Restores the OSC title agent detection reads, across a live handoff.
+    pub fn seed_agent_osc_title(&self, title: Option<String>) {
+        if let Ok(mut core) = self.core.lock() {
+            core.agent_osc_state.seed_agent_osc_title(title);
+        }
+    }
+
     /// Returns the latest OSC 0/2 title retained for agent detection, or `""`
     /// if no title has been seen or the last update was an empty clear.
     #[allow(dead_code)] // exposed for Stage C (detection loop wiring)

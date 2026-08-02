@@ -25,6 +25,15 @@ pub(crate) struct HandoffRuntimeState {
     pub input_state: Option<crate::pane::InputState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_title: Option<String>,
+    /// The OSC title agent detection was reading when the handoff started.
+    ///
+    /// Separate from `terminal_title`, which is only what the sidebar shows: a
+    /// pane keeps its last title after its agent exits, and handing that to the
+    /// replacement as evidence would make a dead agent's state stick. Absent
+    /// when a binary too old to send it hands over, which restores exactly the
+    /// behaviour of that version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_osc_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_history_ansi: Option<String>,
 }

@@ -1547,6 +1547,10 @@ impl PaneRuntime {
             keyboard_protocol_ansi: self.terminal.kitty_keyboard_state_ansi(),
             input_state: self.input_state(),
             terminal_title: self.terminal_title(),
+            agent_osc_title: {
+                let evidence = self.agent_osc_title();
+                (!evidence.is_empty()).then_some(evidence)
+            },
             initial_history_ansi: None,
         }
     }
@@ -1742,6 +1746,7 @@ impl PaneRuntime {
             keyboard_protocol_ansi,
             input_state,
             terminal_title,
+            agent_osc_title,
             initial_history_ansi,
         } = state;
         let pane_id = PaneId::from_raw(pane_id);
@@ -1763,6 +1768,7 @@ impl PaneRuntime {
         let pane_terminal = GhosttyPaneTerminal::new(terminal, response_tx.clone())?;
         pane_terminal.apply_host_terminal_theme(host_terminal_theme);
         pane_terminal.seed_terminal_title(terminal_title);
+        pane_terminal.seed_agent_osc_title(agent_osc_title);
         if let Some(input_state) = input_state {
             pane_terminal.seed_handoff_input_state(input_state);
         }
