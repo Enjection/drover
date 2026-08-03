@@ -1089,7 +1089,8 @@ impl HeadlessServer {
         apply_keybindings(&mut self.app, &keybindings);
         self.sync_visible_server_config_diagnostic(uses_local_keybindings);
         if outer_terminal_focus == Some(true) {
-            self.app.state.mark_active_tab_seen();
+            self.app
+                .announcing_seen_panes(|app| app.state.mark_active_tab_seen());
         }
         self.app.set_host_terminal_appearance_state(
             host_terminal_appearance,

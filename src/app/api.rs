@@ -757,6 +757,97 @@ impl App {
         }
     }
 
+    /// Runs something that may mark panes seen, then announces every pane
+    /// whose reported status that changed.
+    ///
+    /// Wrap any path that can focus a space, tab or pane in this. `seen` is
+    /// flipped deep inside [`crate::workspace::Workspace::switch_tab`], which
+    /// is pure session data with no event hub in reach, so a focus otherwise
+    /// changes what the session would report and tells no subscriber. A client
+    /// drawing its own chrome learns the session only through events, so a
+    /// finished agent stayed `done` there forever: opening its pane cleared
+    /// the flag on the server, and the only thing that ever corrected the
+    /// client was the agent starting work again.
+    pub(crate) fn announcing_seen_panes<T>(&mut self, focus: impl FnOnce(&mut Self) -> T) -> T {
+        let unseen = self.unseen_pane_statuses();
+        let outcome = focus(self);
+        self.announce_panes_now_seen(&unseen);
+        outcome
+    }
+
+    /// What the session currently reports about every pane the user has not
+    /// caught up with.
+    ///
+    /// `seen` is half of the reported status — a finished agent reads `done`
+    /// until its pane is seen and `idle` afterwards — and focusing a
+    /// workspace, tab or pane is what flips it. So a request can change what
+    /// the session says about a pane without the detector running at all, and
+    /// these are the only panes where that can happen.
+    fn unseen_pane_statuses(
+        &self,
+    ) -> Vec<(crate::layout::PaneId, crate::api::schema::AgentStatus)> {
+        let mut unseen = Vec::new();
+        for ws in &self.state.workspaces {
+            for tab in &ws.tabs {
+                for (pane_id, pane) in &tab.panes {
+                    if pane.seen {
+                        continue;
+                    }
+                    let Some(terminal) = self.state.terminals.get(&pane.attached_terminal_id)
+                    else {
+                        continue;
+                    };
+                    unseen.push((*pane_id, pane_agent_status(terminal.state, pane.seen)));
+                }
+            }
+        }
+        unseen
+    }
+
+    /// Announces every pane whose reported status changed because it was just
+    /// marked seen.
+    fn announce_panes_now_seen(
+        &mut self,
+        before: &[(crate::layout::PaneId, crate::api::schema::AgentStatus)],
+    ) {
+        for (pane_id, previous) in before {
+            let Some((ws_idx, pane)) = self.find_pane(*pane_id) else {
+                continue;
+            };
+            let Some(terminal) = self.state.terminals.get(&pane.attached_terminal_id) else {
+                continue;
+            };
+            let agent_status = pane_agent_status(terminal.state, pane.seen);
+            if agent_status == *previous {
+                continue;
+            }
+            let agent = terminal.effective_agent_label().map(str::to_string);
+            let presentation = terminal.effective_presentation();
+            let (Some(public_pane_id), Some(workspace_id)) = (
+                self.public_pane_id(ws_idx, *pane_id),
+                self.public_workspace_id(ws_idx),
+            ) else {
+                continue;
+            };
+            self.emit_event(crate::api::schema::EventEnvelope {
+                event: crate::api::schema::EventKind::PaneAgentStatusChanged,
+                data: crate::api::schema::EventData::PaneAgentStatusChanged {
+                    pane_id: public_pane_id,
+                    workspace_id,
+                    agent_status,
+                    agent,
+                    title: presentation.title,
+                    display_agent: presentation.display_agent,
+                    state_labels: presentation.state_labels,
+                },
+            });
+            // Same reason as the detector's own path: a client watching the
+            // whole session subscribes to `pane.updated`, not to one pane's
+            // status, and `agent_status` is a field of `PaneInfo`.
+            self.emit_pane_updated(ws_idx, *pane_id);
+        }
+    }
+
     fn emit_terminal_or_system_agent_notifications(
         &self,
         pane_updates: &[crate::app::actions::PaneStateUpdate],
@@ -1032,6 +1123,10 @@ impl App {
         &mut self,
         request: crate::api::schema::Request,
     ) -> String {
+        self.announcing_seen_panes(|app| app.dispatch_api_method(request))
+    }
+
+    fn dispatch_api_method(&mut self, request: crate::api::schema::Request) -> String {
         self.sync_terminal_titles();
         use crate::api::schema::{
             ErrorBody, ErrorResponse, Method, ResponseResult, SuccessResponse,
@@ -2167,6 +2262,138 @@ mod tests {
         assert_eq!(overlay_tab.layout.focused(), previous_focus);
         assert!(overlay_tab.zoomed);
         assert!(app.overlay_panes.is_empty());
+    }
+
+    /// Builds two spaces, each holding one finished agent nobody has looked
+    /// at yet, with the first one active.
+    fn app_with_two_unseen_done_spaces(
+        event_hub: crate::api::EventHub,
+    ) -> (App, crate::layout::PaneId) {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            event_hub,
+        );
+        app.state.workspaces = vec![
+            crate::workspace::Workspace::test_new("here"),
+            crate::workspace::Workspace::test_new("there"),
+        ];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.outer_terminal_focus = Some(false);
+        app.state.ensure_test_terminals();
+
+        for ws_idx in 0..2 {
+            let pane_id = app.state.workspaces[ws_idx].tabs[0].root_pane;
+            let terminal_id = app.state.workspaces[ws_idx].tabs[0].panes[&pane_id]
+                .attached_terminal_id
+                .clone();
+            let terminal = app.state.terminals.get_mut(&terminal_id).expect("terminal");
+            terminal.state = AgentState::Idle;
+            terminal.detected_agent = Some(Agent::Claude);
+            app.state.workspaces[ws_idx].tabs[0]
+                .panes
+                .get_mut(&pane_id)
+                .expect("pane")
+                .seen = false;
+        }
+
+        let target = app.state.workspaces[1].tabs[0].root_pane;
+        (app, target)
+    }
+
+    fn statuses_reported_for(
+        events: &[(u64, crate::api::schema::EventEnvelope)],
+        pane_id: &str,
+    ) -> Vec<crate::api::schema::AgentStatus> {
+        events
+            .iter()
+            .filter_map(|(_, event)| match &event.data {
+                crate::api::schema::EventData::PaneAgentStatusChanged {
+                    pane_id: id,
+                    agent_status,
+                    ..
+                } if id == pane_id => Some(*agent_status),
+                crate::api::schema::EventData::PaneUpdated { pane } if pane.pane_id == pane_id => {
+                    Some(pane.agent_status)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Focusing a space is what marks its panes seen, which turns `done` into
+    /// `idle` on the wire. Nothing announced it, so a client that draws its
+    /// own chrome — which learns the session only from events — left the
+    /// finished agent's dot teal no matter how many times the user opened it.
+    #[test]
+    fn opening_a_space_tells_subscribers_its_finished_agent_has_been_seen() {
+        let event_hub = crate::api::EventHub::default();
+        let (mut app, target) = app_with_two_unseen_done_spaces(event_hub.clone());
+        let workspace_id = app.public_workspace_id(1).expect("workspace id");
+        let public_pane_id = app.public_pane_id(1, target).expect("pane id");
+
+        assert_eq!(
+            app.pane_info(1, target).expect("pane info").agent_status,
+            crate::api::schema::AgentStatus::Done,
+            "the pane must start out as an unseen finished agent"
+        );
+
+        app.handle_api_request(crate::api::schema::Request {
+            id: "focus".into(),
+            method: crate::api::schema::Method::WorkspaceFocus(
+                crate::api::schema::WorkspaceTarget { workspace_id },
+            ),
+        });
+
+        assert!(
+            app.state.workspaces[1].tabs[0].panes[&target].seen,
+            "focusing the space must mark its pane seen"
+        );
+        let reported = statuses_reported_for(&event_hub.events_after(0), &public_pane_id);
+        assert!(
+            !reported.is_empty(),
+            "the status change must be announced, or a client drawing its own \
+             chrome never learns the agent was seen"
+        );
+        assert!(
+            reported
+                .iter()
+                .all(|status| *status == crate::api::schema::AgentStatus::Idle),
+            "every announcement must carry the new status, got {reported:?}"
+        );
+    }
+
+    /// The counterweight to the test above: the announcement is driven by the
+    /// status actually changing, not by the request having been a focus. A
+    /// space whose panes are already seen must stay silent, otherwise every
+    /// request in the session would churn its subscribers.
+    #[test]
+    fn opening_a_space_nobody_finished_in_announces_nothing() {
+        let event_hub = crate::api::EventHub::default();
+        let (mut app, target) = app_with_two_unseen_done_spaces(event_hub.clone());
+        let workspace_id = app.public_workspace_id(1).expect("workspace id");
+        let public_pane_id = app.public_pane_id(1, target).expect("pane id");
+        app.state.workspaces[1].tabs[0]
+            .panes
+            .get_mut(&target)
+            .expect("pane")
+            .seen = true;
+
+        app.handle_api_request(crate::api::schema::Request {
+            id: "focus".into(),
+            method: crate::api::schema::Method::WorkspaceFocus(
+                crate::api::schema::WorkspaceTarget { workspace_id },
+            ),
+        });
+
+        assert!(
+            statuses_reported_for(&event_hub.events_after(0), &public_pane_id).is_empty(),
+            "an already-seen pane did not change, so nothing should be reported"
+        );
     }
 
     #[test]
