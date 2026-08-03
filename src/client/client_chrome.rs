@@ -403,6 +403,39 @@ impl ClientChrome {
         reloading
     }
 
+    /// The ssh destination behind a peer, if it has one.
+    ///
+    /// A forwarded socket is only as alive as the ssh process holding it up, so
+    /// recovering such a peer means rebuilding the tunnel, not just reopening
+    /// the socket path — which is a file that will never answer again once the
+    /// forward is gone.
+    pub(crate) fn ssh_target(&self, handle: &str) -> Option<(String, Option<String>)> {
+        let server = self
+            .federation
+            .servers()
+            .iter()
+            .find(|server| server.handle == handle)?;
+        match &server.origin.location {
+            super::federation::ServerLocation::Ssh(target) => {
+                Some((target.clone(), server.origin.session.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Points a peer at a freshly forwarded socket.
+    pub(crate) fn repoint_peer(&mut self, handle: &str, api_socket: std::path::PathBuf) {
+        let Some(peer) = self.peers.iter_mut().find(|peer| peer.handle == handle) else {
+            return;
+        };
+        peer.client_socket =
+            crate::server::socket_paths::derive_client_socket_from_api_socket(&api_socket);
+        peer.api_socket = api_socket.clone();
+        if let Some(api_peers) = self.api_peers.as_ref() {
+            api_peers.insert(handle.to_owned(), api_socket);
+        }
+    }
+
     /// A destination the user typed, waiting to be resolved.
     ///
     /// Resolution can start an SSH forward, which belongs in the client loop
@@ -1900,6 +1933,58 @@ mod tests {
             (100, 30),
         )
         .expect("unreachable peers are not an error")
+    }
+
+    /// Recovering an ssh peer means rebuilding its tunnel, so the chrome has to
+    /// remember the destination and be able to point the peer at the new
+    /// socket. Local peers have no tunnel and must report none, or every
+    /// reconnect would try to ssh somewhere.
+    #[test]
+    fn an_ssh_peer_remembers_its_destination_and_can_be_repointed() {
+        let mut chrome = ClientChrome::connect(
+            &[
+                PeerSpec {
+                    handle: "local".into(),
+                    api_socket: "/nonexistent/a.sock".into(),
+                    origin: ServerOrigin::local(None),
+                },
+                PeerSpec {
+                    handle: "box3".into(),
+                    api_socket: "/nonexistent/old.sock".into(),
+                    origin: ServerOrigin::ssh("root@example", None),
+                },
+            ],
+            crate::app::AppState::projected(),
+            (100, 30),
+        )
+        .expect("unreachable peers are not an error");
+
+        assert_eq!(
+            chrome.ssh_target("local"),
+            None,
+            "a local peer has no tunnel"
+        );
+        assert_eq!(
+            chrome.ssh_target("box3"),
+            Some(("root@example".to_string(), None))
+        );
+
+        chrome.repoint_peer("box3", "/nonexistent/fresh.sock".into());
+        let peer = chrome
+            .peers
+            .iter()
+            .find(|peer| peer.handle == "box3")
+            .expect("the peer is still there");
+        assert_eq!(
+            peer.api_socket,
+            std::path::Path::new("/nonexistent/fresh.sock")
+        );
+        assert_ne!(
+            peer.client_socket,
+            std::path::Path::new("/nonexistent/old.sock"),
+            "the wire socket must follow the api socket, or the wire keeps \
+             dialling the dead tunnel"
+        );
     }
 
     #[test]

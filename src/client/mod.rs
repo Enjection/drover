@@ -523,6 +523,42 @@ fn attach_requested_connection(chrome: &mut client_chrome::ClientChrome) {
     }
 }
 
+/// Whether a forwarded socket still has something listening.
+///
+/// The file outlives the ssh process that created it, so its existence says
+/// nothing; only a connection does.
+fn forwarded_socket_is_live(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(path).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        path.exists()
+    }
+}
+
+/// Re-establishes the ssh tunnel behind a peer and points it at the new socket.
+///
+/// Returns the peer's new client-socket path, or `None` when it has no ssh
+/// origin or the tunnel could not be raised — a host that is genuinely down
+/// stays unreachable, and the ordinary backoff tries again later.
+fn rebuild_ssh_forward(state: &mut ClientState, handle: &str) -> Option<std::path::PathBuf> {
+    let (target, session) = state.chrome.as_ref()?.ssh_target(handle)?;
+    match crate::remote::forward_api_socket(&target, session.as_deref()) {
+        Ok(api_socket) => {
+            info!(%handle, %target, "rebuilt the ssh forward behind a federated server");
+            let chrome = state.chrome.as_mut()?;
+            chrome.repoint_peer(handle, api_socket.clone());
+            Some(crate::server::socket_paths::derive_client_socket_from_api_socket(&api_socket))
+        }
+        Err(reason) => {
+            debug!(%handle, %target, %reason, "could not rebuild the ssh forward");
+            None
+        }
+    }
+}
+
 /// Tries the servers whose next reconnection attempt is due.
 ///
 /// Both connections have to come back for a server to be usable: the API feed
@@ -545,6 +581,15 @@ fn retry_lost_servers(state: &mut ClientState) {
     });
 
     for (handle, client_socket) in due {
+        // A forwarded socket dies with the ssh process holding it up, and a
+        // laptop that slept or changed networks takes the tunnel with it. The
+        // path stays on disk and never answers again, so retrying the wire
+        // against it retries forever — which is what "reconnecting…" sitting
+        // there for hours actually was. Rebuild the tunnel first, then retry.
+        let client_socket = match forwarded_socket_is_live(&client_socket) {
+            true => client_socket,
+            false => rebuild_ssh_forward(state, &handle).unwrap_or(client_socket),
+        };
         let wire_back = match state.federation.as_mut() {
             Some(runner) => {
                 let transport = crate::transport::LocalTransport::new(
@@ -3014,6 +3059,40 @@ fn init_logging() {
 
 #[cfg(test)]
 mod tests {
+
+    /// The socket file outlives the ssh process that made it, so its presence
+    /// says nothing about whether anything is listening.
+    ///
+    /// Believing the file was the bug: after a laptop slept and the tunnel
+    /// died, the path was still on disk, the reconnect loop kept dialling it,
+    /// and the pane sat on "reconnecting…" for hours while the remote server
+    /// was healthy the whole time.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_file_with_nothing_behind_it_is_not_live() {
+        let dir =
+            std::env::temp_dir().join(format!("herdr-forward-liveness-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("api.sock");
+        let _ = std::fs::remove_file(&path);
+
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+        assert!(
+            super::forwarded_socket_is_live(&path),
+            "a bound socket is live"
+        );
+
+        // Dropping the listener does not unlink the file -- which is precisely
+        // the state a dead tunnel leaves behind.
+        drop(listener);
+        assert!(path.exists(), "the file survives its listener");
+        assert!(
+            !super::forwarded_socket_is_live(&path),
+            "but nothing is listening, so it is not live"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// An `ssh://` peer must get a handle a federation will accept.
     ///
