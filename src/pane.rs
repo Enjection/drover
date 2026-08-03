@@ -755,9 +755,21 @@ fn spawn_basic_detection_task(
                     if agent_changed {
                         pending_idle.clear();
                         last_screen_scan_detection_content_seq = None;
-                        // A new foreground agent must not inherit OSC
-                        // title/progress evidence from the previous process.
-                        terminal.clear_agent_osc_state();
+                        // A new foreground agent must not inherit OSC evidence
+                        // from the previous one -- but only when there *was* a
+                        // previous one. Clearing on "no agent became an agent"
+                        // throws away the title the new agent just emitted,
+                        // which is how an idle Claude ended up with an empty
+                        // osc_title region: it announces itself once and then
+                        // goes quiet, so the announcement was never replaced.
+                        // Working agents kept theirs only because they re-emit
+                        // a spinner frame several times a second.
+                        if previous_agent.is_some()
+                            || foreground_action
+                                == ForegroundShellAgentAction::ReportReplacementProcess
+                        {
+                            terminal.clear_agent_osc_state();
+                        }
                         if agent.is_some() {
                             agent_startup_grace_until = Some(now + AGENT_STARTUP_GRACE_WINDOW);
                             state = AgentState::Idle;
@@ -2183,9 +2195,14 @@ impl PaneRuntime {
                                 {
                                     pending_idle.clear();
                                     last_screen_scan_detection_content_seq = None;
-                                    // A new foreground agent must not inherit OSC
-                                    // title/progress evidence from the previous process.
-                                    terminal.clear_agent_osc_state();
+                                    // Only when there was a previous agent to
+                                    // inherit from -- see the sibling branch.
+                                    if previous_agent.is_some()
+                                        || foreground_action
+                                            == ForegroundShellAgentAction::ReportReplacementProcess
+                                    {
+                                        terminal.clear_agent_osc_state();
+                                    }
                                     if agent.is_some() {
                                         agent_startup_grace_until =
                                             Some(now + AGENT_STARTUP_GRACE_WINDOW);

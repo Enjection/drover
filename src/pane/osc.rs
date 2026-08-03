@@ -461,13 +461,6 @@ pub(super) struct AgentOscStateTracker {
     latest_title: Option<String>,
     terminal_title: Option<String>,
     latest_progress: Option<String>,
-    /// Evidence restored from a handoff, not yet seen by the detection loop.
-    ///
-    /// After a handoff the loop starts with no idea which agent was running, so
-    /// its first look reads as "none became amp" and clears the evidence — the
-    /// evidence of the very process that never stopped. This survives exactly
-    /// that one clear.
-    handoff_grace: bool,
 }
 
 impl AgentOscStateTracker {
@@ -518,7 +511,6 @@ impl AgentOscStateTracker {
     /// already exited would hand its last words to whatever replaced it.
     #[cfg(unix)]
     pub(super) fn seed_agent_osc_title(&mut self, title: Option<String>) {
-        self.handoff_grace = title.is_some();
         self.latest_title = title;
     }
 
@@ -540,12 +532,6 @@ impl AgentOscStateTracker {
     /// state is kept: a sequence spanning the agent change finalizes normally
     /// and is attributed to the new agent.
     pub(super) fn clear_retained(&mut self) {
-        // The first clear after a handoff is the detection loop meeting an
-        // agent that was already running, not a new process taking over. Every
-        // clear after that is real.
-        if std::mem::take(&mut self.handoff_grace) {
-            return;
-        }
         self.latest_title = None;
         self.latest_progress = None;
     }
@@ -1077,59 +1063,30 @@ mod tests {
         assert_eq!(tracker.terminal_title(), Some("✳ working"));
     }
 
-    /// The detection loop restarts knowing nothing, so its first look after a
-    /// handoff reads as "no agent became amp" and clears the evidence — of the
-    /// process that never stopped. Without this the handoff seed was pointless:
-    /// restored, then wiped a moment later, and the agent read as idle until it
-    /// happened to emit another title.
+    /// Seeding is now the whole mechanism: the detection loop no longer clears
+    /// when it first meets an agent, so restored evidence simply stays.
+    ///
+    /// It used to clear on every "no agent became an agent", which threw away
+    /// the title the agent had just emitted. Working agents never noticed --
+    /// they re-emit a spinner frame several times a second -- but an idle one
+    /// announces itself once and then goes quiet, so its evidence was gone for
+    /// good and its `osc_title` region sat empty.
     #[cfg(unix)]
     #[test]
-    fn restored_evidence_survives_the_detection_loop_meeting_the_agent_again() {
+    fn seeded_evidence_is_what_the_detection_loop_reads() {
         let mut tracker = AgentOscStateTracker::default();
         tracker.seed_agent_osc_title(Some("⠋ working".into()));
 
-        tracker.clear_retained();
-        assert_eq!(
-            tracker.latest_title(),
-            "⠋ working",
-            "the first clear is the loop meeting an agent that never stopped"
-        );
-
-        tracker.clear_retained();
-        assert_eq!(
-            tracker.latest_title(),
-            "",
-            "and every clear after that is a real process change"
-        );
+        assert_eq!(tracker.latest_title(), "⠋ working");
     }
 
-    /// The grace is spent on the first clear whether or not one arrives, so a
-    /// pane that runs for hours cannot bank it and ignore a real agent change.
+    /// A real agent change still wipes the slate, so a dead agent's last words
+    /// cannot be read as its replacement's state.
     #[cfg(unix)]
     #[test]
-    fn a_handoff_grace_is_not_banked_across_a_later_agent_change() {
+    fn a_real_agent_change_still_clears_the_evidence() {
         let mut tracker = AgentOscStateTracker::default();
         tracker.seed_agent_osc_title(Some("⠋ working".into()));
-        tracker.clear_retained();
-
-        tracker.observe("\x1b]2;⠙ still working\x1b\\".as_bytes());
-        tracker.clear_retained();
-
-        assert_eq!(
-            tracker.latest_title(),
-            "",
-            "a real agent change after the handoff still clears"
-        );
-    }
-
-    /// Nothing to protect means no grace, so a pane whose agent had already
-    /// exited cannot use the handoff to smuggle its last title past a clear.
-    #[cfg(unix)]
-    #[test]
-    fn seeding_no_evidence_grants_no_grace() {
-        let mut tracker = AgentOscStateTracker::default();
-        tracker.seed_agent_osc_title(None);
-        tracker.observe("\x1b]2;⠋ a new process\x1b\\".as_bytes());
 
         tracker.clear_retained();
 
