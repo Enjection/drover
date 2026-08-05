@@ -1552,6 +1552,7 @@ impl AppState {
                 ratio,
                 source_rects,
             });
+            self.layout_preview_dirty = true;
         }
         applied
     }
@@ -3382,6 +3383,50 @@ mod tests {
         assert!(
             app.state.pending_split_ratio.is_none(),
             "releasing must hand the ratio back to the server"
+        );
+    }
+
+    /// A drag step has to tell attached clients where the divider went.
+    ///
+    /// The press lands inside the pane area, so a client that draws its own
+    /// chrome forwards it rather than handling it: the whole gesture runs on
+    /// the server. That server learns the new position immediately from the
+    /// preview, but a client only learns pane geometry from `layout.updated`,
+    /// and deferring the commit to the release stopped those for the length of
+    /// the drag. The server moved its divider and reflowed around it while the
+    /// client went on drawing the old one — two dividers, with the pane content
+    /// running straight through the stale one.
+    #[test]
+    fn a_split_drag_step_tells_clients_where_the_divider_is() {
+        let hub = crate::api::EventHub::default();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            hub.clone(),
+        );
+        app.state.mode = Mode::Terminal;
+        app.state.view.sidebar_rect = Rect::new(0, 0, 26, 20);
+        app.state.view.terminal_area = Rect::new(26, 0, 80, 20);
+        let (border, row) = armed_split_drag(&mut app);
+        let before = hub.events_after(0).len() as u64;
+
+        // Through `App::handle_mouse`, the way a forwarded drag actually
+        // arrives — calling the state's handler directly would skip whatever
+        // the App layer does around it, which is the part under test.
+        app.handle_mouse(mouse(
+            MouseEventKind::Drag(MouseButton::Left),
+            border.pos.saturating_add(6),
+            row,
+        ));
+
+        assert!(
+            hub.events_after(before)
+                .iter()
+                .any(|(_, event)| event.event == crate::api::schema::EventKind::LayoutUpdated),
+            "a client drawing its own chrome has no other way to follow the divider"
         );
     }
 

@@ -268,6 +268,36 @@ impl App {
         }
     }
 
+    /// Announces a divider a preview has moved, without committing it.
+    ///
+    /// The gesture runs here, on the server that owns the layout: the press
+    /// lands inside the pane area, so a client drawing its own chrome forwards
+    /// it rather than handling it. That client follows pane geometry through
+    /// `layout.updated` and nothing else, so a preview that emits nothing
+    /// leaves it drawing the divider where it used to be while this side has
+    /// already moved everything around the new one.
+    ///
+    /// Only the event is sent. The ratio is not persisted and the session is
+    /// not marked dirty until the release commits it — that is what keeps a
+    /// drag from writing the session file once per column.
+    pub(crate) fn flush_layout_preview(&mut self) {
+        if !std::mem::take(&mut self.state.layout_preview_dirty) {
+            return;
+        }
+        let Some(ws_idx) = self.state.active else {
+            return;
+        };
+        let Some(tab_idx) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .map(crate::workspace::Workspace::active_tab_index)
+        else {
+            return;
+        };
+        self.emit_layout_updated_event(ws_idx, tab_idx);
+    }
+
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
         self.handle_mouse_from_input_source(super::LOCAL_INPUT_SOURCE, mouse);
     }
@@ -456,7 +486,9 @@ impl App {
         let previous_agent_panel_sort = self.state.agent_panel_sort;
         let previous_settings_section = self.state.settings.section;
         if !handled_pane_double_click {
-            if let Some(action) = self.state.handle_mouse(&mut self.terminal_runtimes, mouse) {
+            let action = self.state.handle_mouse(&mut self.terminal_runtimes, mouse);
+            self.flush_layout_preview();
+            if let Some(action) = action {
                 match action {
                     MouseAction::NewWorkspace => {
                         self.begin_tui_workspace_create("tui.mouse.workspace.create")

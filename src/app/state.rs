@@ -1712,6 +1712,8 @@ pub struct AppState {
     /// kept here (projection rebuilds preserve every field they do not own)
     /// and re-applied until the gesture commits.
     pub pending_split_ratio: Option<PendingSplitRatio>,
+    /// A preview has moved the divider and no client has been told yet.
+    pub(crate) layout_preview_dirty: bool,
     pub collapsed_space_keys: std::collections::HashSet<String>,
     /// What the client should do with one federated connection, and to which.
     ///
@@ -2117,6 +2119,7 @@ impl AppState {
             worktree_directory: std::path::PathBuf::from("/tmp/herdr-worktrees"),
             chrome_width_override: None,
             pending_split_ratio: None,
+            layout_preview_dirty: false,
             collapsed_space_keys: std::collections::HashSet::new(),
             collapsed_group_keys: std::collections::HashSet::new(),
             request_connection_action: None,
