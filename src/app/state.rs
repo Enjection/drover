@@ -1714,6 +1714,9 @@ pub struct AppState {
     pub pending_split_ratio: Option<PendingSplitRatio>,
     /// A preview has moved the divider and no client has been told yet.
     pub(crate) layout_preview_dirty: bool,
+    /// When the divider preview last moved, so a fast drag cannot outrun the
+    /// resize and repaint each move costs.
+    pub(crate) last_split_preview_at: Option<std::time::Instant>,
     pub collapsed_space_keys: std::collections::HashSet<String>,
     /// What the client should do with one federated connection, and to which.
     ///
@@ -2120,6 +2123,7 @@ impl AppState {
             chrome_width_override: None,
             pending_split_ratio: None,
             layout_preview_dirty: false,
+            last_split_preview_at: None,
             collapsed_space_keys: std::collections::HashSet::new(),
             collapsed_group_keys: std::collections::HashSet::new(),
             request_connection_action: None,

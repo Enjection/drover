@@ -730,6 +730,7 @@ impl App {
             chrome_width_override: None,
             pending_split_ratio: None,
             layout_preview_dirty: false,
+            last_split_preview_at: None,
             // Not restored from the snapshot: folds span servers, so no single
             // server's session can own them.
             collapsed_group_keys: std::collections::HashSet::new(),
