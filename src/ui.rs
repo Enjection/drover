@@ -47,7 +47,7 @@ use self::mobile::{
 use self::navigator::render_navigator_overlay;
 pub(crate) use self::onboarding::onboarding_welcome_continue_rect;
 use self::onboarding::render_onboarding_overlay;
-pub(crate) use self::panes::{pane_chrome_for, popup_pane_rects};
+pub(crate) use self::panes::popup_pane_rects;
 use self::panes::{render_empty, render_popup_pane, resize_popup_pane};
 pub(crate) use self::release_notes::{
     product_announcement_display_lines, release_notes_close_button_rect,
@@ -494,21 +494,15 @@ pub struct PaneBackdrop<'a> {
 }
 
 impl PaneBackdrop<'_> {
-    /// Copies one pane's content from where the server put it to where this
-    /// client draws it.
+    /// Copies the part of the backdrop covering `target` into the frame.
     ///
-    /// Both rectangles are in composed-frame coordinates; the backdrop's own
-    /// origin is `area`, so the source is offset by it. Cells outside either
-    /// rectangle are skipped rather than wrapped, which is what a stale size
-    /// would otherwise cause.
+    /// `target` is in composed-frame coordinates; the backdrop's own origin is
+    /// `area`, so the two are offset by it. Cells outside either rectangle are
+    /// skipped rather than wrapped, which is what a stale size would otherwise
+    /// cause.
     ///
-    /// The two rectangles are the same except while a divider drag is being
-    /// previewed: the client has already moved the pane and the server is still
-    /// sending content laid out the old way. Mapping through `target` alone
-    /// then copies whatever the server had at those coordinates — including its
-    /// own divider, which lands inside a pane rect and shows as a second
-    /// divider for the length of the gesture.
-    pub(crate) fn blit_from_into(&self, frame: &mut Frame, source: Rect, target: Rect) {
+    pub(crate) fn blit_into(&self, frame: &mut Frame, target: Rect) {
+        let source = target;
         let buffer = frame.buffer_mut();
         for y in target.y..target.y.saturating_add(target.height) {
             // Reading past the source rectangle would pull in whatever the

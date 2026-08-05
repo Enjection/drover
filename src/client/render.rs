@@ -222,65 +222,50 @@ mod tests {
         state
     }
 
-    /// A previewed divider must not leave the server's divider behind.
+    /// The client must not draw a divider the picture already contains.
     ///
-    /// The pane content the server sends is its whole pane area, divider
-    /// included, and the client draws its own divider over the top. Those
-    /// coincide exactly — until a drag moves the client's, at which point the
-    /// server's column falls *inside* a client pane rect and is copied in as
-    /// though it were content. The result is two dividers on screen for the
-    /// length of the gesture.
+    /// The content the server sends is its whole pane area — the borders
+    /// between panes included, laid out around exactly the geometry the pane
+    /// content was wrapped for. Drawing ours on top means the divider exists
+    /// twice, from two layouts that agree only when neither is moving. During
+    /// a drag the second one trails the first across the screen.
     #[test]
-    fn a_previewed_divider_does_not_copy_the_servers_one_as_content() {
+    fn a_backdrop_supplies_the_pane_borders_and_the_client_adds_none() {
         let mut state = state();
         state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
         state.ensure_test_terminals();
         let area = Rect::new(0, 0, 120, 30);
-        crate::ui::compute_view_without_resizing_panes(
-            &mut state,
-            &TerminalRuntimeRegistry::new(),
-            area,
-        );
 
-        // Where the server still believes the divider is, in its own frame.
-        let pane_area = state.view.terminal_area;
-        let border = state.view.split_borders[0].clone();
-        let server_divider = border.pos - pane_area.x;
-
-        let mut server_frame = ratatui::buffer::Buffer::filled(
-            Rect::new(0, 0, pane_area.width, pane_area.height),
-            ratatui::buffer::Cell::new("."),
-        );
-        for y in 0..pane_area.height {
-            server_frame[(server_divider, y)].set_symbol("X");
-        }
-        let server_frame = crate::protocol::FrameData::from_ratatui_buffer_with_hyperlinks(
-            &server_frame,
+        // A backdrop of nothing but a marker, so anything else inside the pane
+        // area came from this client.
+        let backdrop = crate::protocol::FrameData::from_ratatui_buffer_with_hyperlinks(
+            &ratatui::buffer::Buffer::filled(
+                Rect::new(0, 0, area.width, area.height),
+                ratatui::buffer::Cell::new("."),
+            ),
             None,
             &[],
         );
-
-        // What a drag step does: move the divider, tell the server nothing.
-        let path = border.path.clone();
-        assert!(state.preview_split_ratio(&path, 0.75));
-
         let buffer = super::render_client_frame_over(
             &mut state,
             &TerminalRuntimeRegistry::new(),
             area,
-            Some(&server_frame),
+            Some(&backdrop),
         );
 
-        let leaked: Vec<(u16, u16)> = (pane_area.y..pane_area.y + pane_area.height)
-            .flat_map(|y| (pane_area.x..pane_area.x + pane_area.width).map(move |x| (x, y)))
-            .filter(|(x, y)| buffer[(*x, *y)].symbol() == "X")
+        let pane = state.view.terminal_area;
+        assert!(!state.view.split_borders.is_empty(), "the fixture is split");
+        let drawn: Vec<(u16, u16, String)> = (pane.y..pane.y + pane.height)
+            .flat_map(|y| (pane.x..pane.x + pane.width).map(move |x| (x, y)))
+            .filter(|(x, y)| buffer[(*x, *y)].symbol() != ".")
+            .map(|(x, y)| (x, y, buffer[(x, y)].symbol().to_string()))
             .collect();
 
         assert!(
-            leaked.is_empty(),
-            "the server's divider was copied in as pane content at {:?} — that \
-             is the second divider on screen during a drag",
-            leaked.first()
+            drawn.is_empty(),
+            "the client painted {} cells over the server's picture, first {:?}",
+            drawn.len(),
+            drawn.first()
         );
     }
 

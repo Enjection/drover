@@ -843,6 +843,7 @@ impl AppState {
                     self.workspace_press = None;
                     self.tab_press = None;
                     self.last_split_preview_at = None;
+                    self.preview_render_seq = None;
                     if let Some(pending) = self.pending_split_ratio.take() {
                         return Some(MouseAction::SetSplitRatio {
                             path: pending.path,
@@ -1540,48 +1541,28 @@ impl AppState {
         ratio: f32,
         now: std::time::Instant,
     ) -> bool {
-        // Roughly 30 a second: fast enough that the divider tracks the pointer,
-        // slow enough that a resize and a repaint fit between two of them.
-        const INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+        // If a frame never arrives, the divider must not freeze mid-drag.
+        const STALL: std::time::Duration = std::time::Duration::from_millis(100);
 
         if let Some(pending) = self.pending_split_ratio.as_mut() {
             if pending.path == path {
                 // The release reads this, so it always holds the newest ask
                 // even on a step that is not applied.
                 pending.ratio = ratio;
-                if self
+                let redrawn = self.preview_render_seq != Some(self.render_seq);
+                let stalled = self
                     .last_split_preview_at
-                    .is_some_and(|at| now.duration_since(at) < INTERVAL)
-                {
+                    .is_some_and(|at| now.duration_since(at) >= STALL);
+                if !redrawn && !stalled {
                     return true;
                 }
             }
         }
         self.last_split_preview_at = Some(now);
+        self.preview_render_seq = Some(self.render_seq);
 
         let Some(ws_idx) = self.active else {
             return false;
-        };
-        // Taken before the first step of the gesture moves anything, so it
-        // records where the panes were when the server last agreed — which is
-        // where the content it keeps sending comes from until the release.
-        let source_rects = match self.pending_split_ratio.as_ref() {
-            Some(pending) => pending.source_rects.clone(),
-            None => self
-                .workspaces
-                .get(ws_idx)
-                .and_then(crate::workspace::Workspace::active_tab)
-                .map(|tab| {
-                    // The same two steps `compute_pane_infos` takes, so these
-                    // are the rectangles the server actually drew into rather
-                    // than the bare layout's.
-                    crate::ui::pane_chrome_for(
-                        tab.layout.panes(self.view.terminal_area),
-                        self.pane_borders,
-                        self.pane_gaps,
-                    )
-                })
-                .unwrap_or_default(),
         };
         let applied = self
             .workspaces
@@ -1592,24 +1573,10 @@ impl AppState {
             self.pending_split_ratio = Some(crate::app::state::PendingSplitRatio {
                 path: path.to_vec(),
                 ratio,
-                source_rects,
             });
             self.layout_preview_dirty = true;
         }
         applied
-    }
-
-    /// Where each pane sits in the content the server is still sending.
-    ///
-    /// `None` when no drag is previewing, because then the two geometries are
-    /// the same and every pane's content is already at the coordinates it will
-    /// be drawn at.
-    pub(crate) fn preview_source_rects(
-        &self,
-    ) -> Option<&std::collections::HashMap<crate::layout::PaneId, Rect>> {
-        self.pending_split_ratio
-            .as_ref()
-            .map(|pending| &pending.source_rects)
     }
 
     /// Re-applies an in-progress drag over a freshly rebuilt projection.
@@ -1638,6 +1605,7 @@ impl AppState {
     pub(crate) fn clear_pending_split_ratio(&mut self) {
         self.pending_split_ratio = None;
         self.last_split_preview_at = None;
+        self.preview_render_seq = None;
     }
 
     fn mouse_pane_focus_action(&self, pane_id: crate::layout::PaneId) -> Option<MouseAction> {
@@ -3429,20 +3397,22 @@ mod tests {
         );
     }
 
-    /// A fast drag must not ask the rest of the system to keep up with it.
+    /// A drag moves the divider at whatever rate this machine is really
+    /// redrawing at, not at whatever rate the pointer reports.
     ///
     /// Each applied step resizes both panes' PTYs on the next render — a
     /// SIGWINCH and a full repaint per pane — and emits a `layout.updated`
     /// every attached client rebuilds and redraws for. A trackpad reports
-    /// motion far faster than that work finishes, so an unthrottled drag builds
-    /// a backlog: it lags, and the frames arriving describe a divider that has
-    /// already moved on.
+    /// motion several times faster than that work finishes. Pacing against a
+    /// fixed interval only moves the problem: pick it too high and a slow
+    /// machine still falls behind. Pacing against frames actually produced
+    /// debounces harder exactly when things are slower.
     ///
-    /// The pointer's newest answer is still recorded on every step, so the
-    /// release commits exactly where the drag ended rather than wherever the
-    /// last applied step happened to be.
+    /// The pointer's newest answer is recorded on every step regardless, so
+    /// the release commits where the drag ended rather than at the last step
+    /// that happened to be applied.
     #[test]
-    fn a_fast_drag_moves_the_divider_at_a_bounded_rate() {
+    fn a_drag_moves_the_divider_once_per_frame_actually_drawn() {
         let mut app = app_for_mouse_test();
         let (border, _row) = armed_split_drag(&mut app);
         let path = border.path.clone();
@@ -3454,20 +3424,22 @@ mod tests {
                 .first()
                 .map(|split| split.ratio)
         };
-
-        // Ten steps inside a single window, one millisecond apart.
-        for step in 0..10u64 {
+        let step = |app: &mut App, ratio: f32, ms: u64| {
             app.state.preview_split_ratio_at(
                 &path,
-                0.20 + 0.01 * step as f32,
-                start + std::time::Duration::from_millis(step),
+                ratio,
+                start + std::time::Duration::from_millis(ms),
             );
-        }
+        };
 
+        // Ten steps while nothing is drawn: only the first may land.
+        for index in 0..10u64 {
+            step(&mut app, 0.20 + 0.01 * index as f32, index);
+        }
         assert_eq!(
             ratio_now(&app),
             Some(0.20),
-            "only the first step of the window may reach the layout"
+            "without a frame in between, the divider must not move again"
         );
         assert_eq!(
             app.state
@@ -3478,13 +3450,21 @@ mod tests {
             "but the newest ask is kept, so the release lands where the pointer did"
         );
 
-        // Past the window, the divider catches up.
-        app.state.preview_split_ratio_at(
-            &path,
-            0.60,
-            start + std::time::Duration::from_millis(200),
+        // A frame goes out, and the next step is allowed through.
+        app.state.render_seq += 1;
+        step(&mut app, 0.40, 11);
+        assert_eq!(ratio_now(&app), Some(0.40));
+
+        // And if frames stop entirely the divider still moves, slowly, rather
+        // than freezing under the pointer.
+        step(&mut app, 0.50, 12);
+        assert_eq!(ratio_now(&app), Some(0.40), "still gated");
+        step(&mut app, 0.60, 11 + 100);
+        assert_eq!(
+            ratio_now(&app),
+            Some(0.60),
+            "the stall valve has to keep a drag alive when nothing is drawing"
         );
-        assert_eq!(ratio_now(&app), Some(0.60));
     }
 
     /// A drag step has to tell attached clients where the divider went.

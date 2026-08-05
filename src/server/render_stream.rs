@@ -403,6 +403,10 @@ pub(crate) fn render_virtual_with_runtime_registry(
     let pre_compute_suppresses_focused_terminal_cursor =
         !popup_visible && focused_terminal_suppresses_host_cursor(app_state, terminal_runtimes);
     if resize_panes {
+        // Only the foreground client's frame counts as a redraw: it is the one
+        // that carries the pane resize, and it is the rate a divider drag is
+        // paced against.
+        app_state.render_seq = app_state.render_seq.wrapping_add(1);
         crate::ui::compute_view_with_cell_size(app_state, terminal_runtimes, area, cell_size);
     } else {
         crate::ui::compute_view_without_resizing_panes(app_state, terminal_runtimes, area);

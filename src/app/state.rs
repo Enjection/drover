@@ -704,11 +704,6 @@ pub struct PendingSplitRatio {
     pub path: Vec<bool>,
     /// Ratio the pointer is currently asking for.
     pub ratio: f32,
-    /// Where each pane sat when the gesture began — which is where the content
-    /// the server keeps sending still comes from, since it is not told until
-    /// the pointer is released. Snapshotted once rather than recomputed per
-    /// frame: nothing moves it for the length of the drag.
-    pub source_rects: std::collections::HashMap<crate::layout::PaneId, Rect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1714,9 +1709,17 @@ pub struct AppState {
     pub pending_split_ratio: Option<PendingSplitRatio>,
     /// A preview has moved the divider and no client has been told yet.
     pub(crate) layout_preview_dirty: bool,
-    /// When the divider preview last moved, so a fast drag cannot outrun the
-    /// resize and repaint each move costs.
+    /// When the divider preview last moved, the safety valve for the frame
+    /// gate below: if no frame arrives at all, the divider must not freeze.
     pub(crate) last_split_preview_at: Option<std::time::Instant>,
+    /// Frames this server has rendered for its foreground client.
+    ///
+    /// The real redraw rate, whatever it happens to be right now. Pacing a
+    /// drag against it means a machine that is drawing slowly is asked for
+    /// less, instead of being handed work at a rate fixed in advance.
+    pub(crate) render_seq: u64,
+    /// The frame count when the divider preview last moved.
+    pub(crate) preview_render_seq: Option<u64>,
     pub collapsed_space_keys: std::collections::HashSet<String>,
     /// What the client should do with one federated connection, and to which.
     ///
@@ -2124,6 +2127,8 @@ impl AppState {
             pending_split_ratio: None,
             layout_preview_dirty: false,
             last_split_preview_at: None,
+            render_seq: 0,
+            preview_render_seq: None,
             collapsed_space_keys: std::collections::HashSet::new(),
             collapsed_group_keys: std::collections::HashSet::new(),
             request_connection_action: None,

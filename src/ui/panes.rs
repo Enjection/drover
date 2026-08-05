@@ -128,24 +128,6 @@ pub(crate) fn apply_pane_chrome(
         .collect()
 }
 
-/// The inner rectangle each pane is drawn into, for a layout and chrome
-/// settings.
-///
-/// The same two steps `compute_pane_infos` takes, exposed so a client can work
-/// out where a *different* layout put its panes — which is what tells it where
-/// the pane content it is being sent came from while a divider drag is
-/// previewing and the two layouts disagree.
-pub(crate) fn pane_chrome_for(
-    panes: Vec<PaneInfo>,
-    pane_borders: bool,
-    pane_gaps: bool,
-) -> std::collections::HashMap<crate::layout::PaneId, Rect> {
-    apply_pane_chrome(panes, pane_borders, pane_gaps)
-        .into_iter()
-        .map(|info| (info.id, pane_inner_rect(info.rect, info.borders)))
-        .collect()
-}
-
 fn runtime_for_tab_pane<'a>(
     terminal_runtimes: &'a TerminalRuntimeRegistry,
     tab: &'a crate::workspace::Tab,
@@ -342,31 +324,35 @@ pub(super) fn render_panes(
 
     let multi_pane = ws.layout.pane_count() > 1;
     let terminal_active = app.mode == Mode::Terminal;
-    let preview_sources = app.preview_source_rects();
+
+    // A client drawing its own chrome owns no PTY: the whole tab arrives from
+    // the owning server as one finished picture — panes, the borders between
+    // them and the dimming already applied. It goes in as a single rectangle
+    // rather than pane by pane, because splitting it up means re-deciding
+    // where each piece belongs from a layout that is a frame or two behind
+    // the one it was drawn with.
+    //
+    // Laying it in *here*, rather than over the completed picture, is what
+    // keeps the z-order honest: every overlay drawn after `render_panes`
+    // still lands on top of it. Compositing afterwards erased context menus,
+    // modals and dimming alike.
+    if let Some(backdrop) = backdrop {
+        backdrop.blit_into(frame, backdrop.area);
+    }
 
     for info in pane_infos {
-        // A client drawing its own chrome owns no PTY, so its pane content
-        // arrives from the server as a finished frame. Laying it in *here*,
-        // rather than over the completed picture, is what keeps the z-order
-        // honest: dimming below applies to it, and every overlay drawn after
-        // `render_panes` still lands on top of it. Compositing afterwards
-        // erased context menus, modals and dimming alike.
-        if app
-            .runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id)
-            .is_none()
+        // Dimming stays here even though the picture came finished: whether an
+        // unfocused pane is dimmed depends on the mode *this* client is in,
+        // which is not the mode the server rendered in.
+        if backdrop.is_some()
+            && app
+                .runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id)
+                .is_none()
+            && !info.is_focused
+            && multi_pane
+            && !terminal_active
         {
-            if let Some(backdrop) = backdrop {
-                // While a divider drag is previewing, this pane has already
-                // moved but the server's content has not, so it is copied from
-                // where the server put it rather than from where it is drawn.
-                let source = preview_sources
-                    .and_then(|rects| rects.get(&info.id).copied())
-                    .unwrap_or(info.inner_rect);
-                backdrop.blit_from_into(frame, source, info.inner_rect);
-                if !info.is_focused && multi_pane && !terminal_active {
-                    dim_rect(frame, info.inner_rect);
-                }
-            }
+            dim_rect(frame, info.inner_rect);
         }
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id) {
             let show_cursor = info.is_focused
@@ -414,7 +400,14 @@ pub(super) fn render_panes(
         }
     }
 
-    render_pane_borders(app, ws, pane_infos, split_borders, frame);
+    // A backdrop is a picture of this tab that the owning server already drew,
+    // borders and all. Drawing ours over it means the divider exists twice,
+    // from two layouts that only agree when neither is moving — during a drag
+    // the second one trails the first across the screen. The server's is the
+    // one the pane content is laid out around, so it is the one that is right.
+    if backdrop.is_none() {
+        render_pane_borders(app, ws, pane_infos, split_borders, frame);
+    }
 }
 
 pub(crate) fn popup_pane_rects(app: &AppState, area: Rect) -> Option<(Rect, Rect)> {
