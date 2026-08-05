@@ -25,7 +25,7 @@ Regenerate the numbers with `scripts/divergence_census.sh`.
 
 ## What this measures
 
-83 upstream-owned files, 537 hunks, total score 1525.
+83 upstream-owned files, 539 hunks, total score 1530.
 
 **68% of the risk is in six files.** That is the scope the seam should address:
 
@@ -67,7 +67,7 @@ plan exists for them.
 | `src/ui/sidebar.rs` | 39 | 200 | 5 | 195 |
 | `src/server/headless.rs` | 15 | 7 | 8 | 120 |
 | `src/client/mod.rs` | 22 | 106 | 5 | 110 |
-| `src/ui.rs` | 17 | 28 | 4 | 68 |
+| `src/ui.rs` | 19 | 28 | 4 | 76 |
 | `src/persist/restore.rs` | 48 | 37 | 1 | 48 |
 | `src/workspace.rs` | 17 | 3 | 2 | 34 |
 | `src/app/input/mouse.rs` | 22 | 19 | 2 | 44 |
@@ -103,7 +103,7 @@ plan exists for them.
 | `src/app/api/plugins/context.rs` | 3 | 2 | 1 | 3 |
 | `src/ui/dialogs.rs` | 3 | 0 | 1 | 3 |
 | `src/ui/navigator.rs` | 3 | 11 | 1 | 3 |
-| `src/ui/panes.rs` | 3 | 8 | 1 | 3 |
+| `src/ui/panes.rs` | 4 | 8 | 1 | 4 |
 | `src/app/worktrees.rs` | 1 | 1 | 3 | 3 |
 | `src/api/schema.rs` | 2 | 0 | 1 | 2 |
 | `src/workspace/aggregate.rs` | 2 | 0 | 1 | 2 |

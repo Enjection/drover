@@ -1520,6 +1520,27 @@ impl AppState {
         let Some(ws_idx) = self.active else {
             return false;
         };
+        // Taken before the first step of the gesture moves anything, so it
+        // records where the panes were when the server last agreed — which is
+        // where the content it keeps sending comes from until the release.
+        let source_rects = match self.pending_split_ratio.as_ref() {
+            Some(pending) => pending.source_rects.clone(),
+            None => self
+                .workspaces
+                .get(ws_idx)
+                .and_then(crate::workspace::Workspace::active_tab)
+                .map(|tab| {
+                    // The same two steps `compute_pane_infos` takes, so these
+                    // are the rectangles the server actually drew into rather
+                    // than the bare layout's.
+                    crate::ui::pane_chrome_for(
+                        tab.layout.panes(self.view.terminal_area),
+                        self.pane_borders,
+                        self.pane_gaps,
+                    )
+                })
+                .unwrap_or_default(),
+        };
         let applied = self
             .workspaces
             .get_mut(ws_idx)
@@ -1529,9 +1550,23 @@ impl AppState {
             self.pending_split_ratio = Some(crate::app::state::PendingSplitRatio {
                 path: path.to_vec(),
                 ratio,
+                source_rects,
             });
         }
         applied
+    }
+
+    /// Where each pane sits in the content the server is still sending.
+    ///
+    /// `None` when no drag is previewing, because then the two geometries are
+    /// the same and every pane's content is already at the coordinates it will
+    /// be drawn at.
+    pub(crate) fn preview_source_rects(
+        &self,
+    ) -> Option<&std::collections::HashMap<crate::layout::PaneId, Rect>> {
+        self.pending_split_ratio
+            .as_ref()
+            .map(|pending| &pending.source_rects)
     }
 
     /// Re-applies an in-progress drag over a freshly rebuilt projection.

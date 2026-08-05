@@ -128,6 +128,24 @@ pub(crate) fn apply_pane_chrome(
         .collect()
 }
 
+/// The inner rectangle each pane is drawn into, for a layout and chrome
+/// settings.
+///
+/// The same two steps `compute_pane_infos` takes, exposed so a client can work
+/// out where a *different* layout put its panes — which is what tells it where
+/// the pane content it is being sent came from while a divider drag is
+/// previewing and the two layouts disagree.
+pub(crate) fn pane_chrome_for(
+    panes: Vec<PaneInfo>,
+    pane_borders: bool,
+    pane_gaps: bool,
+) -> std::collections::HashMap<crate::layout::PaneId, Rect> {
+    apply_pane_chrome(panes, pane_borders, pane_gaps)
+        .into_iter()
+        .map(|info| (info.id, pane_inner_rect(info.rect, info.borders)))
+        .collect()
+}
+
 fn runtime_for_tab_pane<'a>(
     terminal_runtimes: &'a TerminalRuntimeRegistry,
     tab: &'a crate::workspace::Tab,
@@ -324,6 +342,7 @@ pub(super) fn render_panes(
 
     let multi_pane = ws.layout.pane_count() > 1;
     let terminal_active = app.mode == Mode::Terminal;
+    let preview_sources = app.preview_source_rects();
 
     for info in pane_infos {
         // A client drawing its own chrome owns no PTY, so its pane content
@@ -337,7 +356,13 @@ pub(super) fn render_panes(
             .is_none()
         {
             if let Some(backdrop) = backdrop {
-                backdrop.blit_into(frame, info.inner_rect);
+                // While a divider drag is previewing, this pane has already
+                // moved but the server's content has not, so it is copied from
+                // where the server put it rather than from where it is drawn.
+                let source = preview_sources
+                    .and_then(|rects| rects.get(&info.id).copied())
+                    .unwrap_or(info.inner_rect);
+                backdrop.blit_from_into(frame, source, info.inner_rect);
                 if !info.is_focused && multi_pane && !terminal_active {
                     dim_rect(frame, info.inner_rect);
                 }

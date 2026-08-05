@@ -704,6 +704,11 @@ pub struct PendingSplitRatio {
     pub path: Vec<bool>,
     /// Ratio the pointer is currently asking for.
     pub ratio: f32,
+    /// Where each pane sat when the gesture began — which is where the content
+    /// the server keeps sending still comes from, since it is not told until
+    /// the pointer is released. Snapshotted once rather than recomputed per
+    /// frame: nothing moves it for the length of the drag.
+    pub source_rects: std::collections::HashMap<crate::layout::PaneId, Rect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
