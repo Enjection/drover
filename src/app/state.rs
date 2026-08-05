@@ -1707,8 +1707,6 @@ pub struct AppState {
     /// kept here (projection rebuilds preserve every field they do not own)
     /// and re-applied until the gesture commits.
     pub pending_split_ratio: Option<PendingSplitRatio>,
-    /// A preview has moved the divider and no client has been told yet.
-    pub(crate) layout_preview_dirty: bool,
     /// When the divider preview last moved, the safety valve for the frame
     /// gate below: if no frame arrives at all, the divider must not freeze.
     pub(crate) last_split_preview_at: Option<std::time::Instant>,
@@ -2125,7 +2123,6 @@ impl AppState {
             worktree_directory: std::path::PathBuf::from("/tmp/herdr-worktrees"),
             chrome_width_override: None,
             pending_split_ratio: None,
-            layout_preview_dirty: false,
             last_split_preview_at: None,
             render_seq: 0,
             preview_render_seq: None,

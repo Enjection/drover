@@ -999,9 +999,18 @@ mod tests {
     /// The dim was applied inside the `if let Some(runtime)` arm of
     /// `render_panes`, so a client with no runtimes skipped it entirely and
     /// every pane looked focused. It now applies to the backdrop on the same
-    /// terms the server uses.
+    /// A picture the client did not draw is tinted as one piece.
+    ///
+    /// Whether to dim depends on the mode this client is in, which the server
+    /// does not know, so the client applies it. Which rectangle each pane
+    /// occupies is the picture's business, and the client's own answer to that
+    /// has proven able to disagree — leaving a lighter band down one side of a
+    /// dimmed pane at the width of some earlier divider position.
+    ///
+    /// The focused pane loses its bright patch. The cue survives anyway: the
+    /// picture already draws that pane's border in the accent colour.
     #[test]
-    fn an_unfocused_pane_dims_over_the_backdrop() {
+    fn a_backdrop_is_dimmed_as_one_piece() {
         let mut state = state();
         state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
         state.ensure_test_terminals();
@@ -1015,15 +1024,14 @@ mod tests {
             area,
         );
         let pane_area = state.view.terminal_area;
-        let mut filled =
-            ratatui::buffer::Buffer::empty(Rect::new(0, 0, pane_area.width, pane_area.height));
-        for y in 0..pane_area.height {
-            for x in 0..pane_area.width {
-                filled[(x, y)].set_symbol("x");
-            }
-        }
-        let backdrop =
-            crate::protocol::FrameData::from_ratatui_buffer_with_hyperlinks(&filled, None, &[]);
+        let backdrop = crate::protocol::FrameData::from_ratatui_buffer_with_hyperlinks(
+            &ratatui::buffer::Buffer::filled(
+                Rect::new(0, 0, pane_area.width, pane_area.height),
+                ratatui::buffer::Cell::new("x"),
+            ),
+            None,
+            &[],
+        );
 
         let rendered = super::render_client_frame_over(
             &mut state,
@@ -1032,32 +1040,36 @@ mod tests {
             Some(&backdrop),
         );
 
-        let unfocused = state
-            .view
-            .pane_infos
-            .iter()
-            .find(|info| !info.is_focused)
-            .expect("the split produced a second pane");
-        let probe = (unfocused.inner_rect.x, unfocused.inner_rect.y);
-        assert!(
-            rendered[probe]
-                .modifier
-                .contains(ratatui::style::Modifier::DIM),
-            "an unfocused pane's backdrop must be dimmed"
-        );
+        // Both panes, not just the unfocused one: the tint no longer depends
+        // on where this client thinks the divider is.
+        for info in &state.view.pane_infos {
+            let probe = (
+                info.inner_rect.x + info.inner_rect.width / 2,
+                info.inner_rect.y + info.inner_rect.height / 2,
+            );
+            assert!(
+                rendered[probe]
+                    .modifier
+                    .contains(ratatui::style::Modifier::DIM),
+                "pane at {:?} escaped the tint",
+                info.inner_rect
+            );
+        }
 
-        let focused = state
+        // And the column beside the divider, which is where the band appeared.
+        let widest = state
             .view
             .pane_infos
             .iter()
-            .find(|info| info.is_focused)
-            .expect("a focused pane exists");
-        let focused_probe = (focused.inner_rect.x, focused.inner_rect.y);
+            .map(|info| info.inner_rect)
+            .max_by_key(|rect| rect.x)
+            .expect("two panes");
+        let edge = (widest.x - 1, widest.y + 1);
         assert!(
-            !rendered[focused_probe]
+            rendered[edge]
                 .modifier
                 .contains(ratatui::style::Modifier::DIM),
-            "the focused pane must not be dimmed"
+            "the divider's own column has to be tinted with everything else"
         );
     }
 

@@ -729,7 +729,6 @@ impl App {
             // layout, not this server's own.
             chrome_width_override: None,
             pending_split_ratio: None,
-            layout_preview_dirty: false,
             last_split_preview_at: None,
             render_seq: 0,
             preview_render_seq: None,

@@ -338,22 +338,26 @@ pub(super) fn render_panes(
     // modals and dimming alike.
     if let Some(backdrop) = backdrop {
         backdrop.blit_into(frame, backdrop.area);
+        // Dimmed as one piece, not pane by pane.
+        //
+        // Whether to dim depends on the mode *this* client is in, which the
+        // server that drew the picture does not know, so the client has to
+        // apply it. But which rectangle each pane occupies is the picture's
+        // business, and the client's own answer to that has proven able to
+        // disagree with it — leaving a lighter band down one side of a dimmed
+        // pane, at the width of some earlier divider position, for as long as
+        // the disagreement lasted.
+        //
+        // Tinting the whole area cannot disagree with anything. What it costs
+        // is the focused pane staying bright, which is a weaker cue than it
+        // sounds: the picture already draws that pane's border in the accent
+        // colour, and that is what a glance actually lands on.
+        if multi_pane && !terminal_active {
+            dim_rect(frame, backdrop.area);
+        }
     }
 
     for info in pane_infos {
-        // Dimming stays here even though the picture came finished: whether an
-        // unfocused pane is dimmed depends on the mode *this* client is in,
-        // which is not the mode the server rendered in.
-        if backdrop.is_some()
-            && app
-                .runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id)
-                .is_none()
-            && !info.is_focused
-            && multi_pane
-            && !terminal_active
-        {
-            dim_rect(frame, info.inner_rect);
-        }
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id) {
             let show_cursor = info.is_focused
                 && terminal_active
