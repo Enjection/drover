@@ -1487,16 +1487,9 @@ mod tests {
         );
     }
 
-    /// A drag in progress must survive the projection being rebuilt.
-    ///
-    /// This client rebuilds its whole workspace list from the server's model
-    /// every time a poll changes anything, and during a drag the server is
-    /// still reporting the ratio from before the gesture — it is not told until
-    /// the pointer is released. Without the preview being re-applied, every
-    /// poll snapped the divider back and the drag fought the pointer.
+    /// A federated client with one server holding a tab split in two.
     #[cfg(unix)]
-    #[test]
-    fn a_dragged_divider_survives_a_stale_server_snapshot() {
+    fn two_pane_chrome() -> ClientChrome {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
         let app = crate::app::App::new(
             &crate::config::Config::default(),
@@ -1553,6 +1546,112 @@ mod tests {
             .unwrap()],
         );
         chrome.rebuild_projection();
+        chrome
+    }
+
+    /// The whole thing, through the path a real client actually takes.
+    ///
+    /// The unit-level test of this lives in `client::render` and passes, so if
+    /// two dividers still show on screen the difference is somewhere between
+    /// here and there: the drag arriving as host input, the projection
+    /// rebuilding underneath it, or `compose_frame` rather than a hand-built
+    /// render. This drives all of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_previewed_divider_is_the_only_one_the_composed_frame_shows() {
+        let mut chrome = two_pane_chrome();
+        chrome.state_mut().mode = crate::app::Mode::Terminal;
+        chrome.compute_view();
+
+        let pane_area = chrome.state().view.terminal_area;
+        let border = chrome.state().view.split_borders[0].clone();
+
+        // Everything the server draws that is *not* inside a pane is chrome —
+        // with borders and gaps on, the divider is two adjacent border columns,
+        // not one. Mark all of it, so any of it that leaks is caught.
+        let inners: Vec<ratatui::layout::Rect> = chrome
+            .state()
+            .view
+            .pane_infos
+            .iter()
+            .map(|info| info.inner_rect)
+            .collect();
+        let mut server_buffer = ratatui::buffer::Buffer::filled(
+            ratatui::layout::Rect::new(0, 0, pane_area.width, pane_area.height),
+            ratatui::buffer::Cell::new("."),
+        );
+        for y in 0..pane_area.height {
+            for x in 0..pane_area.width {
+                let absolute = ratatui::layout::Position::new(pane_area.x + x, pane_area.y + y);
+                if !inners.iter().any(|inner| inner.contains(absolute)) {
+                    server_buffer[(x, y)].set_symbol("X");
+                }
+            }
+        }
+        let server_frame = crate::protocol::FrameData::from_ratatui_buffer_with_hyperlinks(
+            &server_buffer,
+            None,
+            &[],
+        );
+
+        // Grab the divider and drag it, as host input, exactly as a real drag
+        // arrives.
+        let mut runtimes = crate::terminal::TerminalRuntimeRegistry::new();
+        let row = border.area.y + 1;
+        chrome.state_mut().handle_mouse(
+            &mut runtimes,
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: border.pos,
+                row,
+                modifiers: crossterm::event::KeyModifiers::empty(),
+            },
+        );
+        chrome.state_mut().handle_mouse(
+            &mut runtimes,
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
+                column: border.pos + 12,
+                row,
+                modifiers: crossterm::event::KeyModifiers::empty(),
+            },
+        );
+        // The poll that lands mid-drag, still carrying the old ratio.
+        chrome.rebuild_projection();
+        chrome.compute_view();
+
+        let composed = chrome.compose_frame(&server_frame);
+
+        let leaked: Vec<(u16, u16)> = composed
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| cell.symbol == "X")
+            .map(|(index, _)| {
+                let index = index as u16;
+                (index % composed.width, index / composed.width)
+            })
+            .collect();
+
+        assert!(
+            leaked.is_empty(),
+            "the server's divider is still on screen at {:?} — {} cells of it",
+            leaked.first(),
+            leaked.len()
+        );
+    }
+
+    /// A drag in progress must survive the projection being rebuilt.
+    ///
+    /// This client rebuilds its whole workspace list from the server's model
+    /// every time a poll changes anything, and during a drag the server is
+    /// still reporting the ratio from before the gesture — it is not told until
+    /// the pointer is released. Without the preview being re-applied, every
+    /// poll snapped the divider back and the drag fought the pointer.
+    #[cfg(unix)]
+    #[test]
+    fn a_dragged_divider_survives_a_stale_server_snapshot() {
+        let mut chrome = two_pane_chrome();
 
         let ratio_now = |chrome: &ClientChrome| {
             chrome.state().workspaces[0].tabs[0]
