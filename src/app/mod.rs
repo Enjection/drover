@@ -728,6 +728,7 @@ impl App {
             // Client-driven, never persisted: it describes an attached client's
             // layout, not this server's own.
             chrome_width_override: None,
+            pending_split_ratio: None,
             // Not restored from the snapshot: folds span servers, so no single
             // server's session can own them.
             collapsed_group_keys: std::collections::HashSet::new(),

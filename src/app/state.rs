@@ -692,6 +692,20 @@ pub struct WorktreeCreateState {
     pub creating: bool,
 }
 
+/// A split ratio a drag has applied locally and not yet committed.
+///
+/// Deliberately holds no workspace or tab index: those are rebuilt from the
+/// server's model on every projection rebuild and would go stale mid-gesture.
+/// A drag can only target the active tab, so re-applying to whatever is active
+/// now is both simpler and correct.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingSplitRatio {
+    /// Path from the layout root to the split being dragged.
+    pub path: Vec<bool>,
+    /// Ratio the pointer is currently asking for.
+    pub ratio: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeRemoveState {
     pub workspace_id: String,
@@ -1683,6 +1697,16 @@ pub struct AppState {
     /// and persisting it would overwrite what the user chose when using this
     /// server directly.
     pub chrome_width_override: Option<u16>,
+    /// Split ratio a drag in progress has applied but not yet committed.
+    ///
+    /// The divider is chrome, so it follows the pointer immediately instead of
+    /// waiting for the owning server to answer — the same reasoning as the
+    /// selection cursor in `focus_workspace_idx_via_api`. A client that draws
+    /// its own chrome rebuilds its whole projection from the server's model on
+    /// every poll, which would undo that on the next frame, so the value is
+    /// kept here (projection rebuilds preserve every field they do not own)
+    /// and re-applied until the gesture commits.
+    pub pending_split_ratio: Option<PendingSplitRatio>,
     pub collapsed_space_keys: std::collections::HashSet<String>,
     /// What the client should do with one federated connection, and to which.
     ///
@@ -2087,6 +2111,7 @@ impl AppState {
             worktree_remove: None,
             worktree_directory: std::path::PathBuf::from("/tmp/herdr-worktrees"),
             chrome_width_override: None,
+            pending_split_ratio: None,
             collapsed_space_keys: std::collections::HashSet::new(),
             collapsed_group_keys: std::collections::HashSet::new(),
             request_connection_action: None,

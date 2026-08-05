@@ -790,7 +790,10 @@ impl AppState {
                             };
                             let ratio = ratio.clamp(0.1, 0.9);
                             let path = path.clone();
-                            return Some(MouseAction::SetSplitRatio { path, ratio });
+                            // Moves now, commits on release. Committing here
+                            // instead cost a blocking round trip per column.
+                            self.preview_split_ratio(&path, ratio);
+                            return None;
                         }
                         DragTarget::PaneScrollbar {
                             pane_id,
@@ -823,6 +826,31 @@ impl AppState {
             }
 
             MouseEventKind::Up(MouseButton::Left) => {
+                // A divider release is answered before anything else can
+                // swallow it. The branches below return early — the selection
+                // one whenever any selection is live, which is an ordinary
+                // state to be in — and a swallowed release left the preview
+                // applied locally while the server was never told, so the
+                // divider froze where it was dropped and moved back on the next
+                // reconnect.
+                if matches!(
+                    self.drag,
+                    Some(DragState {
+                        target: DragTarget::PaneSplit { .. },
+                    })
+                ) {
+                    self.drag = None;
+                    self.workspace_press = None;
+                    self.tab_press = None;
+                    if let Some(pending) = self.pending_split_ratio.take() {
+                        return Some(MouseAction::SetSplitRatio {
+                            path: pending.path,
+                            ratio: pending.ratio,
+                        });
+                    }
+                    return None;
+                }
+
                 // Mouse-up either finishes a drag selection or releases after a
                 // double-click word selection; the latter is already finalized.
                 if let Some(selection) = self.selection.as_ref() {
@@ -1482,6 +1510,57 @@ impl AppState {
             .or_else(|| self.pane_frame_at(col, row))
     }
 
+    /// Moves a split divider now, without asking the server that owns it.
+    ///
+    /// The divider is chrome, and chrome is client-owned. Committing every
+    /// intermediate position instead meant one blocking round trip per column
+    /// crossed, which is both the slowness and the reason the resting ratio was
+    /// whichever racing request the server applied last.
+    pub(crate) fn preview_split_ratio(&mut self, path: &[bool], ratio: f32) -> bool {
+        let Some(ws_idx) = self.active else {
+            return false;
+        };
+        let applied = self
+            .workspaces
+            .get_mut(ws_idx)
+            .and_then(crate::workspace::Workspace::active_tab_mut)
+            .is_some_and(|tab| tab.layout.set_ratio_at(path, ratio));
+        if applied {
+            self.pending_split_ratio = Some(crate::app::state::PendingSplitRatio {
+                path: path.to_vec(),
+                ratio,
+            });
+        }
+        applied
+    }
+
+    /// Re-applies an in-progress drag over a freshly rebuilt projection.
+    ///
+    /// A client drawing its own chrome replaces its workspaces from the
+    /// server's model on every poll, so without this the divider snaps back to
+    /// the server's older value between frames and the drag looks like it is
+    /// fighting the pointer.
+    pub(crate) fn reapply_pending_split_ratio(&mut self) {
+        let Some(pending) = self.pending_split_ratio.clone() else {
+            return;
+        };
+        let Some(ws_idx) = self.active else {
+            return;
+        };
+        if let Some(tab) = self
+            .workspaces
+            .get_mut(ws_idx)
+            .and_then(crate::workspace::Workspace::active_tab_mut)
+        {
+            tab.layout.set_ratio_at(&pending.path, pending.ratio);
+        }
+    }
+
+    /// Ends the preview. The committed ratio governs from here.
+    pub(crate) fn clear_pending_split_ratio(&mut self) {
+        self.pending_split_ratio = None;
+    }
+
     fn mouse_pane_focus_action(&self, pane_id: crate::layout::PaneId) -> Option<MouseAction> {
         let ws_idx = self.active?;
         (self
@@ -1632,6 +1711,10 @@ impl AppState {
         self.workspace_press = None;
         self.tab_press = None;
         self.drag = None;
+        // The gesture this abandons may have been a divider drag. Its preview
+        // outliving it would keep overriding the server on every projection
+        // rebuild, freezing the divider where the drag was interrupted.
+        self.clear_pending_split_ratio();
         self.context_menu = None;
         self.right_click_passthrough = Some(RightClickPassthroughGesture {
             pane_info: info,
@@ -2034,6 +2117,7 @@ mod tests {
     use crate::app::input::modal::handle_context_menu_key;
     use crate::{
         app::state::{ContextMenuKind, ContextMenuState, MenuListState, Mode, ViewLayout},
+        app::App,
         detect::{Agent, AgentState},
         workspace::Workspace,
     };
@@ -3133,6 +3217,181 @@ mod tests {
         for (_terminal_id, runtime) in runtimes {
             runtime.shutdown();
         }
+    }
+
+    /// Arms a split drag and returns the app, the border it grabbed, and the
+    /// row to drag along. Shared by the tests that count what a drag costs.
+    fn armed_split_drag(app: &mut App) -> (crate::layout::SplitBorder, u16) {
+        app.state.workspaces = vec![Workspace::test_new("test")];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.workspaces[0].test_split(Direction::Horizontal);
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let border = app.state.view.split_borders[0].clone();
+        let row = border.area.y.saturating_add(1);
+        app.state.handle_mouse(
+            &mut app.terminal_runtimes,
+            mouse(MouseEventKind::Down(MouseButton::Left), border.pos, row),
+        );
+        (border, row)
+    }
+
+    /// Counts the commits a ten-column drag produces, plus the release.
+    fn split_commits_for_drag(app: &mut App) -> (usize, Option<f32>) {
+        let (border, row) = armed_split_drag(app);
+        let mut commits = 0;
+        let mut last = None;
+        let mut record = |action: Option<MouseAction>| {
+            if let Some(MouseAction::SetSplitRatio { ratio, .. }) = action {
+                commits += 1;
+                last = Some(ratio);
+            }
+        };
+        for step in 1..=10u16 {
+            record(app.state.handle_mouse(
+                &mut app.terminal_runtimes,
+                mouse(
+                    MouseEventKind::Drag(MouseButton::Left),
+                    border.pos.saturating_add(step),
+                    row,
+                ),
+            ));
+        }
+        record(app.state.handle_mouse(
+            &mut app.terminal_runtimes,
+            mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                border.pos.saturating_add(10),
+                row,
+            ),
+        ));
+        (commits, last)
+    }
+
+    /// A drag is one gesture, so it is one commit — not one per column crossed.
+    ///
+    /// Every commit is a blocking round trip to the owning server
+    /// (`ClientApiTransport::call` opens a connection and waits for the reply on
+    /// the client's own event loop), so a per-column commit made an aggressive
+    /// drag over a remote peer cost one WAN round trip per column, stalled the
+    /// loop for the whole gesture, and left the resting ratio at whichever
+    /// racing request the server happened to apply last.
+    #[test]
+    fn a_split_drag_asks_the_server_once_for_the_whole_gesture() {
+        let mut app = app_for_mouse_test();
+        let (commits, last) = split_commits_for_drag(&mut app);
+
+        assert_eq!(
+            commits, 1,
+            "a drag must commit once, on release, not once per column"
+        );
+
+        // Grabbed exactly on the divider, so the grab offset is zero and the
+        // released ratio is just where the pointer ended up in the split area.
+        let mut expected = app_for_mouse_test();
+        let (border, _row) = armed_split_drag(&mut expected);
+        let released_at = border.pos.saturating_add(10);
+        let want = (released_at.saturating_sub(border.area.x) as f32
+            / border.area.width.max(1) as f32)
+            .clamp(0.1, 0.9);
+        assert_eq!(
+            last,
+            Some(want),
+            "the one commit must carry the ratio the pointer was released at"
+        );
+    }
+
+    /// The divider is chrome, so it moves on the drag itself rather than
+    /// waiting for the owning server to answer. Over a federated peer the
+    /// answer is a blocking round trip away, and waiting for it is what made an
+    /// aggressive drag feel like it was fighting the pointer.
+    #[test]
+    fn a_split_divider_follows_the_pointer_without_asking_the_server() {
+        let mut app = app_for_mouse_test();
+        let (border, row) = armed_split_drag(&mut app);
+        let before = root_layout_ratio(&capture_snapshot(&app.state));
+
+        let action = app.state.handle_mouse(
+            &mut app.terminal_runtimes,
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                border.pos.saturating_add(6),
+                row,
+            ),
+        );
+
+        assert!(
+            action.is_none(),
+            "a drag step must not commit; only the release does"
+        );
+        assert_ne!(
+            before,
+            root_layout_ratio(&capture_snapshot(&app.state)),
+            "the divider must have moved locally already"
+        );
+        assert!(
+            app.state.pending_split_ratio.is_some(),
+            "the moved-but-uncommitted ratio has to be remembered so a \
+             projection rebuild cannot undo it"
+        );
+    }
+
+    /// Once the gesture commits, the server's value governs again — otherwise
+    /// the preview would keep overwriting whatever anyone else does to the tab.
+    #[test]
+    fn a_released_split_drag_stops_previewing() {
+        let mut app = app_for_mouse_test();
+        let (commits, _) = split_commits_for_drag(&mut app);
+
+        assert_eq!(commits, 1);
+        assert!(
+            app.state.pending_split_ratio.is_none(),
+            "releasing must hand the ratio back to the server"
+        );
+    }
+
+    /// Releasing a split drag commits it even when a selection is still live.
+    ///
+    /// Mouse-up hands the whole event to the selection branch first and returns
+    /// from it, so a divider released while text happened to be selected
+    /// somewhere never reached the commit at all: the preview stuck locally,
+    /// the server was never told, and the divider snapped back on the next
+    /// reconnect. Text selected earlier in a pane is an ordinary state to be in.
+    #[test]
+    fn a_split_drag_still_commits_when_a_selection_is_live() {
+        let mut app = app_for_mouse_test();
+        let (border, row) = armed_split_drag(&mut app);
+        app.state.handle_mouse(
+            &mut app.terminal_runtimes,
+            mouse(
+                MouseEventKind::Drag(MouseButton::Left),
+                border.pos.saturating_add(6),
+                row,
+            ),
+        );
+
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let mut selection = crate::selection::Selection::range(pane_id, 0, 0, 4, None);
+        assert!(selection.finish());
+        app.state.selection = Some(selection);
+
+        let action = app.state.handle_mouse(
+            &mut app.terminal_runtimes,
+            mouse(
+                MouseEventKind::Up(MouseButton::Left),
+                border.pos.saturating_add(6),
+                row,
+            ),
+        );
+
+        assert!(
+            matches!(action, Some(MouseAction::SetSplitRatio { .. })),
+            "the release must still reach the server"
+        );
+        assert!(
+            app.state.pending_split_ratio.is_none(),
+            "and must stop previewing, or the divider is frozen locally forever"
+        );
     }
 
     #[test]

@@ -904,6 +904,11 @@ impl ClientChrome {
         let focused = self.focused_handle.clone();
         let state = std::mem::replace(self.state_mut(), crate::app::AppState::projected());
         *self.state_mut() = merge_sessions_with_state(state, sessions, focused).merged;
+        // The workspaces just came back from the server's model, which during a
+        // drag still reports the ratio from before the gesture — it is not told
+        // until the pointer is released. Put the pointer's answer back, or every
+        // poll snaps the divider away from where the user is holding it.
+        self.state_mut().reapply_pending_split_ratio();
     }
 
     fn compute_view(&mut self) {
@@ -1479,6 +1484,109 @@ mod tests {
                 RoutedInput::Forward { .. } | RoutedInput::Refused { .. }
             ),
             "a plain key must still reach the pane"
+        );
+    }
+
+    /// A drag in progress must survive the projection being rebuilt.
+    ///
+    /// This client rebuilds its whole workspace list from the server's model
+    /// every time a poll changes anything, and during a drag the server is
+    /// still reporting the ratio from before the gesture — it is not told until
+    /// the pointer is released. Without the preview being re-applied, every
+    /// poll snapped the divider back and the drag fought the pointer.
+    #[cfg(unix)]
+    #[test]
+    fn a_dragged_divider_survives_a_stale_server_snapshot() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut chrome = ClientChrome::connect_interactive(
+            &[PeerSpec {
+                handle: "home".into(),
+                api_socket: "/nonexistent/split.sock".into(),
+                origin: ServerOrigin::local(None),
+            }],
+            Box::new(app),
+            (120, 40),
+        )
+        .expect("an unreachable peer is not an error");
+
+        let model = &mut chrome.federation.server_mut("home").unwrap().model;
+        let pane = |id: &str, focused: bool| {
+            serde_json::json!({
+                "pane_id": id, "terminal_id": format!("{id}-t"),
+                "workspace_id": "w", "tab_id": "w:t", "focused": focused,
+                "agent_status": "unknown", "revision": 0
+            })
+        };
+        let rect = |x: u16, w: u16| serde_json::json!({"x": x, "y": 0, "width": w, "height": 40});
+        model.reset_to_snapshot(
+            vec![serde_json::from_value(serde_json::json!({
+                "workspace_id": "w", "number": 1, "label": "w", "focused": true,
+                "pane_count": 2, "tab_count": 1, "active_tab_id": "w:t",
+                "agent_status": "unknown"
+            }))
+            .unwrap()],
+            vec![serde_json::from_value(serde_json::json!({
+                "tab_id": "w:t", "workspace_id": "w", "number": 1, "label": "1",
+                "focused": true, "pane_count": 2, "agent_status": "unknown"
+            }))
+            .unwrap()],
+            vec![
+                serde_json::from_value(pane("l", true)).unwrap(),
+                serde_json::from_value(pane("r", false)).unwrap(),
+            ],
+            vec![serde_json::from_value(serde_json::json!({
+                "workspace_id": "w", "tab_id": "w:t", "zoomed": false,
+                "area": rect(0, 100), "focused_pane_id": "l",
+                "panes": [
+                    {"pane_id": "l", "focused": true,  "rect": rect(0, 50)},
+                    {"pane_id": "r", "focused": false, "rect": rect(50, 50)},
+                ],
+                "splits": [],
+            }))
+            .unwrap()],
+        );
+        chrome.rebuild_projection();
+
+        let ratio_now = |chrome: &ClientChrome| {
+            chrome.state().workspaces[0].tabs[0]
+                .layout
+                .splits(ratatui::layout::Rect::new(0, 0, 100, 40))
+                .first()
+                .map(|border| border.ratio)
+        };
+        let before = ratio_now(&chrome).expect("the projected tab is split in two");
+
+        // What a drag step does: move it here, tell nobody yet.
+        let path = chrome.state().workspaces[0].tabs[0]
+            .layout
+            .splits(ratatui::layout::Rect::new(0, 0, 100, 40))[0]
+            .path
+            .clone();
+        assert!(chrome.state_mut().preview_split_ratio(&path, 0.8));
+        assert_ne!(Some(before), ratio_now(&chrome), "the preview must apply");
+
+        // The poll that arrives mid-drag still carries the old ratio.
+        chrome.rebuild_projection();
+
+        assert_eq!(
+            ratio_now(&chrome),
+            Some(0.8),
+            "a rebuild during the drag must not undo what the pointer did"
+        );
+
+        chrome.state_mut().clear_pending_split_ratio();
+        chrome.rebuild_projection();
+        assert_eq!(
+            ratio_now(&chrome),
+            Some(before),
+            "once the gesture is over the server's value governs again"
         );
     }
 
