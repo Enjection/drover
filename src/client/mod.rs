@@ -23,6 +23,8 @@ pub(crate) mod config_ownership;
 pub(crate) mod cursor;
 #[cfg(test)]
 pub(crate) mod drag;
+#[cfg(all(test, unix))]
+pub(crate) mod event_fixture;
 pub(crate) mod federated_client;
 pub(crate) mod federated_runner;
 pub(crate) mod federation;

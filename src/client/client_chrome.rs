@@ -1597,6 +1597,80 @@ mod tests {
         );
     }
 
+    /// A quiet server must not throttle a busy one.
+    ///
+    /// Finding out that a peer has nothing to say costs a read timeout, and the
+    /// drain used to pay that for every peer on every pass. With two servers,
+    /// one streaming and one idle, the idle one consumed the whole budget and
+    /// the streaming one gave up about two events per call however long its
+    /// backlog was — so a burst arrived in slow motion, well after whatever
+    /// caused it.
+    #[cfg(unix)]
+    #[test]
+    fn a_quiet_server_does_not_slow_the_drain_of_a_busy_one() {
+        use crate::client::event_fixture::{workspace_created, EventStreamFixture};
+
+        let busy = EventStreamFixture::start("busy");
+        let quiet = EventStreamFixture::start("quiet");
+
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut chrome = ClientChrome::connect_interactive(
+            &[
+                PeerSpec {
+                    handle: "busy".into(),
+                    api_socket: busy.path().to_path_buf(),
+                    origin: ServerOrigin::local(None),
+                },
+                PeerSpec {
+                    handle: "quiet".into(),
+                    api_socket: quiet.path().to_path_buf(),
+                    origin: ServerOrigin::local(None),
+                },
+            ],
+            Box::new(app),
+            (120, 40),
+        )
+        .expect("both fixtures answer the handshake");
+
+        busy.wait_until_subscribed();
+        quiet.wait_until_subscribed();
+
+        // Sized to the socket buffer: a unix stream holds about 8KB before the
+        // writer blocks, and nothing has read a byte yet.
+        const SENT: usize = 16;
+        for index in 0..SENT {
+            busy.push(workspace_created(&format!("w{index}")));
+        }
+
+        busy.wait_until_written(SENT);
+
+        // One poll, the same budget the client loop uses.
+        let _ = chrome
+            .poll(std::time::Duration::from_millis(2))
+            .expect("neither peer is lost");
+
+        let drained = chrome
+            .federation
+            .server_mut("busy")
+            .expect("the busy server")
+            .model
+            .workspaces()
+            .len();
+
+        assert!(
+            drained > 4,
+            "one poll drained {drained} of {SENT} events — a quiet peer is \
+             still spending the budget on the busy one's behalf"
+        );
+    }
+
     /// This client's layout is the server's, always, with no local override
     /// allowed to outlive a rebuild.
     ///
