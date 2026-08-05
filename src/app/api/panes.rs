@@ -1161,6 +1161,11 @@ impl App {
             _ => terminal.clear_manual_label(),
         }
         self.state.mark_session_dirty();
+        // The label is a field of `PaneInfo`, so the channel that says a pane
+        // changed is how everyone other than the caller finds out. Tab and
+        // workspace renames have always announced themselves; this one did not,
+        // so the new name reached whoever typed it and no one else.
+        self.emit_pane_updated(ws_idx, pane_id);
         let pane = self.pane_info(ws_idx, pane_id).unwrap();
 
         encode_success(id, ResponseResult::PaneInfo { pane })
@@ -2192,6 +2197,47 @@ mod tests {
         assert_eq!(error.error.code, "invalid_key");
         assert_eq!(error.error.message, format!("unsupported key {raw_key}"));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Renaming a pane has to say so, like renaming a tab or a space does.
+    ///
+    /// A client that draws its own chrome learns a pane's label from
+    /// `PaneInfo`, which reaches it on `pane.updated`. This handler changed the
+    /// label and told nobody, so the rename showed up for whoever typed it —
+    /// the response carries the new `PaneInfo` — and nowhere else, until
+    /// something unrelated happened to that pane.
+    #[test]
+    fn renaming_a_pane_tells_everyone_watching() {
+        let hub = crate::api::EventHub::default();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(&Config::default(), true, None, api_rx, hub.clone());
+        app.state.workspaces = vec![Workspace::test_new("rename")];
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let public_pane_id = app.public_pane_id(0, pane_id).expect("pane id");
+        let before = hub.events_after(0).len() as u64;
+
+        app.handle_pane_rename(
+            "req".into(),
+            PaneRenameParams {
+                pane_id: public_pane_id.clone(),
+                label: Some("build".into()),
+            },
+        );
+
+        let labelled = hub.events_after(before).into_iter().any(|(_, event)| {
+            matches!(
+                &event.data,
+                crate::api::schema::EventData::PaneUpdated { pane }
+                    if pane.pane_id == public_pane_id
+                        && pane.label.as_deref() == Some("build")
+            )
+        });
+        assert!(
+            labelled,
+            "a rename nobody is told about is a rename only its author can see"
+        );
     }
 
     fn app_with_linked_worktree() -> App {

@@ -772,11 +772,24 @@ impl ClientChrome {
         let mut changed = false;
         let mut lost: Vec<(String, String)> = Vec::new();
 
+        // A peer with nothing to say costs the full read timeout to establish
+        // that, and asking it again inside the same budget just spends the
+        // budget again. Two servers, one busy and one quiet, and the quiet one
+        // took the whole allowance: the busy one drained about two events per
+        // call however long its backlog was, so a burst arrived in slow motion
+        // long after whatever caused it. Ask each peer once, then keep draining
+        // only the ones that had something — those reads come out of a buffer
+        // and cost nothing.
+        let mut exhausted = vec![false; self.peers.len()];
+
         'outer: loop {
             let mut progressed = false;
-            for peer in &mut self.peers {
+            for (index, peer) in self.peers.iter_mut().enumerate() {
                 if std::time::Instant::now() >= deadline {
                     break 'outer;
+                }
+                if exhausted[index] {
+                    continue;
                 }
                 let Some(source) = peer.source.as_mut() else {
                     continue;
@@ -789,7 +802,7 @@ impl ClientChrome {
                         changed |= applied;
                         progressed = true;
                     }
-                    Ok(None) => {}
+                    Ok(None) => exhausted[index] = true,
                     // One server dropping must not take the sidebar with it, so
                     // it is recorded and the rest keep going.
                     Err(err) => {

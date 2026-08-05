@@ -25,7 +25,7 @@ Regenerate the numbers with `scripts/divergence_census.sh`.
 
 ## What this measures
 
-83 upstream-owned files, 540 hunks, total score 1529.
+83 upstream-owned files, 542 hunks, total score 1533.
 
 **68% of the risk is in six files.** That is the scope the seam should address:
 
@@ -75,7 +75,7 @@ plan exists for them.
 | `src/app/api.rs` | 13 | 15 | 2 | 26 |
 | `src/server/render_stream.rs` | 14 | 7 | 2 | 28 |
 | `src/app/input/navigate.rs` | 5 | 9 | 5 | 25 |
-| `src/app/api/panes.rs` | 11 | 11 | 2 | 22 |
+| `src/app/api/panes.rs` | 13 | 11 | 2 | 26 |
 | `src/protocol/wire.rs` | 11 | 9 | 2 | 22 |
 | `src/api/schema/tests.rs` | 9 | 0 | 2 | 18 |
 | `src/pane.rs` | 3 | 0 | 6 | 18 |
