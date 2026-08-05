@@ -177,12 +177,13 @@ impl App {
         self.dispatch_deferred_runtime_mutation(id, Method::WorktreeCreate(params))
     }
 
+    /// Awaits its answer: the dialog reports the failure back to the user.
     pub(crate) fn runtime_worktree_open(
         &mut self,
         id: &'static str,
         params: WorktreeOpenParams,
     ) -> String {
-        self.dispatch_runtime_mutation(id, Method::WorktreeOpen(params))
+        self.dispatch_api_request_awaiting(id, Method::WorktreeOpen(params))
     }
 
     pub(crate) fn runtime_worktree_remove_deferred(

@@ -25,7 +25,19 @@ const LOCAL_API_SERVER_HANDLE: &str = "local";
 
 /// Outbound semantic API requests from a projected client, keyed by server handle.
 pub(crate) trait ApiRequestTransport: Send {
+    /// Sends an action whose answer nobody reads.
+    ///
+    /// Implementations must return promptly: this runs on the caller's event
+    /// loop, which is also the loop that reads input and draws frames.
     fn dispatch(&mut self, handle: &str, request: crate::api::schema::Request) -> String;
+
+    /// Sends an action and waits for its answer.
+    ///
+    /// Only for the few callers that read one — a dialog reporting why the
+    /// thing it asked for failed. Everything else uses [`Self::dispatch`].
+    fn dispatch_awaiting(&mut self, handle: &str, request: crate::api::schema::Request) -> String {
+        self.dispatch(handle, request)
+    }
 
     fn dispatch_deferred(
         &mut self,
@@ -102,6 +114,26 @@ impl App {
             Some(transport) => transport.dispatch(handle, request),
             None if handle == LOCAL_API_SERVER_HANDLE => self.handle_api_request(request),
             None => Self::unavailable_api_transport_response(request.id, handle),
+        }
+    }
+
+    /// As [`Self::dispatch_api_request`], for the callers that read the answer.
+    ///
+    /// Without a transport this is the same call: a server handling its own
+    /// request answers immediately. Across one it is a round trip, so it
+    /// belongs only where a person is waiting for the result anyway.
+    pub(crate) fn dispatch_api_request_awaiting(
+        &mut self,
+        id: &'static str,
+        method: crate::api::schema::Method,
+    ) -> String {
+        let request = crate::api::schema::Request {
+            id: id.to_string(),
+            method,
+        };
+        match self.api_request_transport.as_mut() {
+            Some(transport) => transport.dispatch_awaiting(LOCAL_API_SERVER_HANDLE, request),
+            None => self.handle_api_request(request),
         }
     }
 
