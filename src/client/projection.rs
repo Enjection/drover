@@ -845,4 +845,62 @@ mod tests {
             Some("beta/ws")
         );
     }
+
+    /// The geometry a server reports has to survive the trip into this
+    /// client's layout unchanged.
+    ///
+    /// The server sends pane rectangles; this client turns them back into a
+    /// split tree and then lays that tree out again to decide where its own
+    /// chrome goes. If the round trip is lossy the two disagree by a column
+    /// or two — permanently, until the ratio next changes — and everything
+    /// the client paints from its own layout sits slightly off the picture
+    /// the server drew.
+    #[test]
+    fn a_reported_layout_lays_back_out_exactly_where_it_was_reported() {
+        use ratatui::layout::Rect;
+
+        // The real thing: the server's area is the client's pane area, and the
+        // ratio is whatever a drag happened to leave behind.
+        let area = crate::api::schema::PaneLayoutRect {
+            x: 26,
+            y: 1,
+            width: 321,
+            height: 84,
+        };
+        for first_width in [1u16, 32, 133, 160, 161, 207, 319] {
+            let left = PaneId::alloc();
+            let right = PaneId::alloc();
+            let placed = vec![
+                (
+                    left,
+                    crate::api::schema::PaneLayoutRect {
+                        width: first_width,
+                        ..area
+                    },
+                ),
+                (
+                    right,
+                    crate::api::schema::PaneLayoutRect {
+                        x: area.x + first_width,
+                        width: area.width - first_width,
+                        ..area
+                    },
+                ),
+            ];
+
+            let tree = layout_tree(&placed, area).expect("two panes make a split");
+            let layout = crate::layout::TileLayout::from_saved(tree, left);
+            let laid_out = layout.panes(Rect::new(area.x, area.y, area.width, area.height));
+
+            let got = laid_out
+                .iter()
+                .find(|info| info.id == left)
+                .map(|info| info.rect.width);
+            assert_eq!(
+                got,
+                Some(first_width),
+                "a split reported {first_width} wide came back {got:?} wide"
+            );
+        }
+    }
 }
