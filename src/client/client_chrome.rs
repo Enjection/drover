@@ -904,11 +904,15 @@ impl ClientChrome {
         let focused = self.focused_handle.clone();
         let state = std::mem::replace(self.state_mut(), crate::app::AppState::projected());
         *self.state_mut() = merge_sessions_with_state(state, sessions, focused).merged;
-        // The workspaces just came back from the server's model, which during a
-        // drag still reports the ratio from before the gesture — it is not told
-        // until the pointer is released. Put the pointer's answer back, or every
-        // poll snaps the divider away from where the user is holding it.
-        self.state_mut().reapply_pending_split_ratio();
+        // Whatever came back is the layout, full stop. A divider drag belongs
+        // to the server — the press lands in the pane area and is forwarded —
+        // so there is nothing local worth preserving here, and preserving it
+        // was actively wrong: with an overlay up this client captures pointer
+        // input over the pane too, so it can arm a drag whose release then goes
+        // missing. Re-applying that orphan after every rebuild pinned the
+        // projected layout to a divider position the server had never heard of,
+        // for as long as the client stayed connected.
+        self.state_mut().clear_pending_split_ratio();
     }
 
     fn compute_view(&mut self) {
@@ -1580,51 +1584,50 @@ mod tests {
         );
     }
 
-    /// A drag in progress must survive the projection being rebuilt.
+    /// This client's layout is the server's, always, with no local override
+    /// allowed to outlive a rebuild.
     ///
-    /// This client rebuilds its whole workspace list from the server's model
-    /// every time a poll changes anything, and during a drag the server is
-    /// still reporting the ratio from before the gesture — it is not told until
-    /// the pointer is released. Without the preview being re-applied, every
-    /// poll snapped the divider back and the drag fought the pointer.
+    /// The resize gesture belongs to the server: a divider press lands inside
+    /// the pane area and is forwarded. But when an overlay is up — a context
+    /// menu, say — this client captures *all* pointer input, pane included, so
+    /// it can arm a divider drag of its own. If the release is then lost, the
+    /// preview it left behind used to be re-applied after every rebuild and the
+    /// projected layout never returned to the server's.
+    ///
+    /// That is invisible until something is painted from it. Dimming is, so an
+    /// unfocused pane came out tinted to an old divider position — a band down
+    /// the side of the pane, one width per drag, lasting until reconnect.
     #[cfg(unix)]
     #[test]
-    fn a_dragged_divider_survives_a_stale_server_snapshot() {
+    fn a_stranded_preview_does_not_outlive_a_projection_rebuild() {
         let mut chrome = two_pane_chrome();
-
+        let probe = ratatui::layout::Rect::new(0, 0, 100, 40);
         let ratio_now = |chrome: &ClientChrome| {
             chrome.state().workspaces[0].tabs[0]
                 .layout
-                .splits(ratatui::layout::Rect::new(0, 0, 100, 40))
+                .splits(probe)
                 .first()
                 .map(|border| border.ratio)
         };
-        let before = ratio_now(&chrome).expect("the projected tab is split in two");
+        let server = ratio_now(&chrome).expect("the projected tab is split in two");
 
-        // What a drag step does: move it here, tell nobody yet.
-        let path = chrome.state().workspaces[0].tabs[0]
-            .layout
-            .splits(ratatui::layout::Rect::new(0, 0, 100, 40))[0]
+        let path = chrome.state().workspaces[0].tabs[0].layout.splits(probe)[0]
             .path
             .clone();
         assert!(chrome.state_mut().preview_split_ratio(&path, 0.8));
-        assert_ne!(Some(before), ratio_now(&chrome), "the preview must apply");
+        assert_ne!(Some(server), ratio_now(&chrome), "the preview applied");
 
-        // The poll that arrives mid-drag still carries the old ratio.
+        // A poll lands, and with it the server's own answer.
         chrome.rebuild_projection();
 
         assert_eq!(
             ratio_now(&chrome),
-            Some(0.8),
-            "a rebuild during the drag must not undo what the pointer did"
+            Some(server),
+            "the projection is the server's layout, not a local edit of it"
         );
-
-        chrome.state_mut().clear_pending_split_ratio();
-        chrome.rebuild_projection();
-        assert_eq!(
-            ratio_now(&chrome),
-            Some(before),
-            "once the gesture is over the server's value governs again"
+        assert!(
+            chrome.state().pending_split_ratio.is_none(),
+            "and the override has to be dropped, or it comes back next rebuild"
         );
     }
 

@@ -1579,28 +1579,6 @@ impl AppState {
         applied
     }
 
-    /// Re-applies an in-progress drag over a freshly rebuilt projection.
-    ///
-    /// A client drawing its own chrome replaces its workspaces from the
-    /// server's model on every poll, so without this the divider snaps back to
-    /// the server's older value between frames and the drag looks like it is
-    /// fighting the pointer.
-    pub(crate) fn reapply_pending_split_ratio(&mut self) {
-        let Some(pending) = self.pending_split_ratio.clone() else {
-            return;
-        };
-        let Some(ws_idx) = self.active else {
-            return;
-        };
-        if let Some(tab) = self
-            .workspaces
-            .get_mut(ws_idx)
-            .and_then(crate::workspace::Workspace::active_tab_mut)
-        {
-            tab.layout.set_ratio_at(&pending.path, pending.ratio);
-        }
-    }
-
     /// Ends the preview. The committed ratio governs from here.
     pub(crate) fn clear_pending_split_ratio(&mut self) {
         self.pending_split_ratio = None;
