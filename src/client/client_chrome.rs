@@ -1671,6 +1671,231 @@ mod tests {
         );
     }
 
+    /// A client over the given servers, each already handshaken.
+    ///
+    /// The API sender is returned rather than dropped: nothing here polls it,
+    /// but a live channel is what the client would really have, and a test that
+    /// depends on the difference should fail for that reason and not silently.
+    #[cfg(unix)]
+    fn chrome_over(
+        peers: &[(&str, &std::path::Path)],
+    ) -> (ClientChrome, crate::api::ApiRequestSender) {
+        let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = crate::app::App::new(
+            &crate::config::Config::default(),
+            true,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let specs: Vec<PeerSpec> = peers
+            .iter()
+            .map(|(handle, socket)| PeerSpec {
+                handle: (*handle).into(),
+                api_socket: socket.to_path_buf(),
+                origin: ServerOrigin::local(None),
+            })
+            .collect();
+        let chrome = ClientChrome::connect_interactive(&specs, Box::new(app), (120, 40))
+            .expect("every fixture answers the handshake");
+        (chrome, api_tx)
+    }
+
+    #[cfg(unix)]
+    fn health_of(chrome: &ClientChrome, handle: &str) -> crate::client::federation::ServerHealth {
+        chrome
+            .federation
+            .servers()
+            .iter()
+            .find(|server| server.handle == handle)
+            .map(|server| server.health.clone())
+            .expect("the server is in the federation")
+    }
+
+    #[cfg(unix)]
+    fn labels_of(chrome: &mut ClientChrome, handle: &str) -> Vec<String> {
+        let mut labels: Vec<String> = chrome
+            .federation
+            .server_mut(handle)
+            .expect("the server is in the federation")
+            .model
+            .workspaces()
+            .iter()
+            .map(|workspace| workspace.label.clone())
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    /// One server dying must cost only that server.
+    ///
+    /// Federation means machines that fail independently — a laptop closing its
+    /// lid, an SSH tunnel dropping. The sidebar shows all of them, so a drop
+    /// handled as an error would take every other server's rows down with it,
+    /// which is the "it just froze" report.
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_dies_is_marked_lost_without_stopping_the_others() {
+        use crate::client::event_fixture::{workspace_created, EventStreamFixture};
+
+        let doomed = EventStreamFixture::start("doomed");
+        let survivor = EventStreamFixture::start("survivor");
+        let (mut chrome, _api_tx) =
+            chrome_over(&[("doomed", doomed.path()), ("survivor", survivor.path())]);
+        doomed.wait_until_subscribed();
+        survivor.wait_until_subscribed();
+
+        doomed.close();
+        survivor.push(workspace_created("still-here"));
+        survivor.wait_until_written(1);
+
+        // Long enough to reach both peers; the point is what happens, not when.
+        chrome
+            .poll(std::time::Duration::from_millis(200))
+            .expect("a dead peer is reported, not raised");
+
+        assert!(
+            matches!(
+                health_of(&chrome, "doomed"),
+                crate::client::federation::ServerHealth::Lost { .. }
+            ),
+            "the server that dropped has to be shown as unreachable"
+        );
+        assert!(
+            health_of(&chrome, "survivor").is_connected(),
+            "and the one that did not must be untouched"
+        );
+        assert_eq!(
+            labels_of(&mut chrome, "survivor"),
+            vec!["still-here".to_owned()],
+            "the surviving server's events still apply"
+        );
+
+        // And it is not asked again: a source that errored is dropped, or every
+        // later poll pays a failing read for a server that is not coming back
+        // on its own.
+        let doomed_peer = chrome
+            .peers
+            .iter()
+            .find(|peer| peer.handle == "doomed")
+            .expect("the peer is still listed");
+        assert!(
+            doomed_peer.source.is_none(),
+            "a dead source must be dropped, not retried every poll"
+        );
+    }
+
+    /// A server that comes back is drawn from what it is now, not what it was.
+    ///
+    /// The gap between dying and reconnecting is exactly the window where the
+    /// client is told nothing — panes closed, workspaces renamed, a whole
+    /// session replaced by a restart. Reattaching without replacing the model
+    /// leaves rows for things that no longer exist, and nothing later corrects
+    /// them because no event was ever missed as far as the client can tell.
+    #[cfg(unix)]
+    #[test]
+    fn a_reconnect_replaces_what_the_server_reported_before() {
+        use crate::client::event_fixture::{snapshot_of, EventStreamFixture, OnSubscribe};
+
+        let mut before = EventStreamFixture::start_with("restart", snapshot_of(&["before"]));
+        let path = before.path().to_path_buf();
+        let (mut chrome, _api_tx) = chrome_over(&[("restart", &path)]);
+        before.wait_until_subscribed();
+        assert_eq!(labels_of(&mut chrome, "restart"), vec!["before".to_owned()]);
+
+        before.stop();
+        chrome
+            .poll(std::time::Duration::from_millis(200))
+            .expect("a dead peer is reported, not raised");
+        assert!(
+            !health_of(&chrome, "restart").is_connected(),
+            "the server is gone and has to be shown that way"
+        );
+        assert!(
+            !chrome.reconnect_api("restart"),
+            "there is nothing listening yet, so reattaching has to fail"
+        );
+
+        // The server comes back, with a different session than it had.
+        let after =
+            EventStreamFixture::start_at(path, snapshot_of(&["after"]), OnSubscribe::Accept);
+        assert!(
+            chrome.reconnect_api("restart"),
+            "the server is listening again"
+        );
+        chrome.note_reconnected("restart");
+        after.wait_until_subscribed();
+
+        assert!(
+            health_of(&chrome, "restart").is_connected(),
+            "and it has to be shown as reachable again"
+        );
+        assert_eq!(
+            labels_of(&mut chrome, "restart"),
+            vec!["after".to_owned()],
+            "the reconnect takes a fresh snapshot, so what the server used to \
+             report is gone rather than left as rows for things that do not exist"
+        );
+    }
+
+    /// A backlog is drained in a bounded number of polls, not one event at a
+    /// time.
+    ///
+    /// This is the regression that started the drain work, at the scale it
+    /// actually appeared: dragging a split emits `layout.updated` faster than a
+    /// 2ms budget could absorb, and the picture arrived in slow motion, still
+    /// catching up seconds after the gesture ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_burst_converges_in_a_bounded_number_of_polls() {
+        use crate::client::event_fixture::{workspace_created, EventStreamFixture};
+
+        // Two peers, because that is the shape the regression had: the idle one
+        // is what made the busy one crawl, and a single-peer burst drains fine
+        // either way.
+        let busy = EventStreamFixture::start("burst");
+        let idle = EventStreamFixture::start("idle");
+        let (mut chrome, _api_tx) = chrome_over(&[("burst", busy.path()), ("idle", idle.path())]);
+        busy.wait_until_subscribed();
+        idle.wait_until_subscribed();
+
+        // Written in chunks the client can drain between: a unix stream holds
+        // about 8KB, so pushing all of these at a reader that is not running
+        // would block the fixture rather than test the client.
+        const SENT: usize = 200;
+        const CHUNK: usize = 16;
+        const BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+
+        let mut polls = 0;
+        let mut sent = 0;
+        while sent < SENT {
+            for index in sent..(sent + CHUNK).min(SENT) {
+                busy.push(workspace_created(&format!("w{index}")));
+            }
+            busy.wait_until_written((sent + CHUNK).min(SENT) - sent);
+            sent = (sent + CHUNK).min(SENT);
+
+            let _ = chrome.poll(BUDGET).expect("the peer stays up");
+            polls += 1;
+        }
+        // Whatever is left over after the last chunk.
+        while labels_of(&mut chrome, "burst").len() < SENT && polls < SENT {
+            let _ = chrome.poll(BUDGET).expect("the peer stays up");
+            polls += 1;
+        }
+
+        assert_eq!(
+            labels_of(&mut chrome, "burst").len(),
+            SENT,
+            "the model has to converge on everything that was sent"
+        );
+        assert!(
+            polls < SENT / 2,
+            "{SENT} events took {polls} polls — the drain is back to a couple \
+             of events per call, which is what made a burst arrive in slow motion"
+        );
+    }
+
     /// This client's layout is the server's, always, with no local override
     /// allowed to outlive a rebuild.
     ///

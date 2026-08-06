@@ -39,7 +39,14 @@ pub struct ApiChromeSource {
     /// A read that times out mid-line has already consumed those bytes from the
     /// socket; dropping them would corrupt every event after it. Held here so a
     /// timeout is genuinely a no-op.
-    pending: String,
+    ///
+    /// Bytes rather than a `String`, and read with `read_until` rather than
+    /// `read_line`: `read_line` decodes whatever it has when the read ends, so
+    /// a read ending inside a multi-byte character both fails *and* discards
+    /// the bytes it consumed — the timeout stops being a no-op and the rest of
+    /// the line arrives as garbage. Where a read lands is decided by timing
+    /// alone and labels are whatever the user typed, so that is ordinary.
+    pending: Vec<u8>,
     last_sequence: u64,
 }
 
@@ -54,7 +61,7 @@ impl ApiChromeSource {
             events: BufReader::new(crate::ipc::connect_local_stream(&socket)?),
             socket,
             next_id: 0,
-            pending: String::new(),
+            pending: Vec::new(),
             last_sequence: 0,
         };
         source.resnapshot(model)?;
@@ -149,6 +156,12 @@ impl ApiChromeSource {
         tracing::debug!(
             "server rejected the full chrome subscription; retrying without newer events"
         );
+        // A refusal ends the connection: the server writes it and returns from
+        // `stream_subscriptions` (`src/api/server.rs`), which drops the stream.
+        // So the retry needs a new one. Asking again on the refused stream only
+        // ever produced a broken pipe, which made every degradable server look
+        // like an unreachable one — this fallback existed but could not run.
+        self.events = BufReader::new(crate::ipc::connect_local_stream(&self.socket)?);
         if self.try_subscribe(baseline_chrome_subscriptions())? {
             return Ok(());
         }
@@ -192,15 +205,25 @@ impl ApiChromeSource {
         timeout: Duration,
     ) -> std::io::Result<Option<bool>> {
         self.events.get_mut().set_recv_timeout(Some(timeout))?;
-        match self.events.read_line(&mut self.pending) {
+        match self.events.read_until(b'\n', &mut self.pending) {
             Ok(0) => Err(std::io::Error::other("event stream closed")),
-            Ok(_) if !self.pending.ends_with('\n') => {
+            Ok(_) if !self.pending.ends_with(b"\n") => {
                 // Stream ended mid-line; the rest is never coming.
                 Err(std::io::Error::other("event stream closed mid-line"))
             }
             Ok(_) => {
                 let line = std::mem::take(&mut self.pending);
-                Ok(Some(self.apply_line(model, &line)?))
+                match String::from_utf8(line) {
+                    Ok(line) => Ok(Some(self.apply_line(model, &line)?)),
+                    // Treated like any other line this client cannot read: it
+                    // costs what it carried and nothing more, and the hole it
+                    // leaves in the sequence is closed by the next event's
+                    // resnapshot.
+                    Err(err) => {
+                        tracing::warn!(%err, "undecodable event line; skipping it");
+                        Ok(Some(false))
+                    }
+                }
             }
             Err(err) if timed_out(&err) => Ok(None),
             Err(err) => Err(err),
@@ -404,6 +427,289 @@ mod tests {
         );
     }
     use super::*;
+    use crate::client::event_fixture::{
+        empty_snapshot, sequenced, snapshot_of, workspace_created, EventStreamFixture, OnSubscribe,
+    };
+
+    /// Attaches a source to a fixture, handshake complete and streaming.
+    fn attach(fixture: &EventStreamFixture) -> (ApiChromeSource, SessionModel) {
+        let mut model = SessionModel::new();
+        let source =
+            ApiChromeSource::connect(fixture.path(), &mut model).expect("the fixture handshakes");
+        fixture.wait_until_subscribed();
+        (source, model)
+    }
+
+    /// Applies whatever is on the stream until it goes quiet.
+    ///
+    /// Returns how many reads produced something, so a test can tell "nothing
+    /// arrived" from "something arrived and changed nothing".
+    fn drain(source: &mut ApiChromeSource, model: &mut SessionModel) -> usize {
+        let mut applied = 0;
+        while let Some(_outcome) = source
+            .apply_next(model, std::time::Duration::from_millis(200))
+            .expect("the stream stays open")
+        {
+            applied += 1;
+        }
+        applied
+    }
+
+    fn labels(model: &SessionModel) -> Vec<String> {
+        let mut labels: Vec<String> = model
+            .workspaces()
+            .iter()
+            .map(|workspace| workspace.label.clone())
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    /// A hole in the delivery sequence is recovered from, exactly once.
+    ///
+    /// Events carry a per-connection delivery sequence, and the only sound
+    /// recovery from a missing one is to stop trusting the model and take a
+    /// fresh snapshot. What matters as much as doing it is doing it *once*: the
+    /// resnapshot must re-seed the sequence, or every event after the hole pays
+    /// for the same round trip.
+    #[test]
+    fn a_gap_in_the_sequence_costs_exactly_one_resnapshot() {
+        let fixture = EventStreamFixture::start_with("gap", snapshot_of(&["from-snapshot"]));
+        let (mut source, mut model) = attach(&fixture);
+        assert_eq!(
+            fixture.snapshot_count(),
+            1,
+            "the handshake takes one snapshot"
+        );
+
+        fixture.push(sequenced(workspace_created("a"), 1));
+        fixture.push(sequenced(workspace_created("b"), 2));
+        // 3 through 8 never arrive.
+        fixture.push(sequenced(workspace_created("c"), 9));
+        fixture.push(sequenced(workspace_created("d"), 10));
+        fixture.wait_until_written(4);
+        drain(&mut source, &mut model);
+
+        assert_eq!(
+            fixture.snapshot_count(),
+            2,
+            "the hole is recovered from once, not once per event after it"
+        );
+        // The resnapshot replaces everything, so `a` and `b` are gone with the
+        // rest; `c` is the event that triggered it and is covered by it; `d`
+        // arrives after and applies normally.
+        assert_eq!(
+            labels(&model),
+            vec!["d".to_owned(), "from-snapshot".to_owned()]
+        );
+    }
+
+    /// Attaching to a server that has been running for hours must not read as a
+    /// gap.
+    ///
+    /// This client seeds `last_sequence` at 0 and so expects the first event to
+    /// be 1. That is only sound because the number is a *delivery* sequence the
+    /// server counts per connection — see `stream_subscriptions` in
+    /// `src/api/server.rs`, which starts a fresh counter for every subscriber.
+    /// If it ever became the event hub's session-wide sequence instead, every
+    /// connect and every reconnect would look like a gap and cost a second
+    /// snapshot immediately, and nothing else would notice.
+    #[test]
+    fn the_first_event_of_a_subscription_is_not_a_gap() {
+        let fixture = EventStreamFixture::start("first-event");
+        let (mut source, mut model) = attach(&fixture);
+
+        fixture.push(sequenced(workspace_created("first"), 1));
+        fixture.wait_until_written(1);
+        drain(&mut source, &mut model);
+
+        assert_eq!(
+            fixture.snapshot_count(),
+            1,
+            "a fresh subscription starts at 1, so nothing is missing yet"
+        );
+        assert_eq!(labels(&model), vec!["first".to_owned()]);
+    }
+
+    /// A line this client cannot read is not a reason to drop the server.
+    ///
+    /// On a fork that rebases continuously the server is routinely newer than
+    /// the client, so unreadable lines are ordinary. They must cost only what
+    /// they carried: the source stays up, and the hole they leave in the
+    /// sequence is closed by the same resnapshot any other hole would get —
+    /// once, no matter how many unreadable lines caused it.
+    #[test]
+    fn unreadable_lines_are_survived_and_the_hole_closes_once() {
+        let fixture = EventStreamFixture::start_with("junk", snapshot_of(&["from-snapshot"]));
+        let (mut source, mut model) = attach(&fixture);
+
+        fixture.push(sequenced(workspace_created("understood"), 1));
+        // A reply, which a subscriber can be sent and which is not an event.
+        fixture.push_raw("{\"id\":\"x\",\"result\":{\"type\":\"ok\"}}\n");
+        // Two events from a newer server, whose kinds mean nothing here.
+        for sequence in 2..=3 {
+            let line = sequenced(
+                serde_json::json!({"event": "pane.teleported", "data": {"type": "pane.teleported"}}),
+                sequence,
+            );
+            fixture.push_raw(format!("{line}\n"));
+        }
+        fixture.push(sequenced(workspace_created("after"), 4));
+        fixture.wait_until_written(5);
+        drain(&mut source, &mut model);
+
+        assert_eq!(
+            fixture.snapshot_count(),
+            2,
+            "two unreadable events left one hole, which costs one snapshot"
+        );
+        // Still live: the next event applies on top of the recovered snapshot.
+        fixture.push(sequenced(workspace_created("later"), 5));
+        fixture.wait_until_written(1);
+        drain(&mut source, &mut model);
+        assert_eq!(
+            labels(&model),
+            vec!["from-snapshot".to_owned(), "later".to_owned()],
+            "the source survived the junk and kept applying"
+        );
+    }
+
+    /// A read that times out mid-line must be a no-op, not a loss.
+    ///
+    /// The bytes are already off the socket by then, so dropping them corrupts
+    /// not just that event but every one after it — the stream never realigns.
+    #[test]
+    fn a_line_split_by_a_timeout_is_applied_whole() {
+        let fixture = EventStreamFixture::start("split-line");
+        let (mut source, mut model) = attach(&fixture);
+
+        let line = format!("{}\n", sequenced(workspace_created("halved"), 1));
+        let (head, tail) = line.split_at(line.len() / 2);
+        fixture.push_raw(head);
+        fixture.wait_until_written(1);
+
+        assert!(
+            source
+                .apply_next(&mut model, std::time::Duration::from_millis(50))
+                .expect("half a line is not a dead stream")
+                .is_none(),
+            "half an event is not an event"
+        );
+
+        fixture.push_raw(tail);
+        fixture.wait_until_written(1);
+        drain(&mut source, &mut model);
+
+        assert_eq!(
+            labels(&model),
+            vec!["halved".to_owned()],
+            "the two halves make one event"
+        );
+    }
+
+    /// The same, cut in the middle of a character rather than between two.
+    ///
+    /// Labels are whatever the user typed, so a line carrying one is routinely
+    /// not ASCII, and the byte a read stops on is chosen by timing alone.
+    /// Decoding what has arrived so far as text is therefore a decision about
+    /// where a network read is allowed to land, and it must be "anywhere".
+    #[test]
+    fn a_line_split_inside_a_character_is_applied_whole() {
+        let fixture = EventStreamFixture::start("split-character");
+        let (mut source, mut model) = attach(&fixture);
+
+        let line = format!("{}\n", sequenced(workspace_created("работа"), 1));
+        let bytes = line.as_bytes();
+        // Land inside the first Cyrillic character of the label.
+        let cut = line.find('р').expect("the label is on the line") + 1;
+        assert!(
+            !line.is_char_boundary(cut),
+            "the cut has to be inside a character for this to test anything"
+        );
+
+        fixture.push_raw(&bytes[..cut]);
+        fixture.wait_until_written(1);
+
+        assert!(
+            source
+                .apply_next(&mut model, std::time::Duration::from_millis(50))
+                .expect("a read landing mid-character is not a dead stream")
+                .is_none(),
+            "half an event is not an event"
+        );
+
+        fixture.push_raw(&bytes[cut..]);
+        fixture.wait_until_written(1);
+        drain(&mut source, &mut model);
+
+        assert_eq!(
+            labels(&model),
+            vec!["работа".to_owned()],
+            "the two halves make one event"
+        );
+    }
+
+    /// A server that refuses the full subscription still gets a client.
+    ///
+    /// Version skew is ordinary under federation — joining machines is the
+    /// whole point, and they do not upgrade together. A server that does not
+    /// know one subscription must cost this client that subscription, not the
+    /// whole feed.
+    #[test]
+    fn a_refused_subscription_degrades_to_the_baseline() {
+        let baseline = baseline_chrome_subscriptions().len();
+        assert!(
+            baseline < chrome_subscriptions().len(),
+            "the fallback has to ask for less, or there is nothing to fall back to"
+        );
+        let fixture = EventStreamFixture::start_refusing(
+            "refuses-full",
+            OnSubscribe::RefuseLargerThan(baseline),
+        );
+
+        let mut model = SessionModel::new();
+        let source = ApiChromeSource::connect(fixture.path(), &mut model)
+            .expect("a refused subscription is recoverable, not fatal");
+        fixture.wait_until_subscribed();
+        drop(source);
+
+        let offered = fixture.subscription_sizes();
+        assert_eq!(
+            offered.len(),
+            2,
+            "the client asks once in full and once smaller, got {offered:?}"
+        );
+        assert!(
+            offered[1] < offered[0],
+            "the second attempt has to ask for strictly less, got {offered:?}"
+        );
+    }
+
+    /// A server that refuses even the baseline is a failure to connect, not a
+    /// client that attaches and then silently never updates.
+    #[test]
+    fn a_server_that_refuses_everything_fails_the_connect() {
+        let fixture = EventStreamFixture::start_refusing("refuses-all", OnSubscribe::Refuse);
+        let mut model = SessionModel::new();
+
+        let outcome = ApiChromeSource::connect(fixture.path(), &mut model);
+
+        assert!(
+            outcome.is_err(),
+            "attaching to a server that will send nothing has to be an error"
+        );
+    }
+
+    /// The snapshot the fixture hands back is the one the model ends up with,
+    /// which the tests above all rest on.
+    #[test]
+    fn the_handshake_snapshot_reaches_the_model() {
+        let fixture = EventStreamFixture::start_with("handshake", snapshot_of(&["one", "two"]));
+        let (_source, model) = attach(&fixture);
+
+        assert_eq!(labels(&model), vec!["one".to_owned(), "two".to_owned()]);
+        assert_eq!(empty_snapshot().workspaces.len(), 0);
+    }
 
     #[test]
     fn injected_event_gap_is_detected_and_recovery_converges() {
